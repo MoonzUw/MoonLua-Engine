@@ -1,10 +1,10 @@
 <!DOCTYPE html>
-<html lang="pt-BR">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>MoonLua Engine</title>
-<meta name="claude:search" content="Site de apresentação da MoonLua Engine, uma engine de Friday Night Funkin' escrita em Rust. Mostra um vídeo de gameplay da engine rodando, a tecnologia usada, uma galeria de prints e o roadmap de planos futuros. Visual roxo neon com logo de uma lua crescente e a palavra Engine.">
+<meta name="claude:search" content="Showcase site for MoonLua Engine, a Friday Night Funkin' engine written in Rust. Shows a gameplay video of the engine running, the technology used, a screenshot gallery and the roadmap of future plans. Neon purple look with a crescent moon logo and the word Engine.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Dela+Gothic+One&family=Rubik:wght@400;500;700&display=swap" rel="stylesheet">
 <style>
@@ -39,7 +39,7 @@ nav a:hover{color:var(--ink)}
 .cta{display:flex;flex-wrap:wrap;gap:10px;margin-top:22px}
 @media(max-width:620px){nav .lk{display:none}}
 </style>
-<nav><div class="w"><b><span class="glow" style="display:flex"><svg viewBox="0 0 100 100" aria-hidden="true"><defs><mask id="mn"><rect width="100" height="100" fill="#fff"/><circle cx="64" cy="38" r="36" fill="#000"/></mask></defs><circle cx="50" cy="50" r="40" fill="#c44dff" mask="url(#mn)"/></svg></span>MoonLua<i> Engine</i></b><a class="lk" href="#stack">Tecnologia</a><a class="lk" href="#prints">Prints</a><a class="lk" href="#roadmap">Roadmap</a><a class="btn" href="https://ko-fi.com/moonzuw">Ko-fi</a></div></nav>
+<nav><div class="w"><b><span class="glow" style="display:flex"><svg viewBox="0 0 100 100" aria-hidden="true"><defs><mask id="mn"><rect width="100" height="100" fill="#fff"/><circle cx="64" cy="38" r="36" fill="#000"/></mask></defs><circle cx="50" cy="50" r="40" fill="#c44dff" mask="url(#mn)"/></svg></span>MoonLua<i> Engine</i></b><a class="lk" href="#stack">Technology</a><a class="lk" href="#prints">Screenshots</a><a class="lk" href="#roadmap">Roadmap</a><a class="btn" href="https://ko-fi.com/moonzuw">Ko-fi</a></div></nav>
 
 <style>
 .hero{padding:48px 0 64px;background:radial-gradient(ellipse at 20% 30%,rgba(196,77,255,.28),transparent 60%),var(--bg2);border-bottom:1px solid var(--neon);box-shadow:0 1px 24px rgba(196,77,255,.4)}
@@ -67,14 +67,14 @@ nav a:hover{color:var(--ink)}
  <circle cx="170" cy="120" r="96" fill="url(#lg)" mask="url(#lm)"/>
  <circle cx="246" cy="60" r="5" fill="#fff"/><circle cx="272" cy="118" r="3.5" fill="#f0c8ff"/><circle cx="230" cy="170" r="3" fill="#fff"/>
  <text x="170" y="272" text-anchor="middle" font-family="Dela Gothic One, Impact, sans-serif" font-size="54" fill="#fff" stroke="#c44dff" stroke-width="2.5">MOONLUA</text><text x="170" y="318" text-anchor="middle" font-family="Dela Gothic One, Impact, sans-serif" font-size="36" fill="#e9c6ff" letter-spacing="10">ENGINE</text>
-</svg><span>Friday Night Funkin', reescrito em Rust</span></h1>
-    <p>Uma engine nova para FNF, feita do zero: rápida, nativa e montada para carregar os assets oficiais do jogo do jeito que eles vêm.</p>
+</svg><span>Friday Night Funkin', rewritten in Rust</span></h1>
+    <p>A brand-new engine for FNF, built from scratch: fast, native and made to load the game's official assets exactly as they ship.</p>
     <div class="pills"><span>Rust 2024</span><span>macroquad</span><span>kira</span><span>quick-xml</span></div>
-    <div class="cta"><a class="btn" href="https://github.com/MoonzUw/MoonLua-Engine">Ver no GitHub</a><a class="btn o" href="https://ko-fi.com/moonzuw">Apoiar no Ko-fi</a></div>
+    <div class="cta"><a class="btn" href="https://github.com/MoonzUw/MoonLua-Engine">View on GitHub</a><a class="btn o" href="https://ko-fi.com/moonzuw">Support on Ko-fi</a></div>
   </div>
   <div>
     <div class="screen"><video id="vid" src="gameplay.mp4" poster="poster.jpg" autoplay muted loop playsinline controls preload="metadata"></video></div>
-    <div class="cap"><span class="note">A MoonLua Engine rodando de verdade · <button id="som" type="button">Ativar som</button></span><span class="note credit">by moonzuw</span></div>
+    <div class="cap"><span class="note">MoonLua Engine running for real · <button id="som" type="button">Enable sound</button></span><span class="note credit">by moonzuw</span></div>
   </div>
 </div></header>
 
@@ -86,8 +86,8 @@ nav a:hover{color:var(--ink)}
 .card .k{display:inline-block;font-weight:700;font-size:14px;margin-bottom:10px}
 </style>
 <section id="stack"><div class="w">
-  <h2>Feita em Rust, peça por peça</h2>
-  <p class="lead">Nada de Haxe nem Flixel: cada parte da engine é uma escolha própria, com bibliotecas leves que deixam o controle na mão de quem programa.</p>
+  <h2>Made in Rust, piece by piece</h2>
+  <p class="lead">No Haxe, no Flixel: every part of the engine is a deliberate choice, using lightweight libraries that keep control in the programmer's hands.</p>
   <div class="grid" id="stackGrid"></div>
 </div></section>
 
@@ -101,8 +101,8 @@ nav a:hover{color:var(--ink)}
 .slot.has{border-style:solid}
 </style>
 <section id="prints" style="background:var(--bg2);border-block:1px solid var(--line)"><div class="w">
-  <h2>O jogo rodando</h2>
-  <p class="lead">Toque num quadro para colocar um print da engine. As imagens ficam só no seu navegador.</p>
+  <h2>The game running</h2>
+  <p class="lead">Tap a frame to add a screenshot of the engine. Images stay only in your browser.</p>
   <div class="gal" id="gal"></div>
 </div></section>
 
@@ -118,10 +118,10 @@ nav a:hover{color:var(--ink)}
 @media(max-width:620px){.ph{grid-template-columns:minmax(0,1fr);gap:8px}}
 </style>
 <section id="roadmap"><div class="w">
-  <h2>O que vem por aí</h2>
-  <p class="lead">Do motor básico até mods em Lua: o caminho planejado para a engine.</p>
+  <h2>What's coming</h2>
+  <p class="lead">From the basic engine to Lua mods: the planned path for the engine.</p>
   <div class="road" id="road"></div>
-  <p class="note" style="margin-top:14px">Roadmap em rascunho: fases e porcentagens são exemplo, ajuste conforme o andamento real.</p>
+  <p class="note" style="margin-top:14px">Draft roadmap: phases and percentages are examples, adjust them as real progress changes.</p>
 </div></section>
 
 <style>
@@ -129,42 +129,42 @@ footer{border-top:1px solid var(--line);padding:32px 0;color:var(--mut);font-siz
 footer .w{display:flex;flex-wrap:wrap;justify-content:space-between;gap:12px}
 footer b{color:var(--ink);font-family:"Dela Gothic One";font-weight:400}
 </style>
-<section id="apoio" style="background:var(--bg2);border-top:1px solid var(--neon)"><div class="w"><h2>Apoie a MoonLua Engine</h2><p class="lead">A engine é feita por uma pessoa só. Se você curte o projeto, dá uma força no Ko-fi ou deixa uma estrela no GitHub.</p><div class="cta"><a class="btn" href="https://ko-fi.com/moonzuw">ko-fi.com/moonzuw</a><a class="btn o" href="https://github.com/MoonzUw/MoonLua-Engine">github.com/MoonzUw/MoonLua-Engine</a></div></div></section>
-<footer><div class="w"><span><b>MoonLua Engine</b> · by moonzuw · <a href="https://github.com/MoonzUw/MoonLua-Engine">GitHub</a> · <a href="https://ko-fi.com/moonzuw">Ko-fi</a></span><span>Projeto de fã. Friday Night Funkin' pertence aos seus criadores.</span></div></footer>
+<section id="apoio" style="background:var(--bg2);border-top:1px solid var(--neon)"><div class="w"><h2>Support MoonLua Engine</h2><p class="lead">The engine is made by one person. If you like the project, lend a hand on Ko-fi or leave a star on GitHub.</p><div class="cta"><a class="btn" href="https://ko-fi.com/moonzuw">ko-fi.com/moonzuw</a><a class="btn o" href="https://github.com/MoonzUw/MoonLua-Engine">github.com/MoonzUw/MoonLua-Engine</a></div></div></section>
+<footer><div class="w"><span><b>MoonLua Engine</b> · by moonzuw · <a href="https://github.com/MoonzUw/MoonLua-Engine">GitHub</a> · <a href="https://ko-fi.com/moonzuw">Ko-fi</a></span><span>Fan project. Friday Night Funkin' belongs to its creators.</span></div></footer>
 
 <script>
 {
 const C=['--l','--d','--u','--r'].map(v=>getComputedStyle(document.documentElement).getPropertyValue(v).trim());
 
 const stack=[
- ['Rust 2024','Linguagem','Segurança de memória e desempenho nativo, sem garbage collector travando o ritmo.',0],
- ['macroquad 0.4','Gráficos e janela','Renderização, input e loop do jogo, multiplataforma e simples de usar.',1],
- ['kira 0.12','Áudio','Tocar as músicas em OGG com tempo preciso, base para sincronizar as notas.',2],
- ['quick-xml','Atlas e dados','Leitura dos XML de spritesheet dos assets oficiais do FNF.',3],
- ['serde + serde_json','Charts','Carregar charts e metadados das músicas direto dos arquivos JSON.',0],
- ['Assets oficiais','funkin.assets v0.8','A engine lê os arquivos reais do jogo, sem conversão manual.',1]];
+ ['Rust 2024','Language','Memory safety and native performance, with no garbage collector disrupting the rhythm.',0],
+ ['macroquad 0.4','Graphics and window','Rendering, input and the game loop, cross-platform and simple to use.',1],
+ ['kira 0.12','Audio','Plays the OGG songs with precise timing, the basis for syncing the notes.',2],
+ ['quick-xml','Atlas and data','Reads the spritesheet XML files from the official FNF assets.',3],
+ ['serde + serde_json','Charts','Loads charts and song metadata straight from the JSON files.',0],
+ ['Official assets','funkin.assets v0.8','The engine reads the game\'s real files, with no manual conversion.',1]];
 document.getElementById('stackGrid').innerHTML=stack.map(s=>`<div class="card" style="border-top:3px solid ${C[s[3]]}"><span class="k" style="color:${C[s[3]]}">${s[1]}</span><h3>${s[0]}</h3><p>${s[2]}</p></div>`).join('');
 
-const slots=['Intro "by moonzuw"','Menu principal','Gameplay','Fim da música'],fixed=['intro.jpg','menu.jpg','poster.jpg',''];
+const slots=['Intro "by moonzuw"','Main menu','Gameplay','End of song'],fixed=['intro.jpg','menu.jpg','poster.jpg',''];
 const gal=document.getElementById('gal');
-gal.innerHTML=slots.map((s,i)=>fixed[i]?`<figure class="slot has" style="margin:0;cursor:default"><img src="${fixed[i]}" alt="MoonLua Engine: ${s}"></figure>`:`<label class="slot" id="slot${i}"><span><b>${s}</b>Toque para adicionar o print</span><input type="file" accept="image/*" aria-label="Print: ${s}"></label>`).join('');
+gal.innerHTML=slots.map((s,i)=>fixed[i]?`<figure class="slot has" style="margin:0;cursor:default"><img src="${fixed[i]}" alt="MoonLua Engine: ${s}"></figure>`:`<label class="slot" id="slot${i}"><span><b>${s}</b>Tap to add a screenshot</span><input type="file" accept="image/*" aria-label="Screenshot: ${s}"></label>`).join('');
 gal.querySelectorAll('input').forEach(inp=>inp.addEventListener('change',()=>{
   const f=inp.files[0];if(!f)return;const r=new FileReader();
-  r.onload=()=>{const l=inp.parentElement;let im=l.querySelector('img');if(!im){im=document.createElement('img');l.prepend(im)}im.src=r.result;im.alt='Print da MoonLua Engine';l.classList.add('has');
+  r.onload=()=>{const l=inp.parentElement;let im=l.querySelector('img');if(!im){im=document.createElement('img');l.prepend(im)}im.src=r.result;im.alt='MoonLua Engine screenshot';l.classList.add('has');
     try{localStorage.setItem('le-'+l.id,r.result)}catch(e){}};
   r.readAsDataURL(f);
 }));
-slots.forEach((s,i)=>{if(fixed[i])return;try{const v=localStorage.getItem('le-slot'+i);if(v){const l=document.getElementById('slot'+i);const im=document.createElement('img');im.src=v;im.alt='Print da MoonLua Engine';l.prepend(im);l.classList.add('has')}}catch(e){}});
+slots.forEach((s,i)=>{if(fixed[i])return;try{const v=localStorage.getItem('le-slot'+i);if(v){const l=document.getElementById('slot'+i);const im=document.createElement('img');im.src=v;im.alt='MoonLua Engine screenshot';l.prepend(im);l.classList.add('has')}}catch(e){}});
 
 const road=[
- ['Feito','Gameplay funcionando',100,2,['Assets oficiais v0.8 carregando: personagens, stage e setas','Chart JSON sincronizado com a música OGG','Ratings (Sick, Good, Bad), score, misses, accuracy e barra de vida','Story mode da Semana 1 e overlay de debug']],
- ['Em andamento','Polir o jogo',60,1,['Menus completos e freeplay','Mais semanas e personagens','Ajustes de input e timing']],
- ['Próximo','Ferramentas',20,0,['Editor de charts','Opções e configurações','Builds para mais plataformas']],
- ['Futuro','Mods em Lua',0,3,['Scripts em Lua para mods e eventos','Suporte a mods sem recompilar','Stages e personagens customizados']]];
+ ['Done','Working gameplay',100,2,['Official v0.8 assets loading: characters, stage and arrows','JSON chart synced with the OGG song','Ratings (Sick, Good, Bad), score, misses, accuracy and health bar','Week 1 story mode and debug overlay']],
+ ['In progress','Polishing the game',60,1,['Complete menus and freeplay','More weeks and characters','Input and timing tweaks']],
+ ['Next','Tools',20,0,['Chart editor','Options and settings','Builds for more platforms']],
+ ['Future','Lua mods',0,3,['Lua scripts for mods and events','Mod support without recompiling','Custom stages and characters']]];
 document.getElementById('road').innerHTML=road.map(r=>`<div class="ph"><div><div class="st" style="color:${C[r[3]]}">${r[0]}</div><div class="bar"><i style="width:${r[2]}%;background:${C[r[3]]}"></i></div></div><div><h3>${r[1]}</h3><ul>${r[4].map(x=>`<li>${x}</li>`).join('')}</ul></div></div>`).join('');
 
 const v=document.getElementById('vid'),sb=document.getElementById('som');
-sb.addEventListener('click',()=>{v.muted=!v.muted;sb.textContent=v.muted?'Ativar som':'Tirar som';v.play().catch(()=>{})});
+sb.addEventListener('click',()=>{v.muted=!v.muted;sb.textContent=v.muted?'Enable sound':'Mute';v.play().catch(()=>{})});
 if(matchMedia('(prefers-reduced-motion: reduce)').matches){v.removeAttribute('autoplay');v.pause()}
 }
 </script>
