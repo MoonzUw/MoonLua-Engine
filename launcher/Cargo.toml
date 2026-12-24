@@ -1,0 +1,23 @@
+[package]
+name = "moonlua-launcher"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Launcher da MoonLua Engine (eframe/egui). Binário separado: não altera o Cargo.toml da engine."
+
+[[bin]]
+name = "moonlua-launcher"
+path = "src/main.rs"
+
+[dependencies]
+# glow (OpenGL) de propósito: o launcher precisa abrir mesmo quando o wgpu/Vulkan da engine está com problema.
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+# Download do funkin.assets: o mesmo cliente HTTPS nativo da engine (`src/engine_dl.rs`), com as mesmas opções.
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde_json = "1"
+
+# Crate fora do workspace da engine (a raiz não declara [workspace]).
+[workspace]

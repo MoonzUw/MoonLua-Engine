@@ -1,0 +1,121 @@
+# MoonLua Launcher
+
+Launcher (eframe/egui, backend glow) da MoonLua Engine. Binário separado: não altera o `Cargo.toml` da engine.
+
+```
+cargo run --release --manifest-path launcher/Cargo.toml
+```
+
+## Release para Windows (linha de comando)
+
+```
+cargo run --release --locked --manifest-path launcher/Cargo.toml -- --package-windows
+```
+
+Roda no Linux, a partir da raiz do projeto, sem abrir janela. Precisa de `rustup target add x86_64-pc-windows-gnu` e do
+`mingw-w64-gcc`. Usa as mesmas etapas do instalador e monta `dist/MoonLua-Engine-windows-x86_64/`: `moonlua-engine.exe`,
+`moonlua-launcher.exe`, `assets/`, `mods/README.md`, `launcher.toml` novo, scripts `.cmd`, ícones e `SHA256SUMS.txt`.
+
+| Opção | Efeito |
+|---|---|
+| `--check` | só verifica os requisitos |
+| `--mod <pasta>` | inclui uma pasta de `mods/` (pode repetir); sem ela, nenhum mod vai |
+| `--full-pack` | copia também o `funkin.assets` inteiro para `dependencies/` |
+| `--fetch-assets` | baixa o `funkin.assets` oficial se a `assets/` do pacote ficar incompleta; reaproveita a do release anterior |
+| `--repair` | com `--fetch-assets`, baixa de novo mesmo que esteja completa |
+| `--no-assets` | deixa `assets/` vazia, para um pacote público |
+| `--out <pasta>` | outro destino (dentro do projeto, só em `dist/`) |
+| `--project <pasta>` | raiz do projeto (padrão: a pasta atual) |
+
+* Arquivos ocultos, `.patch`, `.log`, `.bak` e parecidos são filtrados, e a conferência final recusa o pacote se sobrar algum.
+* Um release anterior só é trocado depois que o novo passa em tudo; uma pasta que não veio deste comando nunca é apagada.
+* Os `.exe` não podem depender de DLLs do MinGW nem conter o caminho da pasta pessoal de quem compilou.
+* Os assets do FNF são proprietários: use `--no-assets` para distribuir.
+
+## Assets oficiais (`FunkinCrew/funkin.assets`)
+
+O instalador baixa o pacote do GitHub (cerca de 1,3 GB) e o extrai em `assets/`, com o cliente HTTPS nativo da engine.
+Só baixa se faltar algo do tutorial, das semanas 1 a 7, do weekend 1, dos menus ou do Select. O botão **REPARAR ASSETS**
+baixa sempre; numa pasta de release ele funciona sem o código-fonte e sem o Rust. Sem janela:
+
+```
+moonlua-launcher --fetch-assets <pasta do jogo> [--repair]
+```
+
+* **Endereço:** `FUNKIN_ASSETS_URL`, no topo de `src/funkin_assets.rs`. Aceita ramo, tag ou commit. A lista do que precisa
+  existir (`WEEKS`, `REQUIRED`) e a do que fica de fora (`SKIP`) vêm logo abaixo.
+* O download vai para `.funkin-assets/funkin.assets.zip.part` e só vira `.zip` com resposta 2xx e corpo completo. `assets/`
+  só é tocada depois da extração inteira, do CRC e da conferência das semanas. São precisos cerca de 2,6 GB livres.
+* Arquivos seus em `assets/` ficam; os do pacote com o mesmo nome são trocados.
+* Se o download falhar, a instalação segue com os assets deste computador, com aviso. No `--package-windows` é erro.
+* `src/engine_dl.rs` compila `net.rs`, `unzip.rs` e `inflate.rs` direto de `../src/mod_download/`: mudança lá vale aqui.
+
+## Instalador (página "Instalar")
+
+Instala a engine no **Linux** ou no **Windows**. O SO atual é detectado sozinho; o outro pode ser escolhido para
+preparar a pasta (build cruzado só se `rustup target` e o linker existirem).
+
+Etapas (progresso na página, log ao vivo no console e em `moonlua-launcher.log`):
+
+1. alvo e caminhos · 2. `rustc`/`cargo` (>= 1.85; procura também em `~/.cargo/bin`) · 3. bibliotecas
+   (Linux: compilador C, ALSA, xkbcommon, wayland, X11, Vulkan/GL com dicas de pacote para pacman/apt/dnf;
+   Windows: `link.exe`, `vulkan-1.dll`, `d3d12.dll`, `opengl32.dll`)
+4. hash dos arquivos protegidos · 5. `cargo build --release --features wgpu-backend --bin moonlua-engine` ·
+6. confere o backend wgpu (mesmo binário) · 7. binários · 8. assets
+   (`fonts/vcr.ttf`, `preload/images/{charSelect,freeplay}`, opcional `dependencies/<nome>/` com o pacote
+   completo) · 9. `moonlua.sh`/`MoonLua.cmd` (jogo completo) + `moonlua-select.sh`/`MoonLua-Select.cmd` (Select em wgpu,
+   só com o backend wgpu) + atalho (`.desktop` / `.lnk`) · 10. revalidação.
+
+Layout instalado: `moonlua-engine[.exe]` (um único executável), `assets/…`, `dependencies/<nome>/…`, script de início.
+**Abertura padrão = jogo completo.** `moonlua-engine` sem argumentos abre o jogo inteiro em macroquad (Title, menu
+principal, opções, gameplay e resultados), com ou sem `--features wgpu-backend`. O Character Select/Freeplay em
+winit + wgpu só abre quando é pedido de forma explícita:
+
+* `moonlua-engine --select` ou `MOONLUA_SELECT=1`;
+* `moonlua-select.sh` / `MoonLua-Select.cmd` (e a ação "Character Select (wgpu)" do atalho `.desktop`);
+* o botão **CHARACTER SELECT (WGPU)** do launcher (os modos auto / vulkan / fallback só escolhem o backend dele; o modo
+  `macroquad` o desativa e o **JOGAR** continua abrindo o jogo completo).
+
+Ao escolher uma música no Select, ele roda o jogo macroquad normal como processo filho (`MOONLUA_WGPU_HOST=1`) e volta
+ao Select sem recarregar o catálogo. `MOONLUA_BACKEND=macroquad` sempre vence: jogo completo, e o pedido de Select é
+ignorado (com aviso no log). Uma pasta de música na linha de comando (`moonlua-engine <pasta> [dificuldade]`) vai
+direto ao gameplay. `MOONLUA_FPS_CAP` limita o ritmo (0 = sem limite); `MOONLUA_WGPU_RELOAD=1` restaura o
+fecha-e-reabre antigo. Comando do Select no launcher: `cargo run --release --features wgpu-backend` (comandos antigos
+com `--example` migram sozinhos); comando do JOGAR: `cargo run --release`.
+
+### Fallbacks automáticos
+
+* o build com `wgpu-backend` falha duas vezes -> compila o jogo sem a feature, instala só ele e o launcher passa para o modo `macroquad`;
+* cada item de assets vem da primeira fonte que o tiver (`--pack`, `mods/`, `dependencies/`, `assets/`,
+  `~/funkin-assets-partial`); se ainda faltar algo, `require_assets` é desligado e o Select usa a fonte/retângulos embutidos;
+* a revalidação roda a mesma checagem de assets do launcher na pasta instalada.
+
+### Arquivos protegidos
+
+O instalador nunca grava em `src/audio.rs`, `src/select_adapter/vfs.rs`, `src/main.rs`, `Cargo.toml` (raiz) nem
+`moonz_select/`. Ele confere o hash antes e depois. Instalar dentro da pasta do projeto só com confirmação explícita,
+e antes disso os protegidos são copiados para `backup-protegidos-<unix>/`.
+
+O `launcher.toml` é atualizado com cópia anterior em `launcher.toml.bak` (no outro SO, vai para `<destino>/launcher.toml`).
+
+## Idioma / Language / Idioma
+
+O idioma padrão é **inglês** (`language = "en"` em `launcher.toml`). O seletor **PT · EN · ES** fica no topo da janela:
+a troca vale na hora, sem reiniciar, e grava só `language` no `launcher.toml` (as outras configurações, mesmo as ainda
+não salvas, ficam como estão). Um `launcher.toml` antigo, sem `language`, continua carregando e passa a usar `en`.
+Tudo é traduzido: interface, status de GPU/backend, modos, avisos de `WGPU_*`, as 10 etapas do instalador, fallbacks,
+erros, console e rodapé. Linhas que já estão no console mantêm o idioma em que foram escritas.
+
+The default language is **English**; the PT / EN / ES selector is in the top bar and applies instantly.
+El idioma predeterminado es **inglés**; el selector PT / EN / ES está en la barra superior y se aplica al instante.
+
+## Logo e ícones
+
+* `assets/logo.png` (logo oficial, embutida com `include_bytes!`) aparece no banner do Início e no topo da página Instalar.
+* `assets/icon.png` (256x256) é o ícone da janela (`ViewportBuilder::with_icon`) e fica na barra superior.
+* `assets/icon.ico` (16 a 256 px) é usado no atalho do Windows.
+* A etapa 9 copia `moonlua.png` e `moonlua.ico` para a pasta instalada; o `.desktop` usa `Icon=…/moonlua.png` e o `.lnk`
+  usa `IconLocation=…\moonlua.ico`.
+* Nenhuma dependência nova: a decodificação usa `eframe::icon_data::from_png_bytes`.
+* Limite: o ícone **dentro do `.exe`** do jogo exigiria `build.rs`/recurso do Windows no `Cargo.toml` da engine, que é
+  protegido; por isso o ícone é aplicado à janela do launcher e aos atalhos.

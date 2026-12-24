@@ -1,0 +1,42 @@
+# Compilação (raiz, launcher e moonz_select).
+target/
+# Pacotes prontos (`moonlua-launcher --package-windows`).
+/dist/
+
+# Assets proprietários do FNF (funkin.assets): não redistribuir.
+/assets/preload/
+/assets/shared/
+/assets/week*/
+/assets/songs/**/*.ogg
+/assets/songs/**/*.mp3
+/assets/FUNKIN-ASSETS-LICENSE.md
+/assets/fonts/
+/assets/videos/
+/assets/tutorial/
+/assets/LICENSE.md
+/.funkin-assets/
+# Pacote oficial ligado/copiado como dependência do overlay do Character Select/Freeplay.
+/dependencies
+# Mods do NightmareVision (pasta própria na raiz) e a lista de mods da Psych: escolhas de cada jogador.
+/content/
+/modsList.txt
+
+# Backups locais e sobras de `patch` (os patches ficam em /patches/).
+/backup-*.tgz
+*.orig
+*.rej
+# O crate `moonz_select` usa o `Cargo.lock` da raiz.
+/moonz_select/Cargo.lock
+# Sobras de editor e do sistema.
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# Mods instalados pelo jogador (arte e músicas de terceiros): só o guia da pasta vai para o repositório.
+/mods/*
+!/mods/README.md
+# Configuração antiga e logs locais do jogo e do launcher.
+/launcher.toml.bak
+/moonlua_*.txt
+/moonlua-launcher.log
