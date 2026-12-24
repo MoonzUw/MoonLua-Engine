@@ -25,7 +25,7 @@
 //! última definição que carregar, então a do mod vence a da base.
 //!
 //! Sem JSON, `bf`, `gf`, `dad` e `gf-title` usam definições embutidas com os
-//! prefixos e offsets do FNF base. Sem spritesheet, BF e GF viram um
+//! prefixos e offsets do FNF base. Sem spritesheet, o BF vira um
 //! boneco geométrico (os outros não são desenhados) que reage às mesmas animações (idle/dance/sing/miss),
 //! então a lógica é idêntica com ou sem asset — e testável sem GPU.
 //!
@@ -787,7 +787,7 @@ impl Character {
                 }
             }
         }
-        eprintln!("[character] `{name}` sem assets no mod nem na base: sem sprite (só BF/GF têm boneco)");
+        eprintln!("[character] `{name}` sem assets no mod nem na base: sem sprite (só o BF tem boneco)");
         let mut data = CharacterData::builtin(name).unwrap_or_else(|| CharacterData::generic(name));
         if let Some(icon) = own_icon {
             data.healthicon = icon;
@@ -1491,8 +1491,7 @@ fn draw_placeholder(c: &Character, out: &mut dyn Shapes, pos: Vec2, scale: f32) 
     let look = if c.flipped() { -pose.lean.x.signum() } else { pose.lean.x.signum() } * (pose.lean.x != 0.0) as i32 as f32;
     match c.kind {
         PlaceholderKind::Boyfriend => draw_bf(p, size, pose, look),
-        PlaceholderKind::Girlfriend => draw_gf(p, size, pose, look),
-        PlaceholderKind::Opponent => {} // sem desenho: só a lógica (animação, câmera, caixa)
+        PlaceholderKind::Girlfriend | PlaceholderKind::Opponent => {} // sem desenho: só a lógica (animação, câmera, caixa)
     }
 }
 
@@ -1535,58 +1534,6 @@ fn draw_bf(p: &mut Painter, size: Vec2, pose: Pose, look: f32) {
     p.ellipse(hx - 6.0, hy - 52.0, 64.0, 24.0, rgb(220, 40, 50));
     p.rect(hx - 100.0, hy - 52.0, 50.0, 12.0, rgb(180, 30, 40));
     face(p, hx, hy + 10.0, 58.0, look, pose.sad);
-}
-
-fn draw_gf(p: &mut Painter, size: Vec2, pose: Pose, look: f32) {
-    let (w, h) = (size.x, size.y);
-    // Caixa de som
-    let (bx, by, bw, bh) = (w * 0.1, h * 0.55, w * 0.8, h * 0.43);
-    p.rect(bx - 6.0, by - 6.0, bw + 12.0, bh + 12.0, OUTLINE);
-    p.rect(bx, by, bw, bh, rgb(70, 70, 82));
-    let pump = 1.0 + 0.06 * (pose.lean.y / 6.0).abs();
-    for fx in [0.27, 0.73] {
-        let (sx, sy) = (bx + bw * fx, by + bh * 0.5);
-        p.circle(sx, sy, 92.0, OUTLINE);
-        p.circle(sx, sy, 84.0, rgb(40, 40, 50));
-        p.circle(sx, sy, 50.0 * pump, rgb(90, 90, 105));
-        p.circle(sx, sy, 18.0, OUTLINE);
-    }
-    // GF sentada
-    let lx = pose.lean.x;
-    let ly = pose.lean.y;
-    let cx = w * 0.5 + lx * 0.6;
-    let seat = by + 4.0;
-    // Pernas penduradas
-    for dx in [-40.0, 40.0] {
-        p.rect(cx + dx - 16.0, seat - 10.0, 32.0, 120.0, rgb(250, 222, 196));
-        p.ellipse(cx + dx, seat + 112.0, 26.0, 14.0, rgb(150, 20, 40));
-    }
-    // Vestido vermelho
-    let dress_top = seat - 150.0 * pose.stretch + ly;
-    p.tri((cx - 110.0, seat + 20.0), (cx + 110.0, seat + 20.0), (cx, dress_top), OUTLINE);
-    p.tri((cx - 100.0, seat + 14.0), (cx + 100.0, seat + 14.0), (cx, dress_top + 10.0), rgb(200, 30, 60));
-    p.rect(cx - 46.0, dress_top + 10.0, 92.0, 80.0, rgb(200, 30, 60));
-    // Braços (cantando: um braço aponta)
-    let sh = vec2(cx, dress_top + 30.0);
-    for side in [-1.0f32, 1.0] {
-        let hand = if pose.arm != Vec2::ZERO && side > 0.0 {
-            sh + vec2(side * 30.0, 0.0) + pose.arm * 90.0
-        } else {
-            sh + vec2(side * 70.0, 90.0)
-        };
-        p.line(sh + vec2(side * 40.0, 0.0), hand, 20.0, rgb(250, 222, 196));
-    }
-    // Cabeça + cabelo longo
-    let hx = cx + lx * 0.5;
-    let hy = dress_top - 52.0 + ly * 0.5;
-    let hair = rgb(120, 20, 40);
-    p.ellipse(hx, hy + 40.0, 82.0, 100.0, hair);
-    p.circle(hx, hy, 62.0, OUTLINE);
-    p.circle(hx, hy, 56.0, rgb(250, 222, 196));
-    p.ellipse(hx, hy - 38.0, 66.0, 30.0, hair);
-    p.tri((hx + 30.0, hy - 50.0), (hx + 70.0, hy - 30.0), (hx + 60.0, hy + 10.0), hair);
-    face(p, hx, hy + 8.0, 52.0, look, pose.sad);
-    p.ellipse(hx + 18.0, hy - 64.0, 12.0, 8.0, rgb(230, 230, 240)); // presilha
 }
 
 #[cfg(test)]
@@ -1913,11 +1860,13 @@ mod tests {
     #[test]
     fn placeholder_renders_with_contract_shapes_and_mirrors() {
         let mut out = RenderList::default();
-        for name in ["bf", "gf"] {
+        // Sem sprite só o BF aparece.
+        for (name, drawn) in [("bf", true), ("gf", false), ("dad", false)] {
             let c = Character::placeholder(name, CharacterData::builtin(name).unwrap(), name == "bf");
             out.begin(LOGICAL_HD);
             c.render(&mut out, vec2(10.0, 20.0), 1.0);
-            assert!(out.len() > 50, "{name}");
+            assert_eq!(out.len() > 50, drawn, "{name}");
+            assert!(drawn || out.is_empty(), "{name}");
             assert_eq!((out.skipped(), out.legacy_count()), (0, 0), "{name}");
             assert!(out.cmds().iter().all(|c| matches!(c, RenderCmd::Quad { tex: TexId::WHITE, .. } | RenderCmd::Tri { .. })));
         }

@@ -152,7 +152,7 @@ A partida monta a cena a partir do chart (`player1`, `player2`, `gfVersion`,
   `camera_*`) com o campo extra `layers` (`image`, `x`, `y`, `scroll`,
   `scale`, `alpha`, `flip_x`, `front`). O stage embutido `stage` é a semana 1
   (`images/stageback`, `stagefront`, `stagecurtains`).
-- Sem imagens, BF, GF e cenário viram desenhos geométricos que reagem
+- Sem imagens, o BF e o cenário viram desenhos geométricos (a GF não aparece) que reagem
   às mesmas animações (idle/dance, sing, miss com tinta roxa, GF triste).
 - A câmera segue quem canta (`mustHitSection`) com o lerp do FNF e dá o
   "bump" de zoom (jogo +0.015, HUD +0.03) a cada 4 beats.
