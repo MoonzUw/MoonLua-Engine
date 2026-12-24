@@ -1,0 +1,44 @@
+[package]
+name = "moonlua-engine"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+
+[dependencies]
+macroquad = "0.4.16"
+kira = { version = "0.12.6", default-features = false, features = ["cpal", "ogg", "vorbis"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+quick-xml = { version = "0.42", features = ["serialize"] }
+thiserror = "2.0"
+moonz_select = { path = "moonz_select" }
+gilrs = { version = "0.11", optional = true }
+# HTTPS nativo (mods, modo Online e Newgrounds): rustls + ring, com os certificados do sistema.
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+mlua = { version = "0.11.6", features = ["lua54", "vendored"] }
+# Protótipo winit + wgpu (só com `--features wgpu-backend`; o build padrão não baixa nada disso).
+wgpu = { version = "31", optional = true }
+winit = { version = "0.30", optional = true }
+pollster = { version = "1", optional = true }
+fontdue = { version = "0.9", optional = true }
+bytemuck = { version = "1", optional = true }
+
+[features]
+# Gamepad (gilrs) para o Character Select / Freeplay. No Linux precisa de libudev-dev.
+gamepad = ["dep:gilrs"]
+# Backend alternativo do Character Select / Freeplay (esqueleto, fora do default).
+alt-backend = []
+# Protótipo de janela/GPU com winit + wgpu para o Character Select / Freeplay (fora do default).
+wgpu-backend = ["dep:wgpu", "dep:winit", "dep:pollster", "dep:fontdue", "dep:bytemuck"]
+
+[[example]]
+name = "select_alt"
+required-features = ["alt-backend"]
+
+[[example]]
+name = "select_wgpu"
+required-features = ["wgpu-backend"]
+
+[profile.dev.package."*"]
+opt-level = 3

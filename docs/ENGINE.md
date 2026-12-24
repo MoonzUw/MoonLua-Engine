@@ -1,0 +1,194 @@
+# MoonLua Engine
+
+Núcleo de uma engine nativa de Friday Night Funkin' em Rust (macroquad + kira).
+
+## Rodar
+
+```sh
+cargo run --release                                   # jogo completo: Title -> MainMenu -> Story/Freeplay/Online/Mods/Options -> Gameplay -> Resultados
+cargo run --release --features wgpu-backend -- --select   # só o Character Select/Freeplay em winit + wgpu (ou MOONLUA_SELECT=1)
+cargo run --release -- assets/songs/bopeebo           # direto no gameplay (<musica>.json, Inst.ogg, Voices.ogg)
+cargo run --release -- assets/songs/bopeebo hard      # usa bopeebo-hard.json
+cargo run --release -- caminho/para/chart.json        # chart direto (áudio da mesma pasta)
+cargo test
+```
+
+Também procura o chart no layout da Psych: `assets/data/<musica>/<musica>.json`
+com o áudio em `assets/songs/<musica>/`.
+
+E no da Codename Engine: `songs/<musica>/charts/<dif>.json` (variantes em `charts/<variante>/<dif>.json`,
+dificuldade `<variante>-<dif>`), `meta.json`, `events.json` e o áudio em `songs/<musica>/song/`
+(`Inst.ogg`, `Voices.ogg`; só `.ogg`).
+
+Sem argumentos o jogo **sempre abre completo** (macroquad), inclusive em um build com `--features wgpu-backend`.
+O Select em wgpu só abre com `--select` ou `MOONLUA_SELECT=1`; `MOONLUA_BACKEND=macroquad` tem precedência e mantém o
+jogo completo. Detalhes e botão dedicado no launcher: `launcher/README.md`.
+
+Linux: precisa de `libasound2-dev` e `pkg-config` para o kira (cpal/ALSA).
+
+## Controles
+
+- Menus: setas/WASD navegam, Enter/Espaço confirma, Esc/Backspace volta
+  (Esc no Title fecha o jogo). No Freeplay: esquerda/direita troca a
+  dificuldade (Easy/Normal/Hard) e F5 relê `assets/songs/`.
+- Gameplay: A/S/W/D ou setas, Enter pausa, R reinicia, F1 debug,
+  Esc/Backspace volta ao Freeplay.
+- Story Mode: cima/baixo escolhe a semana (`data/levels/*.json`),
+  esquerda/direita a dificuldade, Enter joga a semana inteira em sequência.
+  Músicas sem pasta em `assets/songs/` são puladas (aparecem em cinza); sem
+  nenhuma, a semana fica trancada. A soma dos pontos vira o recorde da semana.
+- Mods (logo acima de Options): Enter ativa/desativa, esquerda/direita muda a
+  prioridade; o selo mostra a engine de cada mod (detalhes em `mods/README.md`)
+- Baixar mods do GameBanana: Tab no menu de Mods (só `.zip`)
+- Online: criar e buscar salas, amigos, convites e a partida Rival (os dois tocam a mesma música, com o placar do outro na
+  tela; sem pausa nem Game Over, e Esc duas vezes desiste). Versus em tempo real ainda não existe.
+  No `settings.json`: `"online": { "enabled": true, "server": "", "share_identity": false, "local_fallback": false }`.
+  `server` vazio usa o servidor oficial (`DEFAULT_SERVER` em `src/online/mod.rs`); `"https://..."` usa
+  outro; `"enabled": false` desativa. Sem servidor ou sem rede, o resto do jogo segue normal. Para testar neste computador:
+  `cargo run --example online_server` e `"local_fallback": true` (usa `http://127.0.0.1:8787` quando o oficial não responde)
+  Para hospedar: `cargo build --release --locked --example online_server`; as variáveis de ambiente estão no começo de
+  `examples/online_server.rs`
+- Options: Downscroll, Middlescroll, Ghost Tapping, Offset (ms), Scroll Speed
+  (CHART = a do chart), Flashing Lights, Camera Zoom, Volume e FPS Counter.
+  Esquerda/direita/Enter mudam; Esc salva e volta.
+
+As opções e os recordes ficam em `~/.config/moonlua-engine/settings.json` e
+`scores.json` (Windows: `%APPDATA%\moonlua-engine\`; `MOONLUA_CONFIG_DIR` troca a pasta; a pasta antiga `luaengine` continua sendo lida se ainda existir).
+
+## Assets oficiais do FNF v0.8 (já suportados)
+
+O jogo lê direto o layout do `funkin.assets` (v0.8). Arquivos usados hoje:
+
+| O quê | Arquivos |
+|-------|----------|
+| Título | `preload/images/gfDanceTitle.{png,xml}`, `logoBumpin.{png,xml}`, `title-screen-text/` (atlas do Animate) |
+| Menu | `preload/images/menuBG.png`, `menuBGMagenta.png`, `menuDesat.png`, `mainmenu/{storymode,freeplay,options}.{png,xml}`, `alphabet.{png,xml}` |
+| Áudio do menu | `preload/music/freakyMenu/freakyMenu.ogg` (+ `-metadata.json` com o BPM), `preload/sounds/{scrollMenu,confirmMenu,cancelMenu}.ogg` |
+| Ícones de vida | `preload/images/icons/icon-<id>.png` (150x150 por quadro: normal e, se houver, perdendo; `icon-face` como reserva) |
+| Personagens | `preload/data/characters/{bf,gf,dad}.json` + `shared/images/characters/{bf,gf,dad}/` (atlas do Animate); `shared/images/characters/BOYFRIEND.{png,xml}` como reserva em Sparrow |
+| Palco | `preload/data/stages/mainStage.json` + `shared/images/stage{back,front,curtains}.png` |
+| Música | `preload/data/songs/bopeebo/bopeebo-{chart,metadata}.json` + `songs/bopeebo/{Inst,Voices-bf,Voices-dad}.ogg` |
+
+| Semana 2 | `preload/data/stages/spookyMansion.json` + `week2/images/halloween_bg/` (atlas do Animate, relâmpago), `week2/sounds/thunder_{1,2}.ogg`; personagens `spooky` (Sparrow `SpookyKids`) e `monster` (atlas); músicas `spookeez`, `south`, `monster` |
+| Semana 3 | `preload/data/stages/phillyTrain.json` + `week3/images/philly/*.png`, `week3/sounds/train_passes.ogg`; personagem `pico` (atlas); músicas `pico`, `philly-nice`, `blammed` |
+| Freeplay | `preload/data/levels/week*.json` (ordem e nome das semanas) |
+| Tutorial, semanas 4 a 7 e weekend 1 | Lidas direto do `funkin.assets` completo em `dependencies/<nome>/` (veja abaixo), sem copiar nada para `assets/` |
+
+### Tutorial, semanas 4 a 7 e weekend 1
+
+Com o `funkin.assets` inteiro ligado em `dependencies/`, o jogo mostra o Tutorial (no topo da lista; a GF é a
+oponente, em `mainStage`), as semanas 4 (`limoRide`), 5 (`mallXmas`,
+`mallEvil`), 6 (`school`, `schoolEvil`), 7 (`tankmanBattlefield`: Ugh, Guns e Stress) e o weekend 1 (`phillyStreets`,
+`phillyBlazin`: Darnell, Lit Up, 2hot e Blazin') no Story e no Freeplay, com os mixes do Pico, os do Boyfriend e os dos
+mods:
+
+```sh
+mkdir -p dependencies && ln -s ~/funkin-assets-partial dependencies/funkin-assets
+```
+
+- Ordem de busca: mods (na ordem do menu de mods, gravada em `mods.json`) → `assets/` → `dependencies/`. Os remendos
+  `_merge/` dos mods valem para semanas (`data/levels`), metadata, cenários, personagens, `data/notestyles`,
+  `data/players` e os estilos do Freeplay. O arquivo de um mod vence o do jogo mesmo com maiúsculas trocadas no nome.
+- Só essas semanas são expostas; as outras do pacote não aparecem. A lista é
+  `assets::DEPENDENCY_WEEKS`. Personagens, cenários e imagens do pacote servem a qualquer música que os peça.
+- Cada música ou mix aparece só para o personagem dono dele (`ownedChars`); se o dono não está na grade, para quem tem
+  `showUnownedChars` (o Boyfriend). Em Darnell e Lit Up a música comum é do Pico e o Boyfriend abre o mix dele; 2hot e
+  Blazin' são só do Pico.
+- `FocusCamera`: o alvo pode vir como texto (`"1"`, em Lit Up) e o `x`/`y` do evento desloca a câmera.
+- Cenários do v0.8: props e personagens por `zIndex`, `scale`/`alpha`/`angle`/`scroll` por personagem, `danceEvery`,
+  `isPixel` e atlas `packer` (`.txt`). `noteStyle` da música (`pixel` na semana 6) troca as setas só nela.
+- Não há suporte ao que o V-Slice faz em script (`.hxc`): diálogos e cutscenes, shaders, a caixa de som da Nene e a dos
+  mods, a névoa do `limoRideErect` e, na semana 7, o tanque andando no fundo, os soldados correndo, os tiros do Pico e do
+  Otis nas caixas de som e as notas `ugh`/`hehPrettyGood` do Tankman. No weekend 1: chuva, névoa, carros e semáforo, os
+  raios e a luta de Blazin' (os dois ficam parados), as latas e tiros de 2hot e as cutscenes.
+
+Exceção: do script do cenário são lidos, sem executar, os valores fixos de cor (`AdjustColorShader`), `blend`, `alpha`,
+`color` e zoom (`src/stage_look.rs`). O que depende de condição, conta ou tempo é ignorado e vale o JSON.
+
+Comportamentos de stage (`src/stage_script.rs`): carro passando na semana 4 (e a estrela cadente na versão
+Erect); relâmpago aleatório na semana 2 (som, animação do fundo, BF/GF assustados) e, na semana 3, janelas
+trocando de cor a cada 4 beats e o trem passando (GF com `hairBlow`/`hairFall`).
+O evento `ZoomCamera` dos charts também é seguido.
+
+Para adicionar mais músicas da v0.8: copie `preload/data/songs/<musica>/` e
+`songs/<musica>/` (os `.ogg`), além dos personagens/palco que ela usa.
+
+Os assets do FNF são proprietários (veja `assets/FUNKIN-ASSETS-LICENSE.md`) e
+estão no `.gitignore`: não os publique. `tests/real_assets.rs` valida esses
+arquivos quando eles existem e é pulado quando não existem.
+
+## Assets do menu (opcionais)
+
+Procurados em `assets/`, `assets/preload/` e `assets/shared/` (layouts do FNF
+base e da Psych). Tudo que faltar vira um visual de fallback, e sem `.ogg` o
+beat do menu segue um relógio de parede a 102 BPM.
+
+| Tela | Arquivos |
+|------|----------|
+| Title | `images/logoBumpin.{png,xml}`, `images/gfDanceTitle.{png,xml}`, `images/titleEnter.{png,xml}` |
+| Botão MODS | `images/mainmenu/mods.{png,xml}` (ou `menu_mods`); senão montado com as letras de `mainmenu/storymode`; senão `images/alphabet` |
+| MainMenu | `images/menuBG.png`, `images/menuDesat.png`, `images/mainmenu/menu_{story_mode,freeplay,options}.{png,xml}` (ou `images/FNF_main_menu_assets.{png,xml}`) |
+| Freeplay | `images/menuDesat.png`; músicas = subpastas de `assets/songs/` |
+| Title (intro) | `data/introText.txt` (linhas `parte1--parte2`) |
+| Texto | `images/alphabet.{png,xml}` (letras `"A bold0000"`...) |
+| GF dos menus | `images/gfDanceTitle.{png,xml}`, senão `images/characters/GF_assets.{png,xml}` |
+| Sons | `sounds/scrollMenu.ogg`, `sounds/confirmMenu.ogg`, `sounds/cancelMenu.ogg`, `music/freakyMenu.ogg` |
+
+Os `.xml` são Sparrow v2 (`SubTexture` com `name`, `x`, `y`, `width`,
+`height` e, quando houver, `frameX`, `frameY`, `frameWidth`, `frameHeight`,
+`rotated`).
+
+## Cenário e personagens
+
+A partida monta a cena a partir do chart (`player1`, `player2`, `gfVersion`,
+`stage`; padrões `bf`, `dad`, `gf`, `stage`):
+
+- `characters/<nome>.json` no formato da Psych Engine (`image`, `scale`,
+  `flip_x`, `position`, `camera_position`, `sing_duration`, `animations` com
+  `anim`/`name`/`fps`/`loop`/`indices`/`offsets`). Sem JSON, `bf`, `gf` e `dad`
+  usam definições embutidas do FNF base (`images/characters/BOYFRIEND`,
+  `GF_assets`, `DADDY_DEAREST`).
+- `stages/<nome>.json` no formato da Psych (`defaultZoom`, posições,
+  `camera_*`) com o campo extra `layers` (`image`, `x`, `y`, `scroll`,
+  `scale`, `alpha`, `flip_x`, `front`). O stage embutido `stage` é a semana 1
+  (`images/stageback`, `stagefront`, `stagecurtains`).
+- Sem imagens, BF, GF e cenário viram desenhos geométricos que reagem
+  às mesmas animações (idle/dance, sing, miss com tinta roxa, GF triste).
+- A câmera segue quem canta (`mustHitSection`) com o lerp do FNF e dá o
+  "bump" de zoom (jogo +0.015, HUD +0.03) a cada 4 beats.
+
+## Character Select + Freeplay (V-Slice, `moonz_select`)
+
+Os assets são procurados no overlay `mods/*/` → `dependencies/*/` → `assets/`. Em cada
+raiz valem `<raiz>/`, `<raiz>/preload/` e `<raiz>/shared/` (o layout do `funkin.assets`).
+O jeito mais simples é ligar o clone oficial como dependência:
+
+```sh
+mkdir -p dependencies && ln -s ~/funkin-assets-partial dependencies/funkin-assets
+```
+
+(ou copiar `preload/images/charSelect/`, `preload/images/freeplay/`,
+`preload/data/ui/freeplay/styles/` e `preload/sounds/CS_*.ogg` para `assets/preload/`).
+
+| O quê | Arquivos (`preload/`) |
+|-------|----------|
+| Character Select | `images/charSelect/{charSelectBG,curtains,charLight,foregroundBlur,chooseDipshit,charSelector}.png`, `{dipshitBacking,dipshitBlur,charSelectorConfirm,charSelectorDenied}.{png,xml}`, `<nome>Nametag.png` (`bf` → `boyfriendNametag`), atlas do Animate `barThing/`, `lock/`, `<id>Chill/` |
+| Freeplay | `images/freeplay/freeplayBGweek1-<estilo>.png`, `freeplayCapsule/capsule/freeplayCapsule[_pico].{png,xml}`, `freeplayCapsule/{bpmtext,difficultytext}.png`, `freeplayCapsule/{new,bignumbers,smallnumbers}.{png,xml}`, `{favHeart,highscore,rankbadges,freeplaynightmare}.{png,xml}`, `freeplay{easy,normal,hard,erect}.png`, `freeplaySelector/freeplaySelector.{png,xml}`, `clearBox.png`, `icons/<id>pixel.{png,xml}`, atlas do Animate `freeplayStars/` e o DJ de `data/players/<id>.json` (`freeplay-boyfriend/`, `freeplay-pico/`) |
+| Dados | `data/players/*.json`, `data/ui/freeplay/styles/<estilo>.json` (fundo, cápsula, cor do texto, atraso) |
+| Sons | `sounds/CS_confirm.ogg`, `CS_locked.ogg`, `CS_unlock.ogg` (sem eles: `confirmMenu`/`cancelMenu`) |
+| Fonte | `assets/fonts/vcr.ttf` (fora do `preload/`; sem ela, fonte embutida) |
+
+O que os mods podem trocar aqui, sempre na ordem mod → jogo → reserva:
+
+- **Dificuldades:** easy/normal/hard e qualquer outra que tenha chart (`erect`, `nightmare`, `insane`...), com recorde próprio
+  (pontos, precisão e erros), sempre na ordem easy, normal, hard, erect, nightmare, outras.
+- **Erect/Nightmare incompletos:** falta a dificuldade → toca a mais parecida do mesmo chart; falta o chart ou o `Inst` da
+  variação → toca a música comum inteira; faltam as vozes → só o instrumental. Sempre com aviso no terminal, e o recorde
+  conta para a dificuldade que tocou. O áudio segue `instrumental`, `playerVocals` e `opponentVocals` da metadata; num mod
+  da Psych, `Inst-erect.ogg` ao lado do comum vale para Erect e Nightmare.
+- **Mod da Psych sem metadata:** ordem, título, semana e ícone vêm de `weeks/*.json`; sem semana, título e BPM vêm do chart.
+- **Ícone da cápsula:** `freeplay/icons/<id>pixel` (e sem os `-sufixos`: `mom-car` → `mom`) → `icons/icon-<id>` → `bf`.
+- **Atlas:** um mod só com o `.png` recolore o atlas do jogo; rótulo que falta no atlas do mod vem do atlas do jogo.
+
+Atlas do Adobe Animate são "assados" em textura ao abrir a tela (até 64 quadros únicos e
+2048×2048 por animação). Sparrow com `rotated="true"` é suportado.

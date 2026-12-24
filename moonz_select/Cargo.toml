@@ -1,0 +1,17 @@
+[package]
+name = "moonz_select"
+version = "0.1.0"
+edition = "2024"
+description = "Character Select + Freeplay (V-Slice flow) for MoonzLua Engine"
+license = "Apache-2.0"
+
+[dependencies]
+
+[features]
+default = []
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

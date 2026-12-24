@@ -1,0 +1,36 @@
+{
+  "song": {
+    "song": "Test Psych",
+    "bpm": 120,
+    "speed": 2.4,
+    "needsVoices": true,
+    "player1": "bf",
+    "player2": "dad",
+    "gfVersion": "gf",
+    "stage": "stage",
+    "arrowSkin": "",
+    "splashSkin": "noteSplashes",
+    "validScore": true,
+    "events": [[0, [["Hey!", "BF", "0.6"]]]],
+    "notes": [
+      {
+        "sectionBeats": 2,
+        "bpm": 120,
+        "changeBPM": false,
+        "mustHitSection": true,
+        "gfSection": false,
+        "altAnim": false,
+        "sectionNotes": [[0, 2, 0], [0, 2, 0], [250, -1, 0, "Change Character", "dad"]]
+      },
+      {
+        "sectionBeats": 4,
+        "bpm": 120,
+        "changeBPM": false,
+        "mustHitSection": false,
+        "gfSection": false,
+        "altAnim": false,
+        "sectionNotes": [[1000, 4, 250, "Hurt Note"], [1500, 3, 0, ""]]
+      }
+    ]
+  }
+}

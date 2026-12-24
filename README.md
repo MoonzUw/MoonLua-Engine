@@ -11,6 +11,20 @@ Rust 2024 · macroquad 0.4 · kira 0.12 (OGG) · serde / serde_json · quick-xml
 
 The engine loads the official FNF assets (funkin.assets v0.8).
 
+## Download
+
+Windows and Linux packages: [Releases](https://github.com/MoonzUw/MoonLua-Engine/releases).
+
+## Build from source
+
+```sh
+cargo run --release
+```
+
+Needs Rust 1.85 or newer, a C compiler and, on Linux, the ALSA development files. The FNF assets are not in this repository: the [launcher](launcher/README.md) downloads them. Engine documentation (Portuguese): [docs/ENGINE.md](docs/ENGINE.md).
+
+`src/newgrounds/default.json` has a placeholder encryption key, so builds from source cannot unlock Newgrounds medals or post scores.
+
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-support-c44dff?logo=ko-fi&logoColor=white)](https://ko-fi.com/moonzuw)
 
 ---

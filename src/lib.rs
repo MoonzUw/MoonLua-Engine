@@ -1,0 +1,102 @@
+//! MoonLua Engine: núcleo de uma engine nativa de Friday Night Funkin' em Rust.
+//!
+//! Módulos atuais:
+//! - [`chart`]: parser dos `.json` reais (base / Psych Engine).
+//! - [`audio`]: `Inst.ogg` + `Voices.ogg` via kira, relógio mestre em ms,
+//!   e o áudio dos menus ([`audio::MenuAudio`]).
+//! - [`rhythm`]: condutor, julgamentos, pontuação, combo, vida e notas.
+//! - [`render`]: receptoras, notas, sustains e HUD com macroquad.
+//! - [`noteskin`]: sprites oficiais das setas (`notes`, `noteStrumline`,
+//!   `NOTE_hold_assets`), com fallback geométrico.
+//! - [`sparrow`]: spritesheets Sparrow v2 (`.png` + `.xml`) e animações.
+//! - [`animate`]: texture atlas do Adobe Animate (formato BTA do FNF v0.8).
+//! - [`song`]: dificuldades, busca de charts e listagem de `assets/songs/`.
+//! - [`assets`]: resolução de caminhos (`assets/`, `preload/`, `shared/`).
+//! - [`mods`]: pasta `mods/` (descoberta, `modsList.txt`/`pack.json`, override de `assets/`, scripts);
+//!   [`mod_engine`]: engine/formato de cada mod pelo conteúdo; [`mods_menu`]: menu de mods (ativar, prioridade);
+//!   [`mod_thumb`]: miniatura de cada mod.
+//! - [`mods_browser`]: downloader de mods do GameBanana dentro do menu de mods; [`mod_download`]: rede, `.zip` e
+//!   instalação, sempre em threads próprias.
+//! - [`newgrounds`]: medalhas e placares do Newgrounds.io, ligadas por padrão (`newgrounds.json` muda ou desliga), sempre em thread própria.
+//!   [`medals_menu`]: lista de medalhas, aberta pelo Options.
+//! - [`online`]: modo Online (servidor de lobby, identidade opcional do Newgrounds, conferência dos arquivos), sempre em
+//!   thread própria; [`online_menu`]: a tela do lobby (criar, buscar, amigos);
+//!   [`rival_hud`]: placar do rival durante a música e o resultado no fim.
+//! - [`button_text`]: botões "MODS" e "ONLINE" do menu principal, montados com as letras dos botões oficiais.
+//! - [`menu`]: telas `Title`, `MainMenu` e `Freeplay`.
+//! - [`story`]: Story Mode (semanas de `data/levels`, recordes por semana).
+//! - [`options`]: tela de opções; [`settings`]: preferências e recordes em JSON.
+//! - [`alphabet`]: texto com a fonte Sparrow do FNF (`images/alphabet`).
+//! - [`character`]: personagens (JSON da Psych ou embutidos), idle/sing/miss.
+//! - [`stage`]: cenário com camadas/parallax e câmera no estilo FlxCamera.
+//! - [`healthicon`]: ícones de vida (`images/icons/icon-<id>.png`).
+//! - [`stage_script`]: comportamentos nativos de stage (tabela `NATIVE`) + scripts do mod.
+//! - [`merge`]: pasta `_merge/` dos mods (JSON Patch do Polymod) por cima de um JSON da base ou de outro mod.
+//! - [`script_entry`]: entrypoint de scripts (`.lua` = hook, `.hx`/`.hxc` = no-op + log).
+//! - [`lua_runtime`]: scripts `.lua` da Psych em sandbox (mlua), com limites de memória/tempo.
+//! - [`spectrum`]: espectro leve do `Inst` (FFT própria) ou da batida; [`visualizer`]: barras de áudio presas ao apoio de um
+//!   personagem ([`support`]).
+//! - [`scene`]: stage + BF + GF + oponente ligados aos eventos do gameplay.
+//! - [`play`]: o gameplay de uma música ([`play::PlayState`]): `step(dt, input, out)` com o [`play::KeyFrame`]
+//!   do frame e `render` (mundo + HUD) numa única lista do contrato `gfx`.
+//! - [`select_adapter`]: liga o crate `moonz_select` (Character Select + Freeplay
+//!   do V-Slice) ao macroquad/kira/VFS da engine.
+//! - [`startup`]: decide a abertura. Padrão = jogo completo (macroquad); o Select em wgpu só com
+//!   `--select` ou `MOONLUA_SELECT=1`.
+//! - `wgpu_host` (feature `wgpu-backend`): abre o Select em winit + wgpu no próprio `moonlua-engine`
+//!   (só quando pedido de forma explícita).
+//! - [`results`]: tela de resultados do FNF v0.8 (rank, contagem, personagem).
+//! - [`gfx`]: contrato interno de desenho independente de backend ([`gfx::RenderCmd`], [`gfx::RenderList`],
+//!   [`gfx::Painter2D`]), backend macroquad ([`gfx::mq::MqPainter2D`]) e métricas de frame pacing
+//!   ([`gfx::pacing::FramePacing`]: p50/p95/p99, 1%/0,1% low, maior dt, upload de textura).
+//!
+//! Próximas etapas previstas: sprites/tweens da API Lua.
+
+pub mod alphabet;
+pub mod animate;
+pub mod assets;
+pub mod audio;
+pub mod character;
+pub mod button_text;
+pub mod chart;
+pub mod color_adjust;
+pub mod gfx;
+pub mod host_flow;
+pub mod healthicon;
+pub mod lua_runtime;
+pub mod menu;
+pub mod merge;
+pub mod medals_menu;
+pub mod mod_download;
+pub mod mod_engine;
+pub mod mod_thumb;
+pub mod mods;
+pub mod mods_browser;
+pub mod mods_menu;
+pub mod newgrounds;
+pub mod noteskin;
+pub mod online;
+pub mod online_menu;
+pub mod options;
+pub mod play;
+pub mod render;
+pub mod results;
+pub mod rhythm;
+pub mod rival_hud;
+pub mod scene;
+pub mod script_entry;
+pub mod select_adapter;
+pub mod settings;
+pub mod song;
+pub mod sparrow;
+pub mod stage;
+pub mod stage_script;
+pub mod startup;
+pub mod story;
+pub mod spectrum;
+pub mod stage_look;
+pub mod support;
+pub mod visualizer;
+/// Backend winit + wgpu no binário principal (só com `--features wgpu-backend`).
+#[cfg(feature = "wgpu-backend")]
+pub mod wgpu_host;
