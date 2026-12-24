@@ -97,6 +97,7 @@ pub mod spectrum;
 pub mod stage_look;
 pub mod support;
 pub mod visualizer;
+pub mod window_mode;
 /// Backend winit + wgpu no binário principal (só com `--features wgpu-backend`).
 #[cfg(feature = "wgpu-backend")]
 pub mod wgpu_host;

@@ -31,7 +31,7 @@ Linux: precisa de `libasound2-dev` e `pkg-config` para o kira (cpal/ALSA).
 - Menus: setas/WASD navegam, Enter/Espaço confirma, Esc/Backspace volta
   (Esc no Title fecha o jogo). No Freeplay: esquerda/direita troca a
   dificuldade (Easy/Normal/Hard) e F5 relê `assets/songs/`.
-- Gameplay: A/S/W/D ou setas, Enter pausa, R reinicia, F1 debug,
+- Gameplay: A/S/W/D ou setas, Enter pausa, R reinicia, F1 debug, F11 tela cheia,
   Esc/Backspace volta ao Freeplay.
 - Story Mode: cima/baixo escolhe a semana (`data/levels/*.json`),
   esquerda/direita a dificuldade, Enter joga a semana inteira em sequência.

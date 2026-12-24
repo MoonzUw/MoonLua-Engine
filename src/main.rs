@@ -30,16 +30,18 @@ use moonlua_engine::render;
 use moonlua_engine::rival_hud;
 use moonlua_engine::results::{ResultsParams, ResultsState, Tallies, RESULTS_OUT_ENV};
 use moonlua_engine::select_adapter::{Resume, SelectScreen, SelectStep};
+use moonlua_engine::window_mode::{WindowMode, WINDOWED};
 use macroquad::prelude::*;
 use std::path::Path;
 use std::time::Instant;
 
-fn window_conf() -> Conf {
+fn window_conf(fullscreen: bool) -> Conf {
     Conf {
         window_title: "MoonLua Engine".to_owned(),
-        window_width: 1280,
-        window_height: 720,
+        window_width: WINDOWED.0 as i32,
+        window_height: WINDOWED.1 as i32,
         high_dpi: false,
+        fullscreen,
         ..Default::default()
     }
 }
@@ -331,11 +333,12 @@ fn main() {
     if decision.start == moonlua_engine::startup::Start::Select {
         eprintln!("[moonlua] Select em wgpu indisponível neste build (compile com --features wgpu-backend); abrindo o jogo completo.");
     }
-    macroquad::Window::from_config(window_conf(), game());
+    let fullscreen = Settings::load().fullscreen;
+    macroquad::Window::from_config(window_conf(fullscreen), game(WindowMode::new(fullscreen)));
     moonlua_engine::newgrounds::shutdown();
 }
 
-async fn game() {
+async fn game(mut window: WindowMode) {
     // Caminhos da linha de comando ficam absolutos antes de trocar de pasta.
     // `--select` só vale para o host wgpu; aqui nunca é uma pasta de música.
     let args: Vec<String> = moonlua_engine::startup::game_args(std::env::args().skip(1))
@@ -418,6 +421,11 @@ async fn game() {
 
     loop {
         probe.begin();
+        if is_key_pressed(KeyCode::F11) {
+            settings.fullscreen = !settings.fullscreen;
+            settings.save();
+        }
+        window.sync(settings.fullscreen);
         let dt = get_frame_time().min(0.1);
         ctx.flashing_lights = settings.flashing_lights;
         ctx.online.configure(&settings.online);

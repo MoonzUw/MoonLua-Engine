@@ -80,10 +80,11 @@ use crate::select_adapter::{select_roots, Resume, SelectScreen, SelectStep};
 use crate::settings::{SaveData, Settings};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
-use winit::event::WindowEvent;
+use winit::event::{ElementState, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::platform::pump_events::{EventLoopExtPumpEvents, PumpStatus};
-use winit::window::{Window, WindowId};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{Fullscreen, Window, WindowId};
 
 // -----------------------------------------------------------------------
 // Verificação de assets (roda 1×, na inicialização; aloca à vontade).
@@ -158,6 +159,10 @@ struct App {
     resized: Option<PhysicalSize<u32>>,
     error: Option<String>,
     input: WinitInput,
+    /// F11 apertado desde o último frame.
+    toggle_fullscreen: bool,
+    /// Modo já pedido à janela.
+    fullscreen: bool,
 }
 
 impl ApplicationHandler for App {
@@ -167,9 +172,11 @@ impl ApplicationHandler for App {
         }
         // Nasce oculta: `run_select` a mostra quando a tela já abriu (a carga dos assets bloqueia ~segundos
         // sem bombear eventos, e uma janela visível e travada vira "não está respondendo").
+        self.fullscreen = Settings::load().fullscreen;
         let attrs = Window::default_attributes()
             .with_title("MoonLua Engine (wgpu)")
             .with_inner_size(PhysicalSize::new(1280u32, 720u32))
+            .with_fullscreen(self.fullscreen.then_some(Fullscreen::Borderless(None)))
             .with_visible(false);
         match el.create_window(attrs) {
             Ok(w) => self.window = Some(Arc::new(w)),
@@ -182,6 +189,9 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => self.closed = true,
             WindowEvent::Resized(s) => self.resized = Some(s),
+            WindowEvent::KeyboardInput { event: KeyEvent { physical_key: PhysicalKey::Code(KeyCode::F11), state: ElementState::Pressed, repeat: false, .. }, is_synthetic: false, .. } => {
+                self.toggle_fullscreen = true;
+            }
             _ => {}
         }
     }
@@ -969,6 +979,15 @@ fn run_frames(host: &mut Host, live: &mut Live, stats: bool, allocs: Option<fn()
         let t_pump = Instant::now();
         if !host.pump() {
             break;
+        }
+        if std::mem::take(&mut host.app.toggle_fullscreen) {
+            live.flow.settings.fullscreen = !live.flow.settings.fullscreen;
+            live.flow.settings.save();
+        }
+        let full = live.flow.settings.fullscreen;
+        if host.app.fullscreen != full {
+            host.app.fullscreen = full;
+            live.painter.window().set_fullscreen(full.then_some(Fullscreen::Borderless(None)));
         }
         // Todos os `Resized` deste pump viraram um só (o último); tamanho igual não reconfigura.
         if let Some(s) = host.app.resized.take() {

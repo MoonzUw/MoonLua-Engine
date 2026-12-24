@@ -26,6 +26,7 @@ pub enum OptionItem {
     CameraZoom,
     Volume,
     ShowFps,
+    Fullscreen,
     /// Entrar e sair da conta do Newgrounds.
     Login,
     /// Abre a lista de medalhas do Newgrounds.
@@ -34,7 +35,7 @@ pub enum OptionItem {
 }
 
 impl OptionItem {
-    pub const ALL: [OptionItem; 12] = [
+    pub const ALL: [OptionItem; 13] = [
         Self::Downscroll,
         Self::Middlescroll,
         Self::GhostTapping,
@@ -44,6 +45,7 @@ impl OptionItem {
         Self::CameraZoom,
         Self::Volume,
         Self::ShowFps,
+        Self::Fullscreen,
         Self::Login,
         Self::Medals,
         Self::Reset,
@@ -60,6 +62,7 @@ impl OptionItem {
             Self::CameraZoom => "CAMERA ZOOM",
             Self::Volume => "VOLUME",
             Self::ShowFps => "FPS COUNTER",
+            Self::Fullscreen => "FULLSCREEN",
             Self::Login => "LOGIN IN NG",
             Self::Medals => "MEDALHAS",
             Self::Reset => "RESTAURAR PADRAO",
@@ -77,6 +80,7 @@ impl OptionItem {
             Self::CameraZoom => "Zoom da camera e da HUD a cada compasso.",
             Self::Volume => "Volume geral da musica e dos efeitos.",
             Self::ShowFps => "Mostra o FPS no canto da tela.",
+            Self::Fullscreen => "Tela cheia. F11 alterna em qualquer tela do jogo.",
             Self::Login => "Newgrounds desligado no newgrounds.json | Enter: ligar ate fechar o jogo e entrar",
             Self::Medals => "Enter: medalhas do Newgrounds.",
             Self::Reset => "Enter: volta todas as opcoes ao padrao.",
@@ -86,7 +90,7 @@ impl OptionItem {
     fn is_toggle(self) -> bool {
         matches!(
             self,
-            Self::Downscroll | Self::Middlescroll | Self::GhostTapping | Self::FlashingLights | Self::CameraZoom | Self::ShowFps
+            Self::Downscroll | Self::Middlescroll | Self::GhostTapping | Self::FlashingLights | Self::CameraZoom | Self::ShowFps | Self::Fullscreen
         )
     }
 
@@ -98,6 +102,7 @@ impl OptionItem {
             Self::FlashingLights => &mut s.flashing_lights,
             Self::CameraZoom => &mut s.camera_zoom,
             Self::ShowFps => &mut s.show_fps,
+            Self::Fullscreen => &mut s.fullscreen,
             _ => return None,
         })
     }
@@ -223,6 +228,8 @@ pub struct OptionsState {
     /// Mesmos valores com setas (`"< 35 ms >"`), usados na linha ativa.
     values_arrows: Vec<String>,
     dirty: bool,
+    /// Tela cheia mostrada na lista: o F11 muda a opção por fora desta tela.
+    fullscreen: bool,
     /// Algo mudou desde que a tela abriu (o laço principal salva).
     pub changed: bool,
     medals: Option<MedalsScreen>,
@@ -245,6 +252,7 @@ impl OptionsState {
             values: vec![String::new(); OptionItem::ALL.len()],
             values_arrows: vec![String::new(); OptionItem::ALL.len()],
             dirty: true,
+            fullscreen: false,
             changed: false,
             medals: None,
             medal_art: MedalArt::default(),
@@ -320,6 +328,10 @@ impl OptionsState {
             self.changed = true;
             self.dirty = true;
             ctx.audio.play(if item == OptionItem::Reset { MenuSfx::Confirm } else { MenuSfx::Scroll });
+        }
+        if self.fullscreen != settings.fullscreen {
+            self.fullscreen = settings.fullscreen;
+            self.dirty = true;
         }
         if self.dirty {
             for ((out, arrows), item) in self.values.iter_mut().zip(&mut self.values_arrows).zip(OptionItem::ALL) {
@@ -465,6 +477,12 @@ mod tests {
         st.update(&press(|i| i.accept = true), 0.016, &mut ctx, &mut s);
         assert!(s.downscroll && st.changed);
         assert_eq!(st.values[0], "ON");
+        // F11 (fora desta tela) atualiza o valor mostrado.
+        let row = OptionItem::ALL.iter().position(|i| *i == OptionItem::Fullscreen).expect("linha");
+        assert_eq!(st.values[row], "ON");
+        s.fullscreen = false;
+        st.update(&MenuInput::default(), 0.016, &mut ctx, &mut s);
+        assert_eq!(st.values[row], "OFF");
         // Volta pelo topo para o último item (Reset) e restaura.
         st.update(&press(|i| i.up = true), 0.016, &mut ctx, &mut s);
         assert_eq!(st.current(), OptionItem::Reset);

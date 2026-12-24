@@ -44,6 +44,8 @@ pub struct Settings {
     /// Volume geral, 0..=100.
     pub volume: u8,
     pub show_fps: bool,
+    /// Tela cheia (F11 alterna em qualquer tela).
+    pub fullscreen: bool,
     /// Servidor de lobby e identidade ([`crate::online`]).
     #[serde(deserialize_with = "OnlineConfig::lenient")]
     pub online: OnlineConfig,
@@ -61,6 +63,7 @@ impl Default for Settings {
             camera_zoom: true,
             volume: 100,
             show_fps: false,
+            fullscreen: true,
             online: OnlineConfig::default(),
         }
     }
@@ -286,7 +289,7 @@ mod tests {
         assert_eq!(back, s);
         // Campos ausentes usam o padrão; lixo vira padrão.
         let partial = Settings::from_json(r#"{"downscroll": true, "campo_novo": 1}"#);
-        assert!(partial.downscroll && partial.ghost_tapping && partial.volume == 100);
+        assert!(partial.downscroll && partial.ghost_tapping && partial.volume == 100 && partial.fullscreen);
         assert_eq!(Settings::from_json("nada"), Settings::default());
     }
 
