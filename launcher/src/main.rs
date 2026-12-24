@@ -38,11 +38,14 @@ mod i18n;
 #[allow(dead_code)] // The launcher only uses part of the engine's client.
 mod engine_dl;
 mod funkin_assets;
+mod ready;
 mod installer;
 mod package;
 
 use funkin_assets::Fetch;
 use i18n::Lang;
+
+use ready::Ready;
 
 use installer::{Lv, Msg, Outcome, Request, StepState, Target};
 
@@ -670,6 +673,9 @@ struct App {
     inst_last: Option<Outcome>,
     logo: Option<(egui::TextureHandle, Vec2)>,
     icon: Option<(egui::TextureHandle, Vec2)>,
+    /// O jogo em `ready_dir` está pronto para abrir. Conferido ao abrir, ao trocar de pasta e depois de instalar.
+    ready: Ready,
+    ready_dir: PathBuf,
 }
 
 impl App {
@@ -691,8 +697,10 @@ impl App {
             check_assets(&if p.is_absolute() { p } else { base.join(p) }, &cfg.font, cfg.language)
         };
         let lang0 = cfg.language;
-        Self {
+        let mut app = Self {
             assets,
+            ready: Ready::default(),
+            ready_dir: PathBuf::new(),
             saved: cfg.clone(),
             cfg,
             cfg_path,
@@ -721,11 +729,16 @@ impl App {
             inst_last: None,
             logo: load_tex(&cc.egui_ctx, "moonlua-logo", LOGO_PNG),
             icon: load_tex(&cc.egui_ctx, "moonlua-icon", installer::ICON_PNG),
-        }
+        };
+        app.refresh_assets();
+        app
     }
 
     fn refresh_assets(&mut self) {
-        self.assets = check_assets(&self.project_path(), &self.cfg.font, self.cfg.language);
+        let game = self.project_path();
+        self.assets = check_assets(&game, &self.cfg.font, self.cfg.language);
+        self.ready = Ready::check(&game, Target::host());
+        self.ready_dir = game;
     }
 
     fn running(&self) -> bool {
@@ -864,6 +877,11 @@ impl App {
             return;
         }
         self.refresh_assets();
+        if !self.ready.can_play() {
+            let l = self.cfg.language;
+            self.notice = Some((Level::Warn, self.ready.explain(l)));
+            return;
+        }
         let dir = self.project_path();
         let line = self.cfg.command_line(select);
         let args = split_args(self.cfg.command_for(select));
@@ -977,8 +995,15 @@ impl App {
         if p.is_absolute() { p } else { self.base_dir().join(p) }
     }
 
+    /// De onde instalar: o código-fonte ou uma release já compilada (`true`).
+    fn install_source(&self) -> (PathBuf, bool) {
+        let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
+        installer::install_source(self.project_path(), exe_dir.as_deref(), Target::host())
+    }
+
     fn install_request(&self, check_only: bool) -> Request {
         let host = Target::host();
+        let (project, prebuilt) = self.install_source();
         let target = self.cfg.install_target.unwrap_or(host);
         let install_dir = if self.cfg.install_dir.trim().is_empty() {
             installer::default_install_dir(target, host, &self.base_dir())
@@ -991,12 +1016,13 @@ impl App {
             target,
             host,
             lang: self.cfg.language,
-            project: self.project_path(),
+            project,
             install_dir,
             pack_src: (!pack.is_empty()).then(|| self.user_path(pack)),
             pack_name: if name.is_empty() { "funkin.assets".to_owned() } else { name.to_owned() },
             full_pack: self.cfg.install_full_pack,
-            project_assets: self.cfg.install_project_assets,
+            // Os assets que já estiverem na release fazem parte do jogo.
+            project_assets: self.cfg.install_project_assets || prebuilt,
             build_wgpu: self.cfg.install_wgpu,
             shortcut: self.cfg.install_shortcut,
             allow_in_project: self.inst_allow_inside,
@@ -1006,6 +1032,7 @@ impl App {
             fetch: if self.cfg.install_fetch_assets { Fetch::Missing } else { Fetch::Off },
             assets_only: false,
             reuse_assets: None,
+            prebuilt,
         }
     }
 
@@ -1023,8 +1050,10 @@ impl App {
             return;
         }
         let mut req = self.install_request(false);
-        if !req.project.join("Cargo.toml").is_file() {
-            req.install_dir = req.project.clone();
+        // A pasta que o JOGAR usa, que depois de instalar é a de instalação.
+        let game = self.project_path();
+        if !game.join("Cargo.toml").is_file() {
+            req.install_dir = game;
         }
         req.fetch = Fetch::Repair;
         req.assets_only = true;
@@ -1066,6 +1095,18 @@ impl App {
         }
     }
 
+    /// O launcher copiado de uma release ganha um `launcher.toml` próprio, com caminhos relativos. Um que já exista fica.
+    fn write_installed_config(&mut self, o: &Outcome) {
+        let path = o.install_dir.join("launcher.toml");
+        if path.exists() || !o.install_dir.join(Target::host().exe(installer::LAUNCHER_BIN)).is_file() {
+            return;
+        }
+        let cfg = Config { language: self.cfg.language, ..other_target_config(o) };
+        if let Err(e) = save_config(&path, &cfg) {
+            self.push_log(Kind::Warn, e);
+        }
+    }
+
     /// Aplica o resultado: atualiza o `launcher.toml` (com backup `.bak`) no SO atual, ou grava
     /// `<destino>/launcher.toml` quando o alvo é o outro SO.
     fn finish_install(&mut self, o: Outcome) {
@@ -1076,6 +1117,7 @@ impl App {
         let mut msg = o.summary.clone();
         if o.ok && !o.check_only && !o.assets_only {
             if o.target == Some(Target::host()) {
+                self.write_installed_config(&o);
                 let notes = apply_outcome(&mut self.cfg, &o);
                 let bak = PathBuf::from(format!("{}.bak", self.cfg_path.display()));
                 if self.cfg_path.is_file() {
@@ -1115,7 +1157,7 @@ impl App {
         let l = self.cfg.language;
         let req = self.install_request(false);
         let (p, d) = (req.project.canonicalize().unwrap_or_else(|_| req.project.clone()), req.install_dir.canonicalize().unwrap_or_else(|_| req.install_dir.clone()));
-        let inside = d.starts_with(&p) || p.starts_with(&d);
+        let inside = !req.prebuilt && (d.starts_with(&p) || p.starts_with(&d));
         let mut allow = self.inst_allow_inside;
         let (mut go, mut cancel) = (false, false);
         egui::Window::new(ts!(l, "Confirm installation", "Confirmar instalação", "Confirmar instalación"))
@@ -1126,9 +1168,13 @@ impl App {
                 ui.set_max_width(560.0);
                 ui.label(RichText::new(tr!(l, "{} in {}", "{} em {}", "{} en {}", req.target.label(), req.install_dir.display())).strong());
                 ui.label(muted(tr!(l, "project: {}", "projeto: {}", "proyecto: {}", req.project.display())));
-                ui.label(muted(ts!(l, "Will run cargo build --release (game and, if checked, the wgpu target), copy binaries and assets, create scripts/shortcut and update launcher.toml (copy in launcher.toml.bak).", "Vai rodar cargo build --release (jogo e, se marcado, o alvo wgpu), copiar binários e assets, criar scripts/atalho e atualizar o launcher.toml (cópia em launcher.toml.bak).", "Ejecutará cargo build --release (juego y, si está marcado, el destino wgpu), copiará binarios y assets, creará scripts/acceso directo y actualizará launcher.toml (copia en launcher.toml.bak).")));
-                ui.label(RichText::new(ts!(l, "Never writes to: src/audio.rs, src/select_adapter/vfs.rs, src/main.rs, Cargo.toml and moonz_select/ (hash checked before and after).", "Nunca grava em: src/audio.rs, src/select_adapter/vfs.rs, src/main.rs, Cargo.toml e moonz_select/ (hash conferido antes e depois).", "Nunca escribe en: src/audio.rs, src/select_adapter/vfs.rs, src/main.rs, Cargo.toml y moonz_select/ (hash comprobado antes y después).")).color(GREEN).size(13.0));
-                if req.target != req.host {
+                if req.prebuilt {
+                    ui.label(muted(ts!(l, "Prebuilt release: copies the game and the launcher, installs the assets, creates scripts/shortcut and updates launcher.toml (copy in launcher.toml.bak). Rust is not needed.", "Release pré-compilada: copia o jogo e o launcher, instala os assets, cria scripts/atalho e atualiza o launcher.toml (cópia em launcher.toml.bak). Não precisa do Rust.", "Release precompilada: copia el juego y el launcher, instala los assets, crea scripts/acceso directo y actualiza launcher.toml (copia en launcher.toml.bak). No necesita Rust.")));
+                } else {
+                    ui.label(muted(ts!(l, "Will run cargo build --release (game and, if checked, the wgpu target), copy binaries and assets, create scripts/shortcut and update launcher.toml (copy in launcher.toml.bak).", "Vai rodar cargo build --release (jogo e, se marcado, o alvo wgpu), copiar binários e assets, criar scripts/atalho e atualizar o launcher.toml (cópia em launcher.toml.bak).", "Ejecutará cargo build --release (juego y, si está marcado, el destino wgpu), copiará binarios y assets, creará scripts/acceso directo y actualizará launcher.toml (copia en launcher.toml.bak).")));
+                    ui.label(RichText::new(ts!(l, "Never writes to: src/audio.rs, src/select_adapter/vfs.rs, src/main.rs, Cargo.toml and moonz_select/ (hash checked before and after).", "Nunca grava em: src/audio.rs, src/select_adapter/vfs.rs, src/main.rs, Cargo.toml e moonz_select/ (hash conferido antes e depois).", "Nunca escribe en: src/audio.rs, src/select_adapter/vfs.rs, src/main.rs, Cargo.toml y moonz_select/ (hash comprobado antes y después).")).color(GREEN).size(13.0));
+                }
+                if req.target != req.host && !req.prebuilt {
                     ui.label(RichText::new(ts!(l, "Other OS: cross build only if the rustup target + linker exist; otherwise it only prepares the folder, the assets and its launcher.toml.", "Outro SO: build cruzado só se rustup target + linker existirem; senão só prepara a pasta, os assets e o launcher.toml dela.", "Otro SO: compilación cruzada solo si existen el target de rustup y el linker; si no, solo prepara la carpeta, los assets y su launcher.toml.")).color(AMBER).size(13.0));
                 }
                 if inside {
@@ -1782,6 +1828,13 @@ impl App {
         });
 
         ui.add_space(6.0);
+        if self.ready_dir != self.project_path() {
+            self.refresh_assets();
+        }
+        let start = ready::start_button(&self.ready, self.installing());
+        if start != ready::Start::Shown && !self.running() {
+            self.not_ready(ui, ctx, start);
+        }
         ui.horizontal(|ui| {
             let running = self.running();
             if running {
@@ -1789,7 +1842,7 @@ impl App {
                 if ui.add(big_button(label, RED, Color32::BLACK)).clicked() {
                     self.stop();
                 }
-            } else {
+            } else if start == ready::Start::Shown {
                 if ui.add(big_button(ts!(l, "PLAY", "JOGAR", "JUGAR"), PURPLE, Color32::WHITE)).clicked() {
                     self.play(ctx, false);
                 }
@@ -1828,9 +1881,41 @@ impl App {
                         .size(13.0),
                 );
             }
-            if !self.project_path().join("Cargo.toml").exists() {
+            let game = self.project_path();
+            if !game.join("Cargo.toml").exists() && !installer::is_prebuilt(&game, Target::host()) {
                 ui.label(RichText::new(ts!(l, "Cargo.toml not found in that folder: adjust project_dir in Options.", "Cargo.toml não encontrado nessa pasta: ajuste project_dir em Opções.", "Cargo.toml no encontrado en esa carpeta: ajusta project_dir en Opciones.")).color(AMBER).size(13.0));
             }
+        });
+    }
+
+    /// No lugar do JOGAR enquanto o jogo não está pronto: o que falta e como resolver, ou o progresso.
+    fn not_ready(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, start: ready::Start) {
+        let l = self.cfg.language;
+        let working = start == ready::Start::Working;
+        card_frame(CARD, if working { CYAN } else { AMBER }).show(ui, |ui| {
+            ui.set_width(ui.available_width() - 34.0);
+            if working {
+                caption(ui, CYAN, ts!(l, "Installing", "Instalando", "Instalando"));
+                let done = self.inst_steps.iter().filter(|s| !matches!(s, StepState::Pending | StepState::Running)).count();
+                ui.add(egui::ProgressBar::new(done as f32 / installer::STEP_COUNT as f32).show_percentage().animate(true));
+                ui.label(muted(&self.inst_detail));
+                if ui.add(big_button(ts!(l, "CANCEL", "CANCELAR", "CANCELAR"), RED, Color32::BLACK)).clicked() {
+                    self.cancel_install();
+                }
+                return;
+            }
+            caption(ui, AMBER, ts!(l, "Not ready to play", "Ainda não está pronto para jogar", "Aún no está listo para jugar"));
+            ui.label(RichText::new(self.ready.explain(l)).color(AMBER));
+            ui.horizontal(|ui| {
+                if ui.add(big_button(ts!(l, "INSTALL", "INSTALAR", "INSTALAR"), PURPLE, Color32::WHITE)).clicked() {
+                    self.page = Page::Install;
+                    self.inst_confirm = true;
+                }
+                // Sem o jogo, os assets sozinhos não resolvem.
+                if self.ready.game && ui.add(big_button(ts!(l, "REPAIR ASSETS", "REPARAR ASSETS", "REPARAR ASSETS"), CARD_HI, TEXT)).clicked() {
+                    self.repair_assets(ctx);
+                }
+            });
         });
     }
 

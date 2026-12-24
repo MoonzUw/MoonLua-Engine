@@ -3,7 +3,7 @@
 
 use super::browser::safe_link;
 use super::medals::{on_login, Account, Board};
-use super::{icons, parse, parse_scores, request, Call, Cmd, Config, Gateway, NgError, QUEUE};
+use super::{icons, parse, parse_scores, parse_signed, request, sign_request, Call, Cmd, Config, Gateway, NgError, QUEUE, SECURE};
 use crate::mod_download::{Cancel, DlError};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -150,7 +150,7 @@ impl Worker {
         self.queue.iter().filter(|j| self.can_run(j)).map(|j| j.at).chain(session).min()
     }
 
-    /// No máximo um pedido à rede.
+    /// No máximo um pedido ao Newgrounds (com a assinatura dele antes, quando precisa).
     fn step(&mut self, now: Instant) {
         if self.session != Session::Off && self.session_at <= now {
             return self.step_session(now);
@@ -160,11 +160,22 @@ impl Worker {
         }
     }
 
+    /// `None` = esta chamada não precisa da assinatura do servidor.
+    fn sign(&self, component: &str, parameters: &Value) -> Result<Option<String>, NgError> {
+        if !SECURE.contains(&component) || !self.cfg.signed_by_server() {
+            return Ok(None);
+        }
+        let reply = self.gateway.sign(&sign_request(component, parameters), &self.cancel)?;
+        parse_signed(&reply).map(Some)
+    }
+
     /// O resultado e a hora em que ele chegou.
     fn ask(&self, session: Option<&str>, component: &str, parameters: Value, now: Instant) -> (Result<Value, NgError>, Instant) {
         let start = Instant::now();
-        let body = request(&self.cfg, session, component, parameters);
-        let r = self.gateway.send(&body, &self.cancel).map_err(NgError::from).and_then(|b| parse(&b));
+        let r = self.sign(component, &parameters).and_then(|signed| {
+            let body = request(&self.cfg, session, component, parameters, signed);
+            self.gateway.send(&body, &self.cancel).map_err(NgError::from).and_then(|b| parse(&b))
+        });
         if self.cfg.debug {
             eprintln!("[newgrounds] {component}: {}", r.as_ref().err().map_or("ok".into(), NgError::to_string));
         }
@@ -454,6 +465,11 @@ mod tests {
             s.1.push(serde_json::from_str(body).expect("json"));
             s.0.pop_front().unwrap_or(Err(down()))
         }
+
+        /// Anotado com `"sign"`, na mesma fila de respostas.
+        fn sign(&self, body: &str, cancel: &Cancel) -> Reply {
+            self.send(&json!({ "sign": serde_json::from_str::<Value>(body).expect("json") }).to_string(), cancel)
+        }
     }
 
     impl Fake {
@@ -521,6 +537,49 @@ mod tests {
 
     fn secs(s: u64) -> Duration {
         Duration::from_secs(s)
+    }
+
+    /// A chave de zeros do código público.
+    fn unsigned() -> (Worker, Fake, Instant) {
+        let (mut w, f, now) = worker(Session::Ready("sessao".into()));
+        w.cfg.encryption_key = Config::resolve(None).encryption_key;
+        (w, f, now)
+    }
+
+    fn signed() -> Reply {
+        Ok(br#"{"ok":true,"data":{"secure":"QUJD"}}"#.to_vec())
+    }
+
+    #[test]
+    fn without_the_key_the_server_signs_and_never_sees_the_session() {
+        let (mut w, f, now) = unsigned();
+        w.push(Call::Medal(5), now);
+        f.reply(signed()).reply(ok(json!({"medal":{"name":"x"}})));
+        w.step(now);
+        let sent = f.0.lock().expect("lock").1.clone();
+        assert_eq!(sent[0], json!({"sign":{"component":"Medal.unlock","id":5}}));
+        assert_eq!((&sent[1]["execute"], &sent[1]["session_id"]), (&json!({"secure":"QUJD"}), &json!("sessao")));
+        assert!(sent.len() == 2 && w.queue.is_empty() && !sent[0].to_string().contains("sessao"));
+        // O que não é cifrado vai direto.
+        w.push(Call::MedalList, now);
+        f.reply(ok(json!({"medals":[]})));
+        w.step(now);
+        assert_eq!(f.0.lock().expect("lock").1[2]["execute"]["component"], "Medal.getList");
+    }
+
+    #[test]
+    fn a_server_that_cannot_sign_yet_is_retried_and_a_refusal_is_final() {
+        let (mut w, f, now) = unsigned();
+        w.push(Call::Medal(5), now);
+        f.reply(Err(DlError::Http(503))).reply(signed()).reply(ok(json!({"medal":{}})));
+        w.step(now);
+        assert_eq!((w.queue.len(), f.sent().len()), (1, 1), "nada foi ao Newgrounds sem assinatura");
+        w.step(now + secs(3));
+        assert!(w.queue.is_empty() && f.sent().len() == 3);
+        w.push(Call::Medal(6), now);
+        f.reply(Ok(br#"{"ok":false,"error":{"code":"refused"}}"#.to_vec()));
+        w.step(now);
+        assert!(w.queue.is_empty() && f.sent().len() == 4);
     }
 
     #[test]

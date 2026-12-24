@@ -14,6 +14,7 @@ target/
 /assets/videos/
 /assets/tutorial/
 /assets/LICENSE.md
+/assets/moonlua-assets.txt
 /.funkin-assets/
 # Pacote oficial ligado/copiado como dependência do overlay do Character Select/Freeplay.
 /dependencies
@@ -40,3 +41,5 @@ Thumbs.db
 /launcher.toml.bak
 /moonlua_*.txt
 /moonlua-launcher.log
+# A chave do Newgrounds do servidor.
+newgrounds.env

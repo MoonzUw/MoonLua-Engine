@@ -60,6 +60,8 @@ const SKIP: [&str; 8] = [
 const WORK: &str = ".funkin-assets";
 /// Existe em `assets/` enquanto os arquivos são trocados: se algo parar no meio, a pasta conta como incompleta.
 const BUSY: &str = ".moonlua-incomplete";
+/// Lista do que o último download instalou, um caminho por linha: qualquer arquivo que suma depois é notado.
+const LIST: &str = "moonlua-assets.txt";
 const MB: u64 = 1024 * 1024;
 
 pub const FLAG: &str = "--fetch-assets";
@@ -101,6 +103,11 @@ fn has(p: &Path) -> bool {
 
 /// O que falta em `assets` (vazio = completa).
 pub fn missing(assets: &Path) -> Vec<String> {
+    missing_in(&[assets.to_path_buf()])
+}
+
+/// O mesmo, com cada arquivo em qualquer uma das pastas: o jogo também lê `dependencies/<nome>/`.
+pub fn missing_in(roots: &[PathBuf]) -> Vec<String> {
     let mut want: Vec<String> = REQUIRED.iter().map(|s| (*s).to_owned()).collect();
     for (week, songs) in WEEKS {
         want.push(format!("preload/data/levels/{week}.json"));
@@ -110,11 +117,30 @@ pub fn missing(assets: &Path) -> Vec<String> {
             want.push(format!("songs/{s}/Inst.ogg"));
         }
     }
-    want.retain(|r| !has(&assets.join(r)));
-    if assets.join(BUSY).exists() {
-        want.push(BUSY.to_owned());
+    want.retain(|r| !roots.iter().any(|root| has(&root.join(r))));
+    for root in roots {
+        if root.join(BUSY).exists() {
+            want.push(BUSY.to_owned());
+        }
+        let list = fs::read_to_string(root.join(LIST)).unwrap_or_default();
+        want.extend(list.lines().filter(|l| !l.is_empty() && !root.join(l).is_file()).map(str::to_owned));
     }
+    want.sort();
+    want.dedup();
     want
+}
+
+/// Caminhos dos arquivos de `dir`, relativos a `root` e com `/`.
+fn list_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<()> {
+    for e in fs::read_dir(dir)? {
+        let p = e?.path();
+        if p.is_dir() {
+            list_files(root, &p, out)?;
+        } else if let Ok(rel) = p.strip_prefix(root) {
+            out.push(rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"));
+        }
+    }
+    Ok(())
 }
 
 /// Baixa `url` e instala em `<game>/assets/`. Arquivos que não são do pacote ficam onde estão.
@@ -149,12 +175,16 @@ fn run(http: &dyn Http, url: &str, work: &Path, assets: &Path, cancel: &Cancel, 
     if !missing(&root).is_empty() {
         return Err(DlError::BadZip("faltam arquivos do jogo no pacote"));
     }
+    let mut files = Vec::new();
+    list_files(&root, &root, &mut files)?;
+    files.sort();
     cancel.check()?;
     report(Progress::Install);
     fs::create_dir_all(assets)?;
     let busy = assets.join(BUSY);
     fs::write(&busy, b"")?;
     merge(&root, assets)?;
+    fs::write(assets.join(LIST), files.join("\n") + "\n")?;
     Ok(fs::remove_file(busy)?)
 }
 
@@ -411,6 +441,27 @@ pub mod tests {
         fs::remove_file(a.join(BUSY)).expect("rm");
         fs::write(a.join("songs/ugh/Inst.ogg"), b"").expect("w");
         assert_eq!(missing(&a), ["songs/ugh/Inst.ogg"], "arquivo vazio");
+        let _ = fs::remove_dir_all(&g);
+    }
+
+    #[test]
+    fn a_file_that_disappears_later_is_noticed() {
+        let g = tmp("lista");
+        go(&Fake(package(""), None), &g).expect("instalar");
+        let a = g.join("assets");
+        assert!(missing(&a).is_empty());
+        // Não está em `REQUIRED`: só a lista do download sabe dele.
+        fs::remove_file(a.join("LICENSE.md")).expect("rm");
+        assert_eq!(missing(&a), ["LICENSE.md"]);
+        go(&Fake(package(""), None), &g).expect("reparar");
+        assert!(missing(&a).is_empty());
+        // Metade em cada pasta também serve.
+        let dep = g.join("dependencies/funkin");
+        fs::create_dir_all(dep.join("songs")).expect("mkdir");
+        fs::rename(a.join("songs/ugh"), dep.join("songs/ugh")).expect("mv");
+        fs::remove_file(a.join(LIST)).expect("rm");
+        assert_eq!(missing(&a), ["songs/ugh/Inst.ogg"]);
+        assert!(missing_in(&[a, dep]).is_empty());
         let _ = fs::remove_dir_all(&g);
     }
 

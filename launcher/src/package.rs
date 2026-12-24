@@ -10,7 +10,7 @@
 
 use crate::funkin_assets::Fetch;
 use crate::i18n::Lang;
-use crate::installer::{self, Lv, Msg, Outcome, Request, Sink, Target};
+use crate::installer::{self, LAUNCHER_BIN, Lv, Msg, Outcome, Request, Sink, Target};
 use crate::{load_config, other_target_config, save_config};
 use std::ffi::OsString;
 use std::fs;
@@ -23,7 +23,6 @@ pub const FLAG: &str = "--package-windows";
 pub const TRIPLE: &str = "x86_64-pc-windows-gnu";
 /// Também marca a pasta como criada por este comando: sem ele, uma pasta com arquivos nunca é apagada.
 const SUMS: &str = "SHA256SUMS.txt";
-const LAUNCHER_BIN: &str = "moonlua-launcher";
 const DEFAULT_NAME: &str = "MoonLua-Engine-windows-x86_64";
 
 /// DLLs do MinGW que não existem num Windows limpo (o `.exe` não pode depender delas).
@@ -240,6 +239,7 @@ fn package(opts: Opts, l: Lang, sink: &Sink) -> Result<String, String> {
         fetch: opts.fetch,
         assets_only: false,
         reuse_assets: Some(out.join("assets")),
+        prebuilt: false,
     };
     let o = installer::run(req, Arc::clone(sink), Arc::new(AtomicBool::new(false)));
     if !o.ok || opts.check {

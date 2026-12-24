@@ -23,7 +23,7 @@ cargo run --release
 
 Needs Rust 1.85 or newer, a C compiler and, on Linux, the ALSA development files. The FNF assets are not in this repository: the [launcher](launcher/README.md) downloads them. Engine documentation (Portuguese): [docs/ENGINE.md](docs/ENGINE.md).
 
-`src/newgrounds/default.json` has a placeholder encryption key, so builds from source cannot unlock Newgrounds medals or post scores.
+`src/newgrounds/default.json` has a placeholder encryption key. Newgrounds medals and scores are signed by the official MoonLua server, which holds the real one.
 
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-support-c44dff?logo=ko-fi&logoColor=white)](https://ko-fi.com/moonzuw)
 

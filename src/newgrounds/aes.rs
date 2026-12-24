@@ -1,7 +1,6 @@
 //! O que o gateway pede para o campo `secure`: AES-128 em CBC (PKCS#7), IV aleatório na frente, tudo em Base64.
 //!
-//! Só cifra, sem crate nova. Segundo o próprio Newgrounds isto só disfarça o tráfego: a chave vai junto com o jogo. Não
-//! use para guardar segredos.
+//! Só cifra, sem crate nova. O `moonlua-server` tem uma cópia exata deste arquivo: é lá que fica a chave do projeto.
 
 use std::hash::{BuildHasher, Hasher, RandomState};
 

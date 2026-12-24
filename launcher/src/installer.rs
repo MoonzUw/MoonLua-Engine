@@ -30,6 +30,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Name of the game binary (package `moonlua-engine`).
 pub const GAME_BIN: &str = "moonlua-engine";
+/// Name of the launcher binary (package `moonlua-launcher`).
+pub const LAUNCHER_BIN: &str = "moonlua-launcher";
+/// Opens the launcher in its own folder, where its `launcher.toml` is (Linux package only).
+const LAUNCHER_SH: &str = "moonlua-launcher.sh";
 /// `rust-version` of the engine.
 pub const MIN_RUST: (u32, u32) = (1, 85);
 
@@ -166,6 +170,26 @@ pub struct Request {
     pub assets_only: bool,
     /// A complete `assets/` to copy instead of downloading again (the previous release).
     pub reuse_assets: Option<PathBuf>,
+    /// `project` is an already built release ([`is_prebuilt`]): copy its files instead of building.
+    pub prebuilt: bool,
+}
+
+/// An already built release: the game executable is there and the source code is not.
+pub fn is_prebuilt(dir: &Path, host: Target) -> bool {
+    dir.join(host.exe(GAME_BIN)).is_file() && !dir.join("Cargo.toml").exists()
+}
+
+/// Where the installation comes from, and whether it is a prebuilt release. The source code in `project` wins; then
+/// the release next to the launcher (it may have been opened from another folder), then a release in `project`.
+pub fn install_source(project: PathBuf, launcher_dir: Option<&Path>, host: Target) -> (PathBuf, bool) {
+    if project.join("Cargo.toml").is_file() {
+        return (project, false);
+    }
+    if let Some(d) = launcher_dir.filter(|d| is_prebuilt(d, host)) {
+        return (d.to_path_buf(), true);
+    }
+    let prebuilt = is_prebuilt(&project, host);
+    (project, prebuilt)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -668,6 +692,11 @@ impl Cx {
     fn install_file(&self, src: &Path, dst: &Path) -> Result<(), String> {
         let l = self.lang();
         self.guard(dst)?;
+        // Moving `dst` out of the way would remove the source itself.
+        if dst.exists() && norm(src) == norm(dst) {
+            self.log(Lv::Out, tr!(l, "  {} is already in place", "  {} já está no lugar", "  {} ya está en su lugar", dst.display()));
+            return Ok(());
+        }
         if let Some(p) = dst.parent() {
             self.mkdir(p)?;
         }
@@ -828,10 +857,50 @@ fn source_candidates(req: &Request) -> Vec<Source> {
 
 // ───────────────────────────── steps ─────────────────────────────
 
+/// Step 1 for a release: it only has the executables of one system, and is never copied into itself.
+fn prebuilt_paths(cx: &Cx) -> StepResult {
+    let r = &cx.req;
+    let l = cx.lang();
+    let (tl, src) = (r.target.label(), r.project.display());
+    cx.log(Lv::Out, tr!(l, "  prebuilt release: {src} (nothing to build)", "  release pré-compilada: {src} (nada a compilar)", "  release precompilada: {src} (nada que compilar)"));
+    if !r.project.join(r.target.exe(GAME_BIN)).is_file() {
+        return Err(tr!(
+            l,
+            "this release has no {GAME_BIN} for {tl}: download the {tl} package",
+            "esta release não tem o {GAME_BIN} para {tl}: baixe o pacote de {tl}",
+            "esta release no tiene {GAME_BIN} para {tl}: descarga el paquete de {tl}"
+        ));
+    }
+    cx.log(Lv::Out, tr!(l, "  destination: {}", "  destino: {}", "  destino: {}", r.install_dir.display()));
+    let d = norm(&r.install_dir);
+    if ["assets", "mods"].iter().any(|sub| d.starts_with(norm(&r.project.join(sub)))) {
+        return Err(ts!(
+            l,
+            "the destination is inside the release's assets/ or mods/: choose another folder",
+            "o destino está dentro de assets/ ou mods/ da release: escolha outra pasta",
+            "el destino está dentro de assets/ o mods/ de la release: elige otra carpeta"
+        )
+        .to_owned());
+    }
+    Ok(StepState::Ok)
+}
+
+/// Files of a release besides the game: the launcher (so the installed game can be repaired) and the mods guide.
+fn copy_prebuilt_extras(cx: &Cx) -> Result<(), String> {
+    let r = &cx.req;
+    for rel in [PathBuf::from(r.target.exe(LAUNCHER_BIN)), PathBuf::from(LAUNCHER_SH), Path::new("mods").join("README.md")] {
+        let src = r.project.join(&rel);
+        if src.is_file() {
+            cx.install_file(&src, &r.install_dir.join(&rel))?;
+        }
+    }
+    Ok(())
+}
+
 fn step_paths(cx: &Cx, w: &mut Work) -> StepResult {
     let r = &cx.req;
     let l = cx.lang();
-    if !r.project.join("Cargo.toml").is_file() {
+    if !r.prebuilt && !r.project.join("Cargo.toml").is_file() {
         let p = r.project.display();
         return Err(tr!(
             l,
@@ -842,6 +911,9 @@ fn step_paths(cx: &Cx, w: &mut Work) -> StepResult {
     }
     if r.install_dir.as_os_str().is_empty() {
         return Err(ts!(l, "empty install folder", "pasta de instalação vazia", "carpeta de instalación vacía").to_owned());
+    }
+    if r.prebuilt {
+        return prebuilt_paths(cx);
     }
     w.triple = r.target.cross_triple(r.host);
     let (tl, hl) = (r.target.label(), r.host.label());
@@ -1031,6 +1103,7 @@ fn step_libs(cx: &Cx, _w: &mut Work) -> StepResult {
         return Ok(StepState::Skipped);
     }
     match target {
+        Target::Linux if cx.req.prebuilt => libs_linux_runtime(cx, StepState::Ok),
         Target::Linux => libs_linux(cx),
         Target::Windows => libs_windows(cx),
     }
@@ -1087,7 +1160,12 @@ fn libs_linux(cx: &Cx) -> StepResult {
             cx.log(Lv::Warn, h);
         }
     }
-    // Run-time graphics libraries: warning only.
+    libs_linux_runtime(cx, state)
+}
+
+/// Run-time graphics and audio libraries: warning only.
+fn libs_linux_runtime(cx: &Cx, mut state: StepState) -> StepResult {
+    let l = cx.lang();
     match ldconfig_text() {
         Some(t) => {
             let items: [(&str, &str, &str); 3] = [
@@ -1262,6 +1340,7 @@ fn package_cx(project: &Path, lang: Lang, sink: &Sink) -> Cx {
         fetch: Fetch::Off,
         assets_only: false,
         reuse_assets: None,
+        prebuilt: false,
     };
     Cx { req, sink: Arc::clone(sink), cancel: Arc::new(AtomicBool::new(false)) }
 }
@@ -1378,7 +1457,8 @@ fn step_install_bins(cx: &Cx, w: &mut Work) -> StepResult {
     let l = cx.lang();
     cx.mkdir(&r.install_dir)?;
     let mut state = StepState::Ok;
-    match find_built(&r.project, r.target, r.host, GAME_BIN) {
+    let built = if r.prebuilt { Some(r.project.join(r.target.exe(GAME_BIN))) } else { find_built(&r.project, r.target, r.host, GAME_BIN) };
+    match built {
         Some(src) => {
             let name = r.target.exe(GAME_BIN);
             cx.install_file(&src, &r.install_dir.join(&name))?;
@@ -1407,10 +1487,19 @@ fn step_install_bins(cx: &Cx, w: &mut Work) -> StepResult {
         }
     }
     // One executable: built with `--features wgpu-backend`, it is also the wgpu target.
-    if r.build_wgpu && !w.out.wgpu_fallback {
+    if r.prebuilt {
+        copy_prebuilt_extras(cx)?;
+    }
+    let has_wgpu = !r.prebuilt || r.project.join(select_script(r.target)).is_file();
+    if r.build_wgpu && has_wgpu && !w.out.wgpu_fallback {
         w.out.wgpu_bin = w.out.game_bin.clone();
     }
     Ok(state)
+}
+
+/// Start script of the wgpu Select: only exists when the game was built with that backend.
+fn select_script(target: Target) -> &'static str {
+    if target == Target::Windows { "MoonLua-Select.cmd" } else { "moonlua-select.sh" }
 }
 
 fn copy_project_assets(cx: &Cx) -> Result<usize, String> {
@@ -1569,7 +1658,7 @@ fn step_shortcut(cx: &Cx, w: &mut Work) -> StepResult {
     let with_wgpu = w.out.wgpu_bin.is_some();
     let mut state = StepState::Ok;
     let script_name = if r.target == Target::Windows { "MoonLua.cmd" } else { "moonlua.sh" };
-    let select_name = if r.target == Target::Windows { "MoonLua-Select.cmd" } else { "moonlua-select.sh" };
+    let select_name = select_script(r.target);
     let script = r.install_dir.join(script_name);
     let select_script = r.install_dir.join(select_name);
     let body = if r.target == Target::Windows { windows_script() } else { linux_script() };
@@ -1697,6 +1786,9 @@ fn step_revalidate(cx: &Cx, w: &mut Work) -> StepResult {
             ),
         );
     }
+    if r.prebuilt {
+        return Ok(state);
+    }
     let after = fingerprint(&r.project);
     let diff = diff_fingerprint(l, &w.before, &after);
     if diff.is_empty() {
@@ -1785,7 +1877,14 @@ fn pipeline(cx: &Cx, w: &mut Work) -> Result<(), String> {
         return Ok(());
     }
     cx.run_step(0, |cx| step_paths(cx, w))?;
-    cx.run_step(1, |cx| step_toolchain(cx, w))?;
+    if cx.req.prebuilt {
+        // No Rust and no source code: nothing to check, protect or build.
+        for i in [1, 3, 4, 5] {
+            cx.st(i, StepState::Skipped);
+        }
+    } else {
+        cx.run_step(1, |cx| step_toolchain(cx, w))?;
+    }
     cx.run_step(2, |cx| step_libs(cx, w))?;
     if cx.req.check_only {
         for i in 3..STEP_COUNT {
@@ -1793,9 +1892,11 @@ fn pipeline(cx: &Cx, w: &mut Work) -> Result<(), String> {
         }
         return Ok(());
     }
-    cx.run_step(3, |cx| step_guard(cx, w))?;
-    cx.run_step(4, |cx| step_build_game(cx, w))?;
-    cx.run_step(5, |cx| step_build_wgpu(cx, w))?;
+    if !cx.req.prebuilt {
+        cx.run_step(3, |cx| step_guard(cx, w))?;
+        cx.run_step(4, |cx| step_build_game(cx, w))?;
+        cx.run_step(5, |cx| step_build_wgpu(cx, w))?;
+    }
     cx.run_step(6, |cx| step_install_bins(cx, w))?;
     cx.run_step(7, |cx| step_assets(cx, w))?;
     cx.run_step(8, |cx| step_shortcut(cx, w))?;
@@ -1854,7 +1955,108 @@ mod tests {
             fetch: Fetch::Off,
             assets_only: false,
             reuse_assets: None,
+            prebuilt: false,
         }
+    }
+
+    /// What a published package has. `wgpu` = with the script of the Select.
+    fn toy_release(name: &str, wgpu: bool) -> PathBuf {
+        let p = tmp(name);
+        for d in ["assets", "mods"] {
+            fs::create_dir_all(p.join(d)).expect("mkdir");
+        }
+        fs::write(p.join(Target::host().exe(GAME_BIN)), b"game v2").expect("w");
+        fs::write(p.join(Target::host().exe(LAUNCHER_BIN)), b"launcher v2").expect("w");
+        fs::write(p.join(LAUNCHER_SH), b"#!/bin/sh").expect("w");
+        fs::write(p.join("mods/README.md"), b"guide").expect("w");
+        if wgpu {
+            fs::write(p.join(select_script(Target::host())), b"").expect("w");
+        }
+        p
+    }
+
+    fn release_req(rel: &Path, dst: &Path) -> Request {
+        let mut req = base_req(Lang::Pt, rel.to_path_buf(), dst.to_path_buf());
+        (req.host, req.target) = (Target::host(), Target::host());
+        (req.prebuilt, req.project_assets, req.build_wgpu, req.fetch) = (true, true, true, Fetch::Missing);
+        req
+    }
+
+    #[test]
+    fn detects_a_prebuilt_release() {
+        let h = Target::host();
+        let (rel, src, none) = (toy_release("det_rel", true), tmp("det_src"), PathBuf::from("/nao/existe"));
+        fs::write(src.join("Cargo.toml"), b"").expect("w");
+        assert_eq!(install_source(rel.clone(), None, h), (rel.clone(), true));
+        // The launcher may be opened with another current folder.
+        assert_eq!(install_source(none.clone(), Some(&rel), h), (rel.clone(), true));
+        // The source code always wins, even with an executable beside it.
+        assert_eq!(install_source(src.clone(), Some(&rel), h), (src.clone(), false));
+        fs::write(src.join(h.exe(GAME_BIN)), b"x").expect("w");
+        assert_eq!(install_source(src.clone(), None, h), (src.clone(), false));
+        assert_eq!(install_source(none.clone(), None, h), (none, false));
+        for d in [rel, src] {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
+
+    /// The reported bug: "Install" in a release folder, without `Cargo.toml`, cargo or a compiler.
+    #[test]
+    fn installs_from_a_prebuilt_release_without_cargo_toml() {
+        let (rel, dst) = (toy_release("pre_rel", true), tmp("pre_dst"));
+        funkin_assets::tests::fill(&rel.join("assets"));
+        let inst = dst.join("moonlua");
+        for round in 0..2 {
+            let (sink, logs, steps) = collect();
+            let o = run(release_req(&rel, &inst), sink, Arc::new(AtomicBool::new(false)));
+            let text: Vec<String> = logs.lock().expect("lock").iter().map(|(_, t)| t.clone()).collect();
+            let text = text.join("\n");
+            assert!(o.ok && !o.wgpu_fallback && !o.assets_fallback, "{round}: {}\n{text}", o.summary);
+            assert!(!text.contains("cargo") && !text.contains("GET "), "{text}");
+            let game = Target::host().exe(GAME_BIN);
+            assert_eq!((o.game_bin.as_deref(), o.wgpu_bin.as_deref()), (Some(game.as_str()), Some(game.as_str())));
+            assert_eq!(fs::read(inst.join(&game)).ok().as_deref(), Some(&b"game v2"[..]));
+            assert!(inst.join(Target::host().exe(LAUNCHER_BIN)).is_file() && inst.join("mods/README.md").is_file());
+            assert!(inst.join(LAUNCHER_SH).is_file());
+            assert!(inst.join(select_script(Target::host())).is_file());
+            assert!(funkin_assets::missing(&inst.join("assets")).is_empty());
+            let steps = steps.lock().expect("lock");
+            for i in [1, 3, 4, 5] {
+                assert_eq!(steps.get(&i), Some(&StepState::Skipped), "step {i}");
+            }
+            assert_eq!(steps.get(&6), Some(&StepState::Ok));
+        }
+        for d in [rel, dst] {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
+
+    /// Installing over the release itself keeps its executables.
+    #[test]
+    fn a_release_can_be_installed_in_place() {
+        let rel = toy_release("pre_same", false);
+        funkin_assets::tests::fill(&rel.join("assets"));
+        let (sink, _l, _s) = collect();
+        let o = run(release_req(&rel, &rel), sink, Arc::new(AtomicBool::new(false)));
+        assert!(o.ok && o.wgpu_fallback && o.wgpu_bin.is_none(), "{}", o.summary);
+        let game = rel.join(Target::host().exe(GAME_BIN));
+        assert_eq!(fs::read(&game).ok().as_deref(), Some(&b"game v2"[..]));
+        assert!(!PathBuf::from(format!("{}.old", game.display())).exists());
+        let _ = fs::remove_dir_all(&rel);
+    }
+
+    #[test]
+    fn a_release_refuses_the_other_system_and_a_destination_inside_its_assets() {
+        let rel = toy_release("pre_bad", true);
+        let mut other = release_req(&rel, &rel.join("x"));
+        other.target = if Target::host() == Target::Linux { Target::Windows } else { Target::Linux };
+        for req in [other, release_req(&rel, &rel.join("assets/x"))] {
+            let (sink, _l, steps) = collect();
+            assert!(!run(req, sink, Arc::new(AtomicBool::new(false))).ok);
+            assert_eq!(steps.lock().expect("lock").get(&0), Some(&StepState::Failed));
+        }
+        assert!(!rel.join("assets/x").exists() && !rel.join("x").exists());
+        let _ = fs::remove_dir_all(&rel);
     }
 
     /// A complete `assets/` never goes to the network, in the game folder or in the previous release.

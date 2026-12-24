@@ -18,6 +18,10 @@
 //! aviso). Uma thread ([`worker`]) cuida da sessão, da fila e das novas tentativas. Sem [`init`] (testes, exemplos) ou
 //! com a integração desligada não há thread nem pedido.
 //!
+//! A chave verdadeira do projeto não vem no jogo: `default.json` tem uma de zeros, e com ela as chamadas de [`SECURE`] são
+//! assinadas pelo servidor oficial (`Gateway::sign`). Ele recebe só a medalha ou a pontuação, nunca a sessão do
+//! jogador, e devolve o campo `secure`, que o jogo manda ao Newgrounds.
+//!
 //! `encryption_key` é a chave do painel (AES-128 em Base64): com ela, [`SECURE`] vai cifrado no campo `secure`. Vazia =
 //! criptografia desativada no projeto do site (só com outro `app_id`). RC4 e saída em hexadecimal não são suportados.
 
@@ -31,6 +35,7 @@ pub use medals::{Account, AccountView, MedalRow, MedalState, MedalView};
 
 use crate::mod_download::net::{get_bytes, CurlHttp};
 use crate::mod_download::{Cancel, DlError};
+use crate::online::DEFAULT_SERVER;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -39,8 +44,8 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-/// Vale para todos os jogadores: placares e medalhas do projeto entram aqui. A chave só disfarça o tráfego: quem tem o
-/// executável consegue lê-la.
+/// Vale para todos os jogadores: placares e medalhas do projeto entram aqui (e os ids, também no `moonlua-server`).
+/// **Nunca ponha a chave verdadeira**: quem tem o executável consegue lê-la. Zeros = quem assina é o servidor.
 const DEFAULT_CONFIG: &str = include_str!("default.json");
 pub const CONFIG_FILE: &str = "newgrounds.json";
 /// As chamadas que o gateway quer cifradas.
@@ -48,6 +53,10 @@ const SECURE: [&str; 2] = ["Medal.unlock", "ScoreBoard.postScore"];
 const SESSION_FILE: &str = "newgrounds-session";
 const MEDALS_FILE: &str = "newgrounds-medals.json";
 const GATEWAY_URL: &str = "https://www.newgrounds.io/gateway_v3.php";
+/// Caminho do `moonlua-server` que assina.
+const SIGN_PATH: &str = "/newgrounds";
+/// Maior campo `secure` aceito do servidor (um de verdade tem uns 150 caracteres).
+const MAX_SECURE: usize = 1024;
 /// Pedidos à espera da thread, e também os guardados por ela.
 const QUEUE: usize = 64;
 /// Quanto o jogo espera, já sem janela, para mandar o que falta.
@@ -115,6 +124,11 @@ impl Config {
 
     pub fn active(&self) -> bool {
         self.enabled && !self.app_id.trim().is_empty()
+    }
+
+    /// A chave é a de zeros do código público: quem tem a verdadeira é o servidor.
+    fn signed_by_server(&self) -> bool {
+        aes::parse_key(&self.encryption_key) == Some([0; 16])
     }
 
     fn bad_key(&self) -> bool {
@@ -220,9 +234,12 @@ impl Call {
     }
 }
 
-fn request(cfg: &Config, session: Option<&str>, component: &str, parameters: Value) -> String {
+/// `signed` = o campo `secure` que veio do servidor.
+fn request(cfg: &Config, session: Option<&str>, component: &str, parameters: Value, signed: Option<String>) -> String {
     let mut execute = json!({ "component": component, "parameters": parameters });
-    if SECURE.contains(&component)
+    if let Some(secure) = signed {
+        execute = json!({ "secure": secure });
+    } else if SECURE.contains(&component)
         && let Some(key) = aes::parse_key(&cfg.encryption_key)
     {
         execute = json!({ "secure": aes::secure(&key, &execute.to_string()) });
@@ -234,6 +251,24 @@ fn request(cfg: &Config, session: Option<&str>, component: &str, parameters: Val
         "execute": execute,
     })
     .to_string()
+}
+
+/// O pedido de assinatura: a chamada e os parâmetros dela, e nada sobre o jogador.
+fn sign_request(component: &str, parameters: &Value) -> String {
+    let mut v = parameters.clone();
+    v["component"] = component.into();
+    v.to_string()
+}
+
+/// O campo `secure` do servidor. Só uma recusa clara desiste; um servidor sem a chave, ou antigo, pode ser consertado.
+fn parse_signed(body: &[u8]) -> Result<String, NgError> {
+    let v: Value = serde_json::from_slice(body).unwrap_or_default();
+    if v["error"]["code"] == "refused" {
+        return Err(NgError::Fatal("o servidor do jogo nao assinou o pedido".into()));
+    }
+    let base64 = |s: &&str| !s.is_empty() && s.len() <= MAX_SECURE && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b));
+    let secure = v["data"]["secure"].as_str().filter(|_| v["ok"] == true).filter(base64);
+    secure.map(str::to_owned).ok_or_else(|| NgError::Transient { msg: "o servidor do jogo ainda nao assina medalhas".into(), wait: None })
 }
 
 /// O `data` do resultado, ou o erro (que pode vir na resposta, no resultado ou no `data`).
@@ -272,11 +307,18 @@ fn parse_scores(data: &Value) -> Vec<Score> {
 /// Transporte: manda o JSON e devolve o corpo da resposta. Pode bloquear, mas volta logo depois do cancelamento.
 trait Gateway: Send {
     fn send(&self, request: &str, cancel: &Cancel) -> Result<Vec<u8>, DlError>;
+
+    /// Pede a assinatura ao servidor oficial do jogo ([`sign_request`]).
+    fn sign(&self, request: &str, cancel: &Cancel) -> Result<Vec<u8>, DlError>;
 }
 
 impl Gateway for CurlHttp {
     fn send(&self, request: &str, cancel: &Cancel) -> Result<Vec<u8>, DlError> {
         self.post_form(GATEWAY_URL, "request", request, cancel)
+    }
+
+    fn sign(&self, request: &str, cancel: &Cancel) -> Result<Vec<u8>, DlError> {
+        self.post_form(&format!("{DEFAULT_SERVER}{SIGN_PATH}"), "request", request, cancel)
     }
 }
 
@@ -509,7 +551,7 @@ mod tests {
     fn request_has_the_v3_shape_and_scores_fit_32_bits() {
         let cfg = Config { app_id: " 1:a ".into(), debug: true, ..Default::default() };
         let call = post_call(7, i64::MAX);
-        let v: Value = serde_json::from_str(&request(&cfg, Some("s"), call.component(), call.parameters())).expect("json");
+        let v: Value = serde_json::from_str(&request(&cfg, Some("s"), call.component(), call.parameters(), None)).expect("json");
         assert_eq!(
             v,
             json!({"app_id":"1:a","debug":true,"session_id":"s",
@@ -521,7 +563,7 @@ mod tests {
     fn with_a_key_only_the_writes_are_encrypted() {
         let cfg = Config { app_id: "1:a".into(), encryption_key: "K34VFiiu0qar9xWICc9PPA==".into(), ..Default::default() };
         let execute = |component: &str| {
-            let v: Value = serde_json::from_str(&request(&cfg, Some("s"), component, json!({"id": 1}))).expect("json");
+            let v: Value = serde_json::from_str(&request(&cfg, Some("s"), component, json!({"id": 1}), None)).expect("json");
             v["execute"].clone()
         };
         for c in SECURE {
@@ -531,6 +573,33 @@ mod tests {
         assert_eq!(execute("App.checkSession")["component"], "App.checkSession");
         assert!(!cfg.bad_key() && !Config::default().bad_key());
         assert!(Config { encryption_key: "curta".into(), ..Default::default() }.bad_key());
+    }
+
+    #[test]
+    fn the_public_code_has_no_real_key() {
+        // Zeros: um executável compilado daqui não tem nada para vazar, e pede a assinatura ao servidor.
+        assert!(Config::resolve(None).signed_by_server(), "a chave verdadeira fica só no moonlua-server");
+        assert!(!Config::default().signed_by_server(), "sem chave = projeto sem criptografia");
+        let own = Config { encryption_key: "K34VFiiu0qar9xWICc9PPA==".into(), ..Default::default() };
+        assert!(!own.signed_by_server());
+    }
+
+    #[test]
+    fn the_sign_request_says_nothing_about_the_player() {
+        let v = |c: &Call| serde_json::from_str::<Value>(&sign_request(c.component(), &c.parameters())).expect("json");
+        assert_eq!(v(&Call::Medal(5)), json!({"component":"Medal.unlock","id":5}));
+        assert_eq!(v(&post_call(7, 9)), json!({"component":"ScoreBoard.postScore","id":7,"value":9}));
+    }
+
+    #[test]
+    fn the_signature_is_checked_before_use() {
+        assert_eq!(parse_signed(br#"{"ok":true,"data":{"secure":"AB+/=="}}"#), Ok("AB+/==".into()));
+        assert!(matches!(parse_signed(br#"{"ok":false,"error":{"code":"refused"}}"#), Err(NgError::Fatal(_))));
+        let long = json!({"ok": true, "data": {"secure": "A".repeat(MAX_SECURE + 1)}}).to_string();
+        let old = r#"{"ok":false,"error":{"code":"version","v":1}}"#;
+        for bad in ["", "<html>", old, &long, r#"{"ok":true,"data":{"secure":"a\"b"}}"#, r#"{"ok":true,"data":{"secure":""}}"#] {
+            assert!(matches!(parse_signed(bad.as_bytes()), Err(NgError::Transient { .. })), "{bad}");
+        }
     }
 
     #[test]
@@ -569,6 +638,10 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
             Err(DlError::Cancelled)
+        }
+
+        fn sign(&self, request: &str, cancel: &Cancel) -> Result<Vec<u8>, DlError> {
+            self.send(request, cancel)
         }
     }
 
