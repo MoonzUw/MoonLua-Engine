@@ -16,10 +16,46 @@
 //! Este módulo só mexe em JSON: não conhece personagens nem mods.
 
 use serde_json::Value;
+use std::collections::HashSet;
+use std::fmt;
 use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError};
 
 /// Caminho já resolvido até um valor (chaves e índices como texto; o tipo do pai decide).
 type Tokens = Vec<String>;
+
+/// Por que um remendo não entrou.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused {
+    why: String,
+    /// Foi o `test` dele que não passou. É a condição que o mod pôs ("só se ainda não existir"), não um defeito.
+    condition: bool,
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+impl<T: Into<String>> From<T> for Refused {
+    fn from(why: T) -> Self {
+        Self { why: why.into(), condition: false }
+    }
+}
+
+/// Avisa uma vez por mensagem: o mesmo arquivo é relido em cada tela que usa a música. Condição que não passou não é aviso.
+fn warn(file: &str, what: &str, e: &Refused) {
+    static SEEN: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    if e.condition {
+        return;
+    }
+    let line = format!("[merge] {file}: {what}{e}; ignorado");
+    let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+    if seen.get_or_insert_default().insert(line.clone()) {
+        eprintln!("{line}");
+    }
+}
 
 /// Aplica em ordem os remendos de `files` sobre `doc`. Depois de cada arquivo, `parse` precisa aceitar o resultado;
 /// senão aquele arquivo é ignorado (com log) e fica o estado anterior. Devolve o último resultado aceito, ou o erro
@@ -28,14 +64,15 @@ pub fn merge_json<T, E: std::fmt::Display>(doc: Value, files: &[PathBuf], parse:
     let mut best = parse(&doc)?;
     let mut doc = doc;
     for file in files {
+        let name = file.display().to_string();
         let patched = std::fs::read_to_string(file)
-            .map_err(|e| e.to_string())
-            .and_then(|t| serde_json::from_str::<Value>(t.trim_start_matches('\u{feff}')).map_err(|e| e.to_string()))
-            .and_then(|patch| apply(&doc, &patch))
-            .and_then(|v| parse(&v).map(|t| (v, t)).map_err(|e| format!("resultado inválido: {e}")));
+            .map_err(|e| Refused::from(e.to_string()))
+            .and_then(|t| serde_json::from_str::<Value>(t.trim_start_matches('\u{feff}')).map_err(|e| e.to_string().into()))
+            .and_then(|patch| apply_from(&name, &doc, &patch))
+            .and_then(|v| parse(&v).map(|t| (v, t)).map_err(|e| format!("resultado inválido: {e}").into()));
         match patched {
             Ok((v, t)) => (doc, best) = (v, t),
-            Err(e) => eprintln!("[merge] {}: {e}; remendo ignorado", file.display()),
+            Err(e) => warn(&name, "", &e),
         }
     }
     Ok(best)
@@ -43,7 +80,12 @@ pub fn merge_json<T, E: std::fmt::Display>(doc: Value, files: &[PathBuf], parse:
 
 /// Aplica um remendo (lista de operações, tudo ou nada) ou uma lista de remendos (cada um tudo ou nada; os que falham
 /// são pulados com log).
-pub fn apply(doc: &Value, patch: &Value) -> Result<Value, String> {
+pub fn apply(doc: &Value, patch: &Value) -> Result<Value, Refused> {
+    apply_from("remendo", doc, patch)
+}
+
+/// [`apply`] com o nome do arquivo para o log.
+fn apply_from(file: &str, doc: &Value, patch: &Value) -> Result<Value, Refused> {
     let items = patch.as_array().ok_or("esperada uma lista de operações (JSON Patch)")?;
     if !items.iter().any(Value::is_array) {
         return apply_ops(doc, items);
@@ -53,30 +95,30 @@ pub fn apply(doc: &Value, patch: &Value) -> Result<Value, String> {
     for (i, ops) in batch.ok_or("operações soltas misturadas com listas de operações")?.into_iter().enumerate() {
         match apply_ops(&cur, ops) {
             Ok(v) => cur = v,
-            Err(e) => eprintln!("[merge] remendo {i} da lista: {e}; ignorado"),
+            Err(e) => warn(file, &format!("remendo {i} da lista: "), &e),
         }
     }
     Ok(cur)
 }
 
-fn apply_ops(doc: &Value, ops: &[Value]) -> Result<Value, String> {
+fn apply_ops(doc: &Value, ops: &[Value]) -> Result<Value, Refused> {
     let mut out = doc.clone();
     for (i, op) in ops.iter().enumerate() {
-        apply_op(&mut out, op).map_err(|e| format!("operação {i}: {e}"))?;
+        apply_op(&mut out, op).map_err(|e| Refused { why: format!("operação {i}: {e}"), ..e })?;
     }
     Ok(out)
 }
 
-fn apply_op(doc: &mut Value, op: &Value) -> Result<(), String> {
+fn apply_op(doc: &mut Value, op: &Value) -> Result<(), Refused> {
     let text = |k: &str| op.get(k).and_then(Value::as_str).ok_or_else(|| format!("falta `{k}`"));
     let value = || op.get("value").ok_or("falta `value`");
     let kind = text("op")?;
     let targets = resolve(doc, text("path")?)?;
     match kind {
-        "add" => targets.iter().try_for_each(|t| add(doc, t, value()?.clone())),
+        "add" => Ok(targets.iter().try_for_each(|t| add(doc, t, value()?.clone()))?),
         // De trás para a frente: remover um item de lista não desloca os alvos que faltam.
-        "remove" => targets.iter().rev().try_for_each(|t| remove(doc, t).map(drop)),
-        "replace" => targets.iter().try_for_each(|t| replace(doc, t, value()?.clone())),
+        "remove" => Ok(targets.iter().rev().try_for_each(|t| remove(doc, t).map(drop))?),
+        "replace" => Ok(targets.iter().try_for_each(|t| replace(doc, t, value()?.clone()))?),
         "move" | "copy" => {
             for from in resolve(doc, text("from")?)? {
                 let v = if kind == "move" { remove(doc, &from)? } else { get(doc, &from).cloned().ok_or_else(|| missing(&from))? };
@@ -94,12 +136,12 @@ fn apply_op(doc: &mut Value, op: &Value) -> Result<(), String> {
                     (None, Some(_)) => false,
                 };
                 if !ok {
-                    return Err(format!("`test` falhou em /{}", t.join("/")));
+                    return Err(Refused { why: format!("`test` falhou em /{}", t.join("/")), condition: true });
                 }
             }
             Ok(())
         }
-        other => Err(format!("operação `{other}` desconhecida")),
+        other => Err(format!("operação `{other}` desconhecida").into()),
     }
 }
 
@@ -458,6 +500,17 @@ mod tests {
         }
         assert!(apply(&doc, &json!({"a": 1})).is_err());
         assert!(apply(&doc, &json!([[], {"op": "test", "path": "/v"}])).is_err());
+    }
+
+    #[test]
+    fn an_unmet_condition_is_not_a_defect() {
+        // O jeito dos mods criarem uma lista só se ela faltar; a música que já a tem recusa o primeiro remendo, calada.
+        let patch = json!([[{"op": "test", "path": "/l", "inverse": true}, {"op": "add", "path": "/l", "value": []}], [{"op": "add", "path": "/l/-", "value": "gf"}]]);
+        assert_eq!(ok(json!({}), patch.clone()), json!({"l": ["gf"]}));
+        assert_eq!(ok(json!({"l": ["pico"]}), patch.clone()), json!({"l": ["pico", "gf"]}));
+        let refused = |p: Value| apply(&json!({"l": []}), &p).unwrap_err();
+        assert!(refused(patch[0].clone()).condition);
+        assert!(!refused(json!([{"op": "add", "path": "/m/-", "value": 1}])).condition);
     }
 
     #[test]

@@ -41,11 +41,33 @@ pub mod char_select {
     /// tem `frameWidth/Height = 50`. O centro do ícone na célula é `cell + ICON_BASE/2`.
     pub const ICON_BASE: f32 = 50.0;
 
-    /// Cursor: `charSelect/charSelector.png` (124×112). O alvo é o centro do ícone do slot
-    /// ativo (mesma conta da grade), então cursor e ícone nunca se desalinham.
-    /// (O V-Slice usa `cursorFactor = 110` + offsets próprios porque a grade dele é outra.)
+    /// O ícone ocupa 128 px na célula (`setGraphicSize(128)`): o meio dele fica a 64 px do canto. \[src\]
+    pub const ICON_CENTER: f32 = 64.0;
+    /// `offset` do cadeado (`Lock.hx`): o canto da linha do tempo dele cai em `célula - offset`. \[src\]
+    pub const LOCK_OFFSET: (f32, f32) = (230.0, 110.0);
+    /// Cor do cadeado de cada célula. \[src\] `Lock.colors`
+    pub const LOCK_COLORS: [u32; 9] =
+        [0x31F2A5FF, 0x20ECCDFF, 0x24D9E8FF, 0x20ECCDFF, 0x20C8D4FF, 0x209BDDFF, 0x209BDDFF, 0x2362C9FF, 0x243FB9FF];
+
+    /// Cursor: `charSelect/charSelector.png` (124×112), centrado em `110·cursor + centro da tela + (-16, -48)`. \[src\]
     pub const CURSOR_W: f32 = 124.0;
     pub const CURSOR_H: f32 = 112.0;
+    pub const CURSOR_FACTOR: f32 = 110.0;
+    pub const CURSOR_OFFSET: (f32, f32) = (-16.0, -48.0);
+    /// Canto dos cursores de confirmar e negar em relação ao principal. \[src\]
+    pub const CURSOR_OVERLAY: (f32, f32) = (-2.0, -4.0);
+
+    /// Quanto cada camada acompanha a câmera (`scrollFactor`). \[src\]
+    pub const SCROLL_BG: f32 = 0.1;
+    pub const SCROLL_CROWD: f32 = 0.3;
+    pub const SCROLL_CURTAINS: f32 = 1.4;
+    pub const SCROLL_SPEAKERS: f32 = 1.8;
+    pub const SPEAKERS_X: f32 = -10.0;
+    pub const SPEAKERS_SCALE: f32 = 1.05;
+    pub const STAGE_POS: (f32, f32) = (-2.0, 1.0);
+    /// A câmera começa 150 px acima e desce; depois anda 10 px por célula do cursor. \[src\]
+    pub const CAMERA_START: f32 = -150.0;
+    pub const CAMERA_STEP: f32 = 10.0;
 
     // Elementos de fundo. `x` é somado ao cutout. Y final = y + delta de entrada.
     pub const BG: (f32, f32) = (-153.0, -140.0); // \[src\]
@@ -63,6 +85,7 @@ pub mod char_select {
     pub const START_DY_GRID: f32 = 300.0;
     pub const START_DY_BAR: f32 = 80.0;
     pub const START_DY_NAMETAG: f32 = 200.0;
+    pub const EXIT_DY_NAMETAG: f32 = 80.0;
     /// Cortinas descem de cima na entrada (e voltam para cima na saída). \[est\]
     pub const START_DY_CURTAINS: f32 = -140.0;
     /// Barra inferior (`barthing`): escala X 2.5, Y +80 no início. \[src\]
@@ -87,9 +110,9 @@ pub mod char_select {
     /// centro do retrato, altura limitada a `LOCKED_H`. \[est\]
     pub const LOCKED_H: f32 = 440.0;
     /// Nametag: ponto médio, centrado na barra inferior. \[src\] midpoint.y += 200 na intro.
-    /// \[est\] posição final e altura máxima (as artes têm 163–187 px; cabem na barra).
-    pub const NAMETAG_MID: (f32, f32) = (640.0, 720.0 - BAR_H * 0.5);
-    pub const NAMETAG_MAX_H: f32 = 84.0;
+    /// Meio e escala da nametag. \[src\] `Nametag.midpoint`, `scale.set(0.77)`
+    pub const NAMETAG_MID: (f32, f32) = (1008.0, 100.0);
+    pub const NAMETAG_SCALE: f32 = 0.77;
     pub const NAMETAG_FONT: f32 = 44.0; // \[est\]
     /// Hitbox do personagem (toque confirma). \[src\] `(w*0.65, h*0.2, 300, 500)`
     pub const CHAR_HITBOX: (f32, f32, f32, f32) = (0.65, 0.2, 300.0, 500.0);
@@ -120,11 +143,10 @@ pub mod freeplay {
     pub const Y_OFFSET_ABOVE: f32 = 50.0; // capsuleIndex < 0 => `y -= +50`
     pub const Y_OFFSET_BELOW: f32 = -10.0; // capsuleIndex > 4 => `y -= -10`
     pub const Y_EXTRA_ABOVE_SELECTED: f32 = -100.0; // `index < curSelected` => `y -= 100`
-    /// Capsule não-selecionado desloca 5 px; tinta cinza (grayscale 0.8 no V-Slice). \[src\]
+    /// Capsule não-selecionado desloca 5 px. \[src\]
     /// `capsule.offset.x` do Flixel (desenha em `x - offset`, ou seja, +5 px à direita).
     pub const UNSELECTED_OFFSET_X: f32 = -5.0;
-    /// Substitui o shader de grayscale (caro no Android) por tint multiplicativo. \[est\]
-    pub const UNSELECTED_TINT: u32 = 0xB8B8B8FF;
+    pub const UNSELECTED_TINT: u32 = 0xFFFFFFFF;
     pub const SELECTED_TINT: u32 = 0xFFFFFFFF;
     pub const TEXT_ALPHA_UNSELECTED: f32 = 0.6; // \[src\]
     pub const RANK_ALPHA_UNSELECTED: f32 = 0.7; // \[src\]
@@ -143,15 +165,14 @@ pub mod freeplay {
     pub const BPM_DIGIT_SHIFT_DEFAULT: f32 = 191.0;
     pub const RANK_POS: (f32, f32) = (420.0, 41.0);
     pub const PIXEL_ICON: (f32, f32) = (160.0, 35.0);
-    pub const PIXEL_ICON_SIZE: f32 = 64.0; // \[est\]
+    pub const PIXEL_ICON_SCALE: f32 = 2.0; // \[src\]
     /// Quadro maior que isto é um ícone de vida (150 px), não um pixelado (32 a 100 px).
     pub const HEALTH_ICON_MIN: f32 = 120.0;
-    /// Folga entre o ícone pixel e o título. \[est\]
-    pub const TITLE_ICON_GAP: f32 = 8.0;
-    /// O título começa depois do ícone (no V-Slice é `capsule.width * 0.26` = 159, que cai
-    /// embaixo do ícone em x = 160 com este layout). As larguras de clip abaixo mantêm a
-    /// borda direita original (`159 + 290 / 245 / 210`).
-    pub const TITLE: (f32, f32) = (PIXEL_ICON.0 + PIXEL_ICON_SIZE + TITLE_ICON_GAP, 45.0);
+    /// `capsule.width * 0.26`: logo depois do ícone, que termina em x = 160. \[src\]
+    pub const TITLE: (f32, f32) = (612.0 * 0.26, 45.0);
+    /// Largura de cada letra da `5by7`, em fração do tamanho.
+    pub const TITLE_ADVANCE: f32 = 0.6;
+    pub const WEEK_FONT: f32 = 18.0; // \[src\] 20 × 0.9
     const TITLE_RIGHT_BASE: f32 = 612.0 * 0.26 + 290.0;
     const TITLE_RIGHT_ONE_BADGE: f32 = 612.0 * 0.26 + 245.0;
     const TITLE_RIGHT_TWO_BADGES: f32 = 612.0 * 0.26 + 210.0;
@@ -175,10 +196,10 @@ pub mod freeplay {
     /// tem 289×43.
     pub const HIGHSCORE_LABEL: (f32, f32) = (420.0, 70.0);
     pub const HIGHSCORE_LABEL_H: f32 = 43.0;
-    /// Score: 7 dígitos em texto **abaixo** do rótulo (o V-Slice usa o atlas `digital_numbers`
-    /// em `width - (notch + 353), 60`; em texto VCR isso caía por cima do "HIGHSCORE").
-    /// `x` = distância da borda direita, alinhado com o rótulo; `y` = topo. \[est\]
-    pub const SCORE_POS: (f32, f32) = (HIGHSCORE_LABEL.0 - 8.0, HIGHSCORE_LABEL.1 + HIGHSCORE_LABEL_H + 4.0);
+    /// Recorde: 7 algarismos do estilo (`numbersAsset`) a 40%, de 45 em 45 px. O `y` soma o do grupo e o de cada um. \[src\]
+    pub const SCORE_POS: (f32, f32) = (353.0, 120.0);
+    pub const SCORE_STEP: f32 = 45.0;
+    pub const SCORE_SCALE: f32 = 0.4;
     pub const SCORE_DIGITS: usize = 7;
     pub const SCORE_FONT: f32 = 40.0; // \[est\]
     /// Caixa de clear%: `width - (notch + 115), 65`; texto em `width - (notch + 95), 87`. \[src\]
@@ -187,7 +208,7 @@ pub mod freeplay {
     pub const CLEAR_FONT: f32 = 36.0; // \[est\]
     /// LetterSort: `(cutout*0.75 + 400, 75)`. \[src\]
     pub const LETTER_SORT: (f32, f32) = (400.0, 75.0);
-    pub const LETTER_W: f32 = 52.0; // \[est\]
+    pub const LETTER_W: f32 = 80.0; // \[src\]
     pub const LETTER_FONT: f32 = 28.0; // \[est\]
     /// Seletor de dificuldade: setas em `(cutout*0.44 + 20 | +325, groupY - 10)`; grupo em y=80. \[src\]
     pub const DIFF_GROUP_Y: f32 = 80.0;
@@ -195,16 +216,42 @@ pub mod freeplay {
     pub const DIFF_ARROW_RIGHT_X: f32 = 325.0;
     pub const DIFF_ARROW_DY: f32 = -10.0;
     pub const DIFF_SPRITE_X: f32 = 90.0; // \[src\] `x = 90 + cutout*0.44`
-    pub const DIFF_STARS: (f32, f32) = (90.0, 140.0); // \[est\]
+    /// Para onde o nome da dificuldade sai e de onde o novo vem. \[src\]
+    pub const DIFF_OUT_LEFT: f32 = -320.0;
+    pub const DIFF_OUT_RIGHT: f32 = 500.0;
+    /// Bolinhas das dificuldades (`refreshDots`). \[src\]
+    pub const DOTS: (f32, f32) = (260.0, 170.0);
+    pub const DOTS_OFFSET: f32 = 14.7;
+    pub const DOTS_STEP: f32 = 30.0;
+    pub const DOTS_PER_ROW: u32 = 8;
+    /// Disco, título e estrelas: `x` = distância da borda direita. \[src\] `AlbumRoll`, `FreeplayFlames`
+    pub const ALBUM: (f32, f32) = (360.0, 220.0);
+    pub const ALBUM_TITLE: (f32, f32) = (355.0, 500.0);
+    pub const STARS: (f32, f32) = (330.0, 209.0);
+    pub const FLAME: (f32, f32) = (367.0, 91.0);
+    pub const FLAME_STEP: (f32, f32) = (29.0, 6.0);
+    /// Dica do meio da faixa de cima. \[src\] `charSelectHint`
+    pub const HINT: (f32, f32) = (592.0, 18.0);
+    pub const HINT_FONT: f32 = 32.0;
+    pub const HINT_TEXT: &str = "Press [ TAB ] to change characters";
     pub const DIFF_STARS_COUNT: usize = 15;
     pub const DIFF_STAR_SIZE: f32 = 22.0; // \[est\]
     /// DJ: no V-Slice o pivô é a origem do símbolo no atlas Animate (`cutout*0.44 + 640, 366`),
     /// que não corresponde ao canto de um frame Sparrow. Aqui ancoramos pelo centro-base. \[est\]
     pub const DJ_BOTTOM_CENTER: (f32, f32) = (330.0, 720.0);
     pub const DJ_MAX_H: f32 = 560.0; // \[est\]
-    /// Card traseiro rosa: largura `pinkBack.width * 0.74` define onde começa o BG. \[src\]
-    pub const BACKING_START_X: f32 = 0.0; // \[est\]
-    pub const BACKING_W: f32 = 640.0; // \[est\]
+    /// Cartão atrás do DJ (`pinkBack.png`: 524 px); a arte de fundo começa a 74% dele, com a borda inclinada 90 px (na
+    /// escala da imagem) até embaixo. \[src\]
+    pub const BACKING_W: f32 = 524.0;
+    pub const BACKING_START: f32 = 0.74;
+    pub const BACKING_SLANT: f32 = 90.0;
+    /// Faixa laranja. \[src\]
+    pub const CARD_BAR_Y: f32 = 440.0;
+    pub const CARD_BAR_H: f32 = 75.0;
+    pub const SCROLL_TEXT_GAP: f32 = 20.0;
+    pub const CONFIRM_GLOW: (f32, f32) = (-30.0, 240.0);
+    pub const GLOWING_TEXT: (f32, f32) = (-8.0, 115.0);
+    pub const BACKING_TEXT: (f32, f32) = (-320.0, 120.0);
     /// Hitbox de toque dos capsules. \[src\] `(cutout*0.75 + 380, 150, cutout + 590, 576)`
     pub const CAPSULE_HITBOX: (f32, f32, f32, f32) = (380.0, 150.0, 590.0, 576.0);
     /// DJ hitbox (toque no DJ volta ao char select). \[src\]
@@ -234,6 +281,7 @@ pub mod colors {
     pub const BLACK: u32 = 0x000000FF;
     pub const PINK_BACK: u32 = 0xFFD863FF; // \[est\] cartão do BF
     pub const PANEL_DARK: u32 = 0x14141CFF; // \[est\]
+    pub const WEEK_TEXT: u32 = 0x21242EFF; // \[src\]
     pub const CAPSULE_TEXT: u32 = 0x00CCFFFF; // \[src\] `capsuleTextColors` do BF
     pub const LOCK_GRAY: u32 = 0x606070FF; // \[est\]
     pub const SCORE: u32 = 0xFFFFFFFF;

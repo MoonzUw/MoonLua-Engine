@@ -68,8 +68,8 @@ fn freeplay_lists_only_playable_songs_with_random_first() {
     h.wait(3.0);
     let fp = &h.m.flow.fp;
     assert!(fp.list[0].is_random());
-    // 12 músicas: 6 do bf (i par) + Random.
-    assert_eq!(fp.list.len(), 1 + 6);
+    // 12 músicas: 6 do bf (i par), das quais só 0 e 6 têm Normal; + Random.
+    assert_eq!(fp.list.len(), 1 + 2);
     for c in &fp.list[1..] {
         assert_eq!(c.song.0 % 2, 0, "bf só joga músicas pares");
     }
@@ -102,16 +102,23 @@ fn freeplay_selection_wraps_and_difficulty_cycles_over_available_only() {
 }
 
 #[test]
-fn closest_difficulty_is_used_when_song_lacks_preference() {
+fn list_follows_the_difficulty_and_jumps_to_the_closest_song() {
     let mut h = Harness::new(MockVfs::all_present(), 12);
     h.m.start_at_freeplay(CharId(0), 0, &h.scores, &mut h.favs, &mut h.audio, &h.clock);
     h.wait(1.5);
-    // song2 (i=2) só tem Hard; pref = normal => mostra hard (mais próximo), sem alterar a preferência.
-    let fp = &h.m.flow.fp;
-    let k = fp.list.iter().position(|c| c.song == SongId(2)).unwrap();
-    let e = h.m.cat.song(SongId(2)).unwrap().entries[fp.list[k].entry as usize];
-    assert_eq!(e.diff, DiffId(2));
-    assert_eq!(fp.pref_diff, DiffId(1));
+    // song2 (i=2) só tem Hard: fora da lista em Normal, dentro em Hard.
+    let has = |h: &Harness, id: u32| h.m.flow.fp.list.iter().any(|c| c.song == SongId(id));
+    assert!(!has(&h, 2) && has(&h, 0));
+    h.tap(Action::Right);
+    assert_eq!(h.m.flow.fp.pref_diff, DiffId(2));
+    assert!(has(&h, 2));
+    assert!(h.m.flow.fp.no_jump, "as cápsulas não saltam de novo");
+    // Parado nela e trocando para Easy, a seleção vai para a mais próxima que tenha Easy.
+    h.tap(Action::Down);
+    assert_eq!(h.m.flow.fp.current().map(|c| c.song), Some(SongId(2)));
+    h.tap(Action::Right);
+    assert_eq!(h.m.flow.fp.pref_diff, DiffId(0));
+    assert_eq!(h.m.flow.fp.current().map(|c| c.song), Some(SongId(0)));
 }
 
 #[test]

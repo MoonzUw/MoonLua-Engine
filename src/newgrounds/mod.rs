@@ -114,7 +114,8 @@ impl Config {
     }
 
     fn ignored(why: &str, builtin: Self) -> Self {
-        eprintln!("[newgrounds] {CONFIG_FILE} inválido, usando a configuração embutida: {why}");
+        let path = crate::settings::config_dir().join(CONFIG_FILE);
+        eprintln!("[newgrounds] {} inválido, usando a configuração embutida: {why}", path.display());
         builtin
     }
 

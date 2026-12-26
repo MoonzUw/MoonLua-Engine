@@ -269,6 +269,8 @@ pub struct MqPainter2D {
     vcr: Option<Font>,
     mesh: Mesh,
     key: Option<BatchKey>,
+    /// Textura que ninguém mais usa (ver [`forget_binding`](Self::forget_binding)).
+    spacer: Option<Mesh>,
     /// Quantos lotes (`draw_mesh`) o último `submit` gerou.
     pub last_batches: u32,
 }
@@ -287,6 +289,7 @@ impl MqPainter2D {
             vcr: None,
             mesh: Mesh { vertices: Vec::with_capacity(4096), indices: Vec::with_capacity(6144), texture: None },
             key: None,
+            spacer: None,
             last_batches: 0,
         }
     }
@@ -336,6 +339,18 @@ impl MqPainter2D {
             }
         };
         Tex { id: TexId(id), w, h }
+    }
+
+    /// A cópia da tela do macroquad troca a textura ligada sem o miniquad saber: se o quad seguinte usa a mesma textura do
+    /// lote anterior, ele não a religa e desenha a própria tela no lugar dela. Um triângulo sem área com outra textura
+    /// obriga a religar.
+    fn forget_binding(&mut self) {
+        let mesh = self.spacer.get_or_insert_with(|| Mesh {
+            vertices: vec![Vertex::new(0.0, 0.0, 0.0, 0.0, 0.0, Color::new(0.0, 0.0, 0.0, 0.0)); 3],
+            indices: vec![0, 1, 2],
+            texture: Some(Texture2D::from_rgba8(1, 1, &[0; 4])),
+        });
+        draw_mesh(mesh);
     }
 
     /// Desenha o lote pendente.
@@ -391,9 +406,7 @@ impl MqPainter2D {
 
 impl TextureStore for MqPainter2D {
     fn load_image(&mut self, path: &Path, filter: Filter) -> Result<Tex, GfxError> {
-        let bytes = std::fs::read(path).map_err(|source| GfxError::Io { path: path.display().to_string(), source })?;
-        let image = Image::from_file_with_format(&bytes, None)
-            .map_err(|e| GfxError::Decode { path: path.display().to_string(), reason: e.to_string() })?;
+        let image = crate::preload::image(path).map_err(|reason| GfxError::Decode { path: path.display().to_string(), reason })?;
         if image.width == 0 || image.height == 0 {
             return Err(GfxError::Size { w: u32::from(image.width), h: u32::from(image.height), reason: "vazia" });
         }
@@ -411,6 +424,15 @@ impl TextureStore for MqPainter2D {
             return Err(GfxError::Size { w, h, reason: "poucos bytes para RGBA8" });
         }
         Ok(self.insert(Texture2D::from_rgba8(w16, h16, rgba), filter))
+    }
+
+    fn update_rgba(&mut self, id: TexId, w: u32, h: u32, rgba: &[u8]) -> bool {
+        let Some(Some(t)) = self.slots.get(id.0 as usize) else { return false };
+        let same = (t.width(), t.height()) == (w as f32, h as f32) && rgba.len() == (w as usize) * (h as usize) * 4;
+        if same {
+            t.update_from_bytes(w, h, rgba);
+        }
+        same
     }
 
     fn release(&mut self, id: TexId) {
@@ -470,6 +492,7 @@ impl MqPainter2D {
                         // Fecha tudo que veio antes (inclusive no macroquad: `set_camera` descarrega os draws),
                         // para a cópia da tela já ter as camadas de baixo.
                         self.flush();
+                        self.forget_binding();
                         set_camera(&camera_for(view, logical));
                     }
                     self.want(BatchKey { tex, blend }, 4);

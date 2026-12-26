@@ -44,6 +44,7 @@
 //! com [`Character::release`]. [`Character::load`] / [`Character::from_data`] usam o painter global do
 //! macroquad (`gfx::mq::with_global`).
 
+use crate::note_anims::NoteAnim;
 use crate::animate::{Affine, AnimateSprite2D};
 use crate::assets;
 use crate::chart::Direction;
@@ -713,6 +714,15 @@ pub struct Character {
     singing: bool,
     miss_tint: bool,
     dance_left: bool,
+    /// Cor que multiplica o personagem e o apoio (luz do cenário).
+    tint: [f32; 3],
+    /// Fica na última pose: não dança no beat (lutadores).
+    pub still: bool,
+    /// O que fazer em cada tipo de nota ([`crate::note_anims`]).
+    note_anims: Vec<(String, NoteAnim)>,
+    /// Nomes prontos das danças e poses de canto com sufixo ([`set_suffix`](Self::set_suffix)). `None` = os comuns.
+    dance_names: Option<[String; 3]>,
+    sing_names: Option<[String; 4]>,
 }
 
 /// Duração que um boneco de fallback considera uma animação "terminada".
@@ -748,6 +758,11 @@ impl Character {
             singing: false,
             miss_tint: false,
             dance_left: false,
+            tint: [1.0; 3],
+            still: false,
+            note_anims: Vec::new(),
+            dance_names: None,
+            sing_names: None,
         };
         c.finish_setup();
         c
@@ -767,6 +782,7 @@ impl Character {
     /// tiver gráfico, o boneco. Em cada nome o mod vence a base, então uma variante do mod nunca perde para o
     /// personagem comum da base. Texturas de uma tentativa descartada são devolvidas.
     pub fn load_with(store: &mut dyn TextureStore, name: &str, is_player: bool) -> Self {
+        let _scope = crate::preload::scope(format!("char:{name}"));
         // JSON do próprio personagem sem o gráfico: o ícone que ele pede continua valendo.
         let mut own_icon = None;
         for candidate in variant_chain(name) {
@@ -960,6 +976,11 @@ impl Character {
                 c.data.animations = loaded;
                 c.available = names;
                 c.sprite = Some(sp);
+                c.note_anims = crate::note_anims::of_character(name);
+                c.note_anims.retain(|(_, a)| match a {
+                    NoteAnim::Play(anim) => c.available.contains(anim),
+                    NoteAnim::Suffix(_) => true,
+                });
                 c.finish_setup();
             } else {
                 sp.release(store);
@@ -1058,24 +1079,87 @@ impl Character {
     pub fn dance(&mut self) {
         self.singing = false;
         self.hold_timer = 0.0;
+        let names = self.dance_names.take();
+        let name = |i: usize, common: &'static str| names.as_ref().map_or(common, |n| n[i].as_str());
         if self.dances_left_right() {
             self.dance_left = !self.dance_left;
-            let a = if self.dance_left { "danceLeft" } else { "danceRight" };
+            let a = if self.dance_left { name(0, "danceLeft") } else { name(1, "danceRight") };
             self.play_anim(a, true);
         } else {
-            self.play_anim("idle", true);
+            self.play_anim(name(2, "idle"), true);
         }
+        self.dance_names = names;
         let right = !self.dance_left;
         self.supports().for_each(|s| s.dance(right));
     }
 
     fn is_dance_anim(&self) -> bool {
         matches!(self.anim.as_str(), "idle" | "danceLeft" | "danceRight" | "idle-hold" | "")
+            || self.dance_names.as_ref().is_some_and(|n| n.contains(&self.anim))
+    }
+
+    /// Sufixo das danças e/ou das poses de canto (`-alt`), do evento de sufixo e do "Alt Idle Animation" da Psych. Vazio =
+    /// os nomes comuns. Animação que não existe com o sufixo continua a comum.
+    pub fn set_suffix(&mut self, suffix: &str, on_idle: bool, on_sing: bool) {
+        let named = |base: &str| {
+            let full = format!("{base}{suffix}");
+            if self.has_anim(&full) { full } else { base.to_owned() }
+        };
+        let some = !suffix.is_empty();
+        let dances = (some && on_idle).then(|| ["danceLeft", "danceRight", "idle"].map(named));
+        let sings = (some && on_sing).then(|| Direction::ALL.map(|d| named(sing_anim_str(d, false))));
+        if on_idle || !some {
+            self.dance_names = dances;
+        }
+        if on_sing || !some {
+            self.sing_names = sings;
+        }
+    }
+
+    /// Multiplica o personagem, a camada normal e o apoio por esta cor.
+    pub fn set_tint(&mut self, rgb: [f32; 3]) {
+        self.tint = rgb;
+        if let Some(n) = self.normal.as_mut() {
+            n.tint = rgb;
+        }
+        self.supports().for_each(|s| s.tint = rgb);
+    }
+
+    /// Canta uma nota do tipo `kind`, do jeito que o script do personagem manda. `false` = nada de especial: cante normal.
+    pub fn sing_kind(&mut self, dir: Direction, kind: &str) -> bool {
+        // Tipos que valem para qualquer personagem.
+        if matches!(kind, "noanim" | "No Animation") {
+            return true;
+        }
+        let list = std::mem::take(&mut self.note_anims);
+        let done = match list.iter().find(|a| a.0 == kind).map(|a| &a.1) {
+            Some(NoteAnim::Play(anim)) => self.play_anim(anim, true),
+            Some(NoteAnim::Suffix(suffix)) => self.play_sing_suffix(dir, suffix),
+            None if kind == "Alt Animation" => self.play_sing_suffix(dir, "alt"),
+            None => false,
+        };
+        self.note_anims = list;
+        if done {
+            self.singing = true;
+            self.hold_timer = 0.0;
+        }
+        done
+    }
+
+    fn play_sing_suffix(&mut self, dir: Direction, suffix: &str) -> bool {
+        let mut name = std::mem::take(&mut self.scratch);
+        name.clear();
+        name.push_str(sing_anim_str(dir, false));
+        name.push('-');
+        name.push_str(suffix);
+        let ok = self.play_anim(&name, true);
+        self.scratch = name;
+        ok
     }
 
     /// Chamado a cada beat da música.
     pub fn on_beat(&mut self, beat: i64) {
-        if self.singing {
+        if self.singing || self.still {
             return;
         }
         // Animação especial (hey, sad, cheer) tocando: deixa terminar.
@@ -1099,7 +1183,10 @@ impl Character {
         } else {
             dir
         };
-        let played = if self.play_anim(sing_anim_str(dir, miss), true) {
+        let names = self.sing_names.take();
+        let own = names.as_ref().filter(|_| !miss).is_some_and(|n| self.play_anim(&n[dir.index()], true));
+        self.sing_names = names;
+        let played = if own || self.play_anim(sing_anim_str(dir, miss), true) {
             true
         } else if miss && self.play_anim(sing_anim_str(dir, false), true) {
             self.set_miss_tint(true);
@@ -1142,6 +1229,13 @@ impl Character {
             sp.update(dt);
         }
         self.supports().for_each(|s| s.update(dt));
+        if self.still {
+            // Lutadores: o fim de uma pose emenda no `-hold` dela, e não na dança.
+            if self.anim_finished() && !self.anim.ends_with("-hold") {
+                self.play_hold();
+            }
+            return;
+        }
         if self.singing {
             self.hold_timer += dt;
             let limit = (step_crochet_ms * 0.0011) as f32 * self.data.sing_duration;
@@ -1149,21 +1243,26 @@ impl Character {
                 self.hold_timer = self.hold_timer.min(limit * 0.5);
                 // v0.8: `singUP-hold` em loop enquanto segura o sustain.
                 if !self.anim.ends_with("-hold") && self.anim_finished() {
-                    let mut hold = std::mem::take(&mut self.scratch);
-                    hold.clear();
-                    hold.push_str(&self.anim);
-                    hold.push_str("-hold");
-                    if self.has_anim(&hold) {
-                        let tint = self.miss_tint;
-                        self.play_anim(&hold, true);
-                        self.set_miss_tint(tint);
-                    }
-                    self.scratch = hold;
+                    self.play_hold();
                 }
             } else if self.hold_timer >= limit {
                 self.dance();
             }
         }
+    }
+
+    /// Passa para `<animação>-hold`, se existir.
+    fn play_hold(&mut self) {
+        let mut hold = std::mem::take(&mut self.scratch);
+        hold.clear();
+        hold.push_str(&self.anim);
+        hold.push_str("-hold");
+        if self.has_anim(&hold) {
+            let tint = self.miss_tint;
+            self.play_anim(&hold, true);
+            self.set_miss_tint(tint);
+        }
+        self.scratch = hold;
     }
 
     /// Tamanho da caixa do personagem (com escala do JSON).
@@ -1241,7 +1340,8 @@ impl Character {
     /// Só o personagem, sem apoio nem camada normal.
     fn render_body(&self, out: &mut RenderList, pos: Vec2, extra_scale: f32, alpha: f32) {
         let scale = self.data.scale * extra_scale;
-        let tint = if self.miss_tint { Color::new(0.76, 0.64, 0.83, alpha) } else { Color::new(1.0, 1.0, 1.0, alpha) };
+        let [r, g, b] = self.tint;
+        let tint = if self.miss_tint { Color::new(0.76 * r, 0.64 * g, 0.83 * b, alpha) } else { Color::new(r, g, b, alpha) };
         let tint = color_u32(tint);
         let off = self.data.offset_of(&self.anim) * extra_scale;
         if self.data.vslice && !self.anim_boxes.is_empty() {

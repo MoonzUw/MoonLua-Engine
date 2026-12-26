@@ -43,6 +43,8 @@ pub struct StageLook {
     /// Deslocamento da câmera do jogador, do oponente e do espectador.
     pub camera_offsets: [Option<[f32; 2]>; 3],
     pub props: HashMap<String, PropLook>,
+    /// Props que o script cria, além dos do JSON ([`crate::stage_motion`]).
+    pub script_props: Vec<crate::stage_motion::ScriptProp>,
 }
 
 const WHO: [(&str, &str); 3] = [("BF", "getBoyfriend"), ("DAD", "getDad"), ("GF", "getGirlfriend")];
@@ -64,8 +66,50 @@ enum Block {
     /// Função de [`SETUP`].
     Setup,
     Switch,
+    /// `onUpdate`: só o movimento dos props do script.
+    Update,
+    /// `if` sobre a música que está tocando ([`SongContext`]): entra ou não.
+    Known(bool),
     /// Condição, laço, função de tempo de jogo ou anônima: ignorado.
     Skip,
+}
+
+/// A música para a qual o cenário está sendo montado: resolve `currentVariation == 'x'` e `currentSong.id == 'x'`. O que
+/// falta aqui deixa a condição sem resposta, e o bloco de fora.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SongContext {
+    /// Pasta da música.
+    pub song: Option<String>,
+    /// `default` na música comum.
+    pub variation: Option<String>,
+}
+
+impl SongContext {
+    /// Condição só com comparações, ligadas por `&&`. Uma falsa basta; todas precisam ser conhecidas para dar verdadeiro.
+    fn holds(&self, condition: &str) -> Option<bool> {
+        if condition.contains("||") {
+            return None;
+        }
+        let terms: Vec<Option<bool>> = condition.split("&&").map(|t| self.term(t)).collect();
+        if terms.contains(&Some(false)) { Some(false) } else { terms.into_iter().collect::<Option<Vec<_>>>().map(|_| true) }
+    }
+
+    fn term(&self, term: &str) -> Option<bool> {
+        let (same, (what, value)) = match term.split_once("==") {
+            Some(v) => (true, v),
+            None => (false, term.split_once("!=")?),
+        };
+        let (value, rest) = quoted(value.trim())?;
+        let what = what.trim().trim_end_matches(".toLowerCase()");
+        let now = if what.ends_with("currentVariation") {
+            self.variation.as_ref()
+        } else if what.ends_with("currentSong.id") {
+            self.song.as_ref()
+        } else {
+            None
+        }?;
+        rest.trim().is_empty().then_some(now.eq_ignore_ascii_case(value) == same)
+    }
 }
 
 /// Valores de um ajuste enquanto o script é lido. `None` = algum valor não é constante.
@@ -73,6 +117,8 @@ type Values = Option<ColorAdjust>;
 
 #[derive(Default)]
 struct Reader {
+    /// Props criados pelo script e o movimento deles.
+    moving: crate::stage_motion::Reader,
     shaders: HashMap<String, Values>,
     /// Ajustes feitos dentro do `case` atual.
     case_shaders: HashMap<String, Values>,
@@ -84,6 +130,9 @@ struct Reader {
     /// `(quem, shader)`, resolvidos no fim: o script pode dar os valores depois. Os de um `case` já vêm com o valor.
     uses: Vec<(Target, String, Option<Values>)>,
     look: StageLook,
+    context: SongContext,
+    /// Resposta do `if` que acabou de fechar, para o `else`.
+    last_if: Option<bool>,
 }
 
 enum Target {
@@ -94,7 +143,12 @@ enum Target {
 
 /// Lê o script. Sem nada reconhecível: [`StageLook::is_empty`].
 pub fn parse(script: &str) -> StageLook {
-    let mut r = Reader::default();
+    parse_for(script, &SongContext::default())
+}
+
+/// [`parse`], entrando nos blocos que valem para a música de `context`.
+pub fn parse_for(script: &str, context: &SongContext) -> StageLook {
+    let mut r = Reader { context: context.clone(), ..Default::default() };
     let mut stack: Vec<Block> = Vec::new();
     // Instrução ou cabeçalho em leitura, e quantos parênteses ele deixou abertos.
     let (mut code, mut parens) = (String::new(), 0u32);
@@ -116,10 +170,12 @@ pub fn parse(script: &str) -> StageLook {
                 parens = 0;
             }
             '}' => {
-                if stack.pop() == Some(Block::Switch) {
+                let closed = stack.pop();
+                if closed == Some(Block::Switch) {
                     r.case_shaders.clear();
                     r.case = None;
                 }
+                r.last_if = if let Some(Block::Known(taken)) = closed { Some(taken) } else { None };
                 code.clear();
                 parens = 0;
             }
@@ -160,7 +216,19 @@ impl Reader {
                 self.character = f.split_once('(').map_or_else(String::new, |a| word(a.1));
             }
             let nested = stack.iter().any(|b| *b != Block::Plain);
-            return if !nested && SETUP.contains(&name.as_str()) { Block::Setup } else { Block::Skip };
+            return match name.as_str() {
+                _ if nested => Block::Skip,
+                n if SETUP.contains(&n) => Block::Setup,
+                "onUpdate" => Block::Update,
+                _ => Block::Skip,
+            };
+        }
+        let last_if = self.last_if.take();
+        if head == "else" {
+            return last_if.map_or(Block::Skip, |taken| Block::Known(!taken));
+        }
+        if let Some(condition) = head.strip_prefix("if").and_then(|c| c.trim().strip_prefix('(')?.strip_suffix(')')) {
+            return self.context.holds(condition).map_or(Block::Skip, Block::Known);
         }
         if head.starts_with("switch") && head.contains("charType") && stack.last() == Some(&Block::Setup) {
             return Block::Switch;
@@ -171,8 +239,19 @@ impl Reader {
     /// Só vale o que está direto numa função de montagem, ou a declaração de uma variável da classe.
     fn run(&mut self, code: &str, stack: &[Block]) {
         let class_var = stack.iter().all(|b| *b == Block::Plain) && code.contains("var ");
-        let setup = stack.contains(&Block::Setup) && !stack.contains(&Block::Skip);
-        if (setup || class_var) && !is_condition(code) {
+        let setup = stack.contains(&Block::Setup) && !stack.iter().any(|b| matches!(b, Block::Skip | Block::Known(false)));
+        if class_var {
+            self.moving.class_var(code);
+        }
+        if stack.last() == Some(&Block::Update) {
+            self.moving.scroll(code);
+            if !is_condition(code) {
+                self.moving.update(code);
+            }
+        } else if (setup || class_var) && !is_condition(code) {
+            if setup {
+                self.moving.setup(code);
+            }
             self.statement(code);
         }
     }
@@ -312,6 +391,7 @@ impl Reader {
                 }
             }
         }
+        self.look.script_props = std::mem::take(&mut self.moving).finish();
         self.look.props.retain(|_, p| *p != PropLook::default());
         self.look
     }
@@ -360,14 +440,14 @@ fn number(s: &str) -> Option<f32> {
 }
 
 /// `0xFFRRGGBB` / `0xRRGGBB`.
-fn hex(s: &str) -> Option<[u8; 3]> {
+pub(crate) fn hex(s: &str) -> Option<[u8; 3]> {
     let v = u32::from_str_radix(s.trim().strip_prefix("0x")?, 16).ok()?;
     let [_, r, g, b] = v.to_be_bytes();
     Some([r, g, b])
 }
 
 /// Número do `openfl.display.BlendMode`, que é como os scripts escrevem o blend.
-fn blend_number(s: &str) -> Option<Blend> {
+pub(crate) fn blend_number(s: &str) -> Option<Blend> {
     const NAMES: [&str; 15] = [
         "add", "alpha", "darken", "difference", "erase", "hardlight", "invert", "layer", "lighten", "multiply", "normal",
         "overlay", "screen", "shader", "subtract",
@@ -518,5 +598,21 @@ class ErectStage extends Stage
         for bad in ["", "}}}}", "{{{{", "case :", "function (", "'", "/*", "class S { function new() { x = \"", "\u{feff}ção = é;"] {
             assert!(parse(bad).is_empty(), "{bad}");
         }
+    }
+
+    #[test]
+    fn conditions_about_the_song_are_answered() {
+        let script = "class S { function buildStage() { super.buildStage();
+            if (PlayState.instance.currentSong.id != 'a-lyrics') { getNamedProp('sign').alpha = 0; } else { getNamedProp('sign').alpha = 0.5; }
+            if (PlayState.instance.currentVariation == 'pico' && PlayState.instance.currentSong.id == 'a') { getNamedProp('cross').alpha = 0; }
+            if (PlayState.instance.currentVariation == 'pico' && FlxG.random.bool(5)) { getNamedProp('lucky').alpha = 0; } } }";
+        let alpha = |song: &str, variation: &str, prop: &str| {
+            let l = parse_for(script, &SongContext { song: Some(song.into()), variation: Some(variation.into()) });
+            l.props.get(prop).and_then(|p| p.alpha)
+        };
+        assert_eq!((alpha("a", "default", "sign"), alpha("a-lyrics", "default", "sign")), (Some(0.0), Some(0.5)));
+        assert_eq!((alpha("a", "pico", "cross"), alpha("a", "erect", "cross")), (Some(0.0), None));
+        assert_eq!(alpha("a", "pico", "lucky"), None, "sorteio continua fora");
+        assert!(parse(script).is_empty(), "sem saber a música, vale o JSON");
     }
 }

@@ -5,7 +5,6 @@
 //! câmera) vira um retângulo com [`BlendFn::Adjust`](crate::gfx::BlendFn), que leva os quatro valores na cor.
 
 use crate::gfx::{Blend, BlendFn, Filter, GfxError, RenderList, Tex, TexId, TextureStore};
-use macroquad::texture::Image;
 use std::path::Path;
 
 /// Valores do painel "Adjust Color": brilho, contraste e saturação em -100..=100, matiz em graus.
@@ -119,7 +118,7 @@ impl<'a> AdjustStore<'a> {
 impl TextureStore for AdjustStore<'_> {
     fn load_image(&mut self, path: &Path, filter: Filter) -> Result<Tex, GfxError> {
         if !self.adjust.is_neutral()
-            && let Some(mut img) = std::fs::read(path).ok().and_then(|b| Image::from_file_with_format(&b, None).ok())
+            && let Some(mut img) = crate::preload::image(path).ok()
         {
             self.adjust.apply(&mut img.bytes);
             return self.inner.upload_rgba(img.width.into(), img.height.into(), &img.bytes, filter);

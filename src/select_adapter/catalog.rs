@@ -14,11 +14,13 @@
 use std::path::{Path, PathBuf};
 
 use moonz_select::assets::AssetBank;
-use moonz_select::engine::Vfs;
+use moonz_select::engine::{RigMark, Vfs};
+use moonz_select::ids::StyleId;
 use moonz_select::state::catalog::{
     paths, CatalogBuilder, CharSpec, EntrySpec, PreviewSpecStr, SkinSpec, SongSpec, StyleSpec,
 };
-use moonz_select::state::data::{Catalog, Unlock, MAX_DIFFS};
+use moonz_select::state::data::{AlbumDef, Catalog, DjAnim, DjDef, Unlock, MAX_DIFFS, NO_ALBUM};
+use moonz_select::view::UiAssets;
 use serde_json::Value;
 
 use super::alias_vfs::AliasVfs;
@@ -46,6 +48,8 @@ pub struct BuildReport {
 }
 
 struct PlayerData {
+    /// `freeplayDJ` inteiro (animações, posições).
+    dj: Value,
     key: String,
     name: String,
     unlocked: bool,
@@ -126,6 +130,70 @@ fn dj_idle_prefix(dj: &Value) -> Option<&str> {
     dj["animations"].as_array()?.iter().find(|a| a["name"] == "idle")?["prefix"].as_str()
 }
 
+/// DJ do atlas do Animate `freeplayDJ.assetPath`, com as animações e posições do JSON. `None` = outro tipo de arte (ou JSON
+/// sem `idle`): vale o caminho antigo, por quadros.
+fn load_dj(bank: &mut AssetBank, vfs: &mut dyn Vfs, p: &PlayerData) -> Option<DjDef> {
+    let list = p.dj["animations"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let find = |name: &str| list.iter().find(|a| a["name"] == name);
+    let prefix = |name: &str| find(name).and_then(|a| a["prefix"].as_str());
+    let idle = prefix("idle").unwrap_or("Idle");
+    let names = [Some(idle), prefix("intro"), prefix("confirm"), prefix("charSelect")];
+    let labels: Vec<&str> = names.iter().flatten().copied().collect();
+    if p.dj_asset.is_empty() {
+        return None;
+    }
+    let rig = bank.rig(vfs, &p.dj_asset, &labels, RigMark::None)?;
+    let anim = |key: &str, label: Option<&str>| {
+        let offset = |i: usize| find(key).and_then(|a| a["offsets"][i].as_f64()).unwrap_or(0.0) as f32;
+        Some(DjAnim { anim: rig.anims.iter().position(|a| Some(&*a.name) == label)?, offset: [offset(0), offset(1)] })
+    };
+    let flag = |v: &Value| v.as_bool() == Some(true);
+    let on_stage = flag(&p.dj["useAnimatePosition"]) || flag(&p.dj["applyStageMatrix"]) || flag(&p.dj["atlasSettings"]["applyStageMatrix"]);
+    let (idle, intro, confirm, char_select) = (anim("idle", names[0])?, anim("intro", names[1]), anim("confirm", names[2]), anim("charSelect", names[3]));
+    Some(DjDef { on_stage, idle, intro, confirm, char_select, rig })
+}
+
+/// Texto padrão do canto direito (`Constants.DEFAULT_OST_NAME`).
+const DEFAULT_OST: &str = "OFFICIAL OST";
+
+/// Disco `data/ui/freeplay/albums/<id>.json`.
+fn load_album(roots: &Roots, bank: &mut AssetBank, vfs: &mut dyn Vfs, id: &str) -> Option<AlbumDef> {
+    let v = read_data(roots, &format!("ui/freeplay/albums/{id}.json"))?;
+    let art = v["albumArtAsset"].as_str().and_then(|p| bank.image(vfs, p));
+    let title = v["albumTitleAsset"].as_str().unwrap_or("freeplay/albumRoll/volume1-text");
+    let offset = |i: usize| v["albumTitleOffsets"][i].as_f64().unwrap_or(0.0) as f32;
+    Some(AlbumDef {
+        art,
+        title_idle: bank.try_anim(vfs, &[(title, "idle0")]),
+        title_switch: bank.try_anim(vfs, &[(title, "switch0")]),
+        title_offset: [offset(0), offset(1)],
+        ost: v["albumOSTName"].as_str().unwrap_or(DEFAULT_OST).into(),
+    })
+}
+
+/// Enfeites que dependem das fontes e do estilo já carregados: cartão atrás do DJ, algarismos do recorde e setas.
+pub fn dress(cat: &mut Catalog, roots: &Roots, bank: &mut AssetBank, vfs: &mut dyn Vfs, ui: &UiAssets) {
+    let mut styled: Vec<StyleId> = Vec::new();
+    for c in &mut cat.chars {
+        let player = read_data(roots, &format!("players/{}.json", c.key)).unwrap_or(Value::Null);
+        // Os mesmos padrões do `PlayerFreeplayDJData`.
+        let defaults = ["BOYFRIEND", "HOT BLOODED IN MORE WAYS THAN ONE", "PROTECT YO NUTS"];
+        let texts = std::array::from_fn(|i| player["freeplayDJ"][format!("text{}", i + 1)].as_str().unwrap_or(defaults[i]).to_owned());
+        c.card = super::backcard::load(roots, bank, vfs, ui, &c.key, &texts);
+        let style = c.skin(0).style;
+        if styled.contains(&style) {
+            continue;
+        }
+        styled.push(style);
+        let key = player["freeplayStyle"].as_str().unwrap_or(&c.key);
+        let v = read_data(roots, &format!("ui/freeplay/styles/{key}.json")).unwrap_or(Value::Null);
+        if let Some(def) = cat.styles.get_mut(style.idx()) {
+            def.numbers = v["numbersAsset"].as_str().map(|p| bank.digits(vfs, p, [139.0, 197.0])).filter(|d| d.ok);
+            def.selector = v["selectorAsset"].as_str().and_then(|p| bank.try_anim(vfs, &[(p, "arrow pointer loop")]));
+        }
+    }
+}
+
 fn load_players(roots: &Roots) -> Vec<PlayerData> {
     let mut seen: Vec<String> = Vec::new();
     let mut files: Vec<PathBuf> = Vec::new();
@@ -150,6 +218,7 @@ fn load_players(roots: &Roots) -> Vec<PlayerData> {
             let v = read_merged(p, &format!("players/{key}.json"))?;
             let owned = v["ownedChars"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()).unwrap_or_default();
             Some(PlayerData {
+                dj: v["freeplayDJ"].clone(),
                 name: v["name"].as_str().unwrap_or(&key).to_owned(),
                 unlocked: v["unlocked"].as_bool().unwrap_or(true),
                 show_unowned: v["showUnownedChars"].as_bool().unwrap_or(false),
@@ -187,6 +256,8 @@ struct SongMeta {
     opponent: String,
     entries: Vec<MetaEntry>,
     preview: (u32, u32),
+    /// `playData.album` (vazio = sem disco).
+    album: String,
 }
 
 /// Metadata da música (`variation` = `None`) ou de um mix.
@@ -217,6 +288,7 @@ fn parse_meta(roots: &Roots, id: &str, variation: Option<&str>) -> Option<SongMe
         opponent: play["characters"]["opponent"].as_str().unwrap_or("dad").to_owned(),
         entries,
         preview,
+        album: play["album"].as_str().unwrap_or_default().to_owned(),
     })
 }
 
@@ -234,6 +306,7 @@ struct EntryRow {
     players: Vec<String>,
     /// `(som, início, fim)`.
     preview: Option<(String, u32, u32)>,
+    album: String,
 }
 
 /// Uma música pronta para o `CatalogBuilder`.
@@ -276,6 +349,30 @@ fn icon_key(roots: &Roots, opponent: &str) -> String {
     opponent.to_owned()
 }
 
+/// Semana escrita na cápsula (`SongMenuItem.checkWeek`): `capsuleTitle` do JSON ou o id separado em palavras (`week1` ->
+/// `week 1`). As `psych` últimas de `weeks` são da Psych e ficam com o nome delas.
+fn capsule_week(song: &str, weeks: &[crate::song::Week], psych: usize) -> Option<String> {
+    let native = weeks.len().saturating_sub(psych);
+    let w = weeks[..native].iter().find(|w| w.songs.iter().any(|s| s.eq_ignore_ascii_case(song)))?;
+    let own = crate::assets::levels().into_iter().find(|(id, _)| *id == w.id).and_then(|(_, v)| v["capsuleTitle"].as_str().map(str::to_owned));
+    Some(own.unwrap_or_else(|| spaced_id(&w.id)))
+}
+
+fn spaced_id(id: &str) -> String {
+    let mut out = String::with_capacity(id.len() + 2);
+    let mut before: Option<char> = None;
+    for c in id.chars() {
+        if let Some(b) = before {
+            if (b.is_lowercase() && c.is_uppercase()) || b.is_ascii_digit() != c.is_ascii_digit() {
+                out.push(' ');
+            }
+        }
+        out.push(c);
+        before = Some(c);
+    }
+    out
+}
+
 /// Ordem fixa do Freeplay, seja qual for a da metadata.
 const FIRST: [&str; 5] = ["easy", "normal", "hard", "erect", "nightmare"];
 
@@ -310,6 +407,7 @@ pub fn build(bank: &mut AssetBank, vfs: &mut dyn Vfs, roots: &Roots, songs_dir: 
     if players.is_empty() {
         rep.used_builtin_player = true;
         players.push(PlayerData {
+            dj: Value::Null,
             key: "bf".into(),
             name: "Boyfriend".into(),
             unlocked: true,
@@ -353,7 +451,10 @@ pub fn build(bank: &mut AssetBank, vfs: &mut dyn Vfs, roots: &Roots, songs_dir: 
         slots.push(s);
     }
     let mut registered: Vec<usize> = Vec::new();
+    // Um por personagem registrado, na ordem do `CharId`.
+    let mut djs: Vec<Option<DjDef>> = Vec::new();
     for (i, p) in players.iter().enumerate() {
+        let dj = load_dj(bank, vfs, p);
         let skins = [SkinSpec { name: "default", style: &p.style, portrait_suffix: "" }];
         let spec = CharSpec {
             key: &p.key,
@@ -364,16 +465,17 @@ pub fn build(bank: &mut AssetBank, vfs: &mut dyn Vfs, roots: &Roots, songs_dir: 
             // Quem vê o quê sai todo da máscara de cada entrada (abaixo): o "vê tudo" do módulo também mostraria ao
             // Boyfriend os mixes que são de outro personagem.
             show_unowned: false,
-            dj_asset: &p.dj_asset,
+            dj_asset: if dj.is_some() { "" } else { &p.dj_asset },
             gf_asset: &p.gf_asset,
             skins: &skins,
         };
         // O módulo pede sempre o rótulo `Idle` do atlas do DJ. O nome de verdade está no JSON do personagem e pode ser um
         // símbolo (a Nene do NENEMIXES não tem rótulo nenhum); sem ele o DJ virava uma caixa vazia no painel.
         let idle = if p.dj_idle.is_empty() { "Idle" } else { &p.dj_idle };
-        let mut dj = AliasVfs { inner: vfs, atlas: &p.dj_asset, from: "Idle", to: idle };
-        match b.character(bank, &mut dj, &spec) {
+        let mut named = AliasVfs { inner: vfs, atlas: &p.dj_asset, from: "Idle", to: idle };
+        match b.character(bank, &mut named, &spec) {
             Ok(_) => {
+                djs.push(dj);
                 registered.push(i);
                 rep.players.push(PlayerChoice {
                     key: p.key.clone(),
@@ -501,6 +603,7 @@ pub fn build(bank: &mut AssetBank, vfs: &mut dyn Vfs, roots: &Roots, songs_dir: 
                     bpm,
                     players: players.clone(),
                     preview: own.map(|p| (p, start, end)).or_else(|| preview.clone()),
+                    album: meta.as_ref().map(|m| m.album.clone()).unwrap_or_default(),
                 });
             }
         }
@@ -523,6 +626,7 @@ pub fn build(bank: &mut AssetBank, vfs: &mut dyn Vfs, roots: &Roots, songs_dir: 
                 bpm: m.bpm,
                 players: players.clone(),
                 preview: preview.clone(),
+                album: m.album.clone(),
             }));
         }
         if rows.is_empty() {
@@ -530,7 +634,7 @@ pub fn build(bank: &mut AssetBank, vfs: &mut dyn Vfs, roots: &Roots, songs_dir: 
             continue;
         }
         let icon = icon_key(roots, opponent);
-        songs.push(SongRow { key: song.name.clone(), title, week: song.week.clone().unwrap_or_default(), icon, rows });
+        songs.push(SongRow { key: song.name.clone(), title, week: capsule_week(&song.name, &weeks, psych_weeks.len()).or_else(|| song.week.clone()).unwrap_or_default(), icon, rows });
     }
 
     // As dificuldades entram antes das músicas, para as setas do Freeplay andarem sempre na mesma ordem.
@@ -538,8 +642,10 @@ pub fn build(bank: &mut AssetBank, vfs: &mut dyn Vfs, roots: &Roots, songs_dir: 
     for d in &diffs {
         b.difficulty(bank, vfs, d);
     }
+    let mut albums: Vec<Vec<String>> = Vec::with_capacity(songs.len());
     for SongRow { key, title, week, icon, mut rows } in songs {
         rows.retain(|r| diffs.contains(&r.diff));
+        albums.push(rows.iter().map(|r| r.album.clone()).collect());
         let names: Vec<Vec<&str>> = rows.iter().map(|r| r.players.iter().map(String::as_str).collect()).collect();
         let entries: Vec<EntrySpec> = rows
             .iter()
@@ -563,6 +669,22 @@ pub fn build(bank: &mut AssetBank, vfs: &mut dyn Vfs, roots: &Roots, songs_dir: 
     }
 
     let mut cat = b.finish();
+    for (c, dj) in cat.chars.iter_mut().zip(djs) {
+        c.dj = dj;
+    }
+    let mut ids: Vec<(String, u16)> = Vec::new();
+    for (song, albums) in cat.songs.iter_mut().zip(albums) {
+        for (e, id) in song.entries.iter_mut().zip(albums).filter(|(_, id)| !id.is_empty()) {
+            e.album = ids.iter().find(|(k, _)| *k == id).map(|(_, i)| *i).unwrap_or_else(|| {
+                let at = load_album(roots, bank, vfs, &id).map_or(NO_ALBUM, |a| {
+                    cat.albums.push(a);
+                    cat.albums.len() as u16 - 1
+                });
+                ids.push((id, at));
+                at
+            });
+        }
+    }
 
     // Personagem sem nenhuma música visível: mostra todas (evita Freeplay vazio).
     for c in cat.chars.iter_mut() {
@@ -573,4 +695,16 @@ pub fn build(bank: &mut AssetBank, vfs: &mut dyn Vfs, roots: &Roots, songs_dir: 
         }
     }
     (cat, rep)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn week_ids_become_words() {
+        assert_eq!(spaced_id("week1"), "week 1");
+        assert_eq!(spaced_id("weekSkyMobile"), "week Sky Mobile");
+        assert_eq!(spaced_id("tutorial"), "tutorial");
+    }
 }

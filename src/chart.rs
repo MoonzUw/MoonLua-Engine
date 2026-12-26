@@ -21,7 +21,8 @@
 //!
 //! Regra das lanes (igual ao FNF original): dentro de uma seção com
 //! `mustHitSection = true`, `noteData` 0..=3 é do **jogador** e 4..=7 do
-//! **oponente**. Com `mustHitSection = false` é o contrário.
+//! **oponente**. Com `mustHitSection = false` é o contrário, menos no Psych 1.0
+//! (`"format": "psych_v1"`), em que a faixa já diz o lado.
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -171,6 +172,8 @@ pub struct Chart {
 /// Que dificuldade tocou de verdade e que arquivos de áudio são dela.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SongFiles {
+    /// Pasta da música: o id dela nos scripts (`Chart::name` é o nome exibido).
+    pub song: Option<String>,
     /// Dificuldade do chart carregado, em minúsculas. Pode não ser a pedida, se ela faltar.
     pub difficulty: Option<String>,
     /// Sufixo do `Inst-<x>.ogg` (`playData.characters.instrumental`). `""` = o `Inst.ogg` comum, dito pela metadata;
@@ -368,7 +371,7 @@ impl Chart {
     }
 
     fn from_legacy_file(path: &Path, root: Value) -> Result<Self, ChartError> {
-        let mut chart = Self::from_legacy_value(root, false)?;
+        let mut chart = Self::from_legacy_value(root)?;
         let events_path = path.with_file_name("events.json");
         if events_path != path {
             if let Ok(t) = std::fs::read_to_string(&events_path) {
@@ -406,11 +409,16 @@ impl Chart {
 
     /// Aceita `{"song": {...}}` (padrão) ou o objeto da música direto.
     pub fn from_json_str(text: &str) -> Result<Self, ChartError> {
-        Self::from_legacy_value(parse_root(text)?, false)
+        Self::from_legacy_value(parse_root(text)?)
     }
 
-    /// `absolute_lanes`: 0..=3 é sempre do jogador, seja qual for o `mustHitSection` (`psych_v1`).
-    fn from_legacy_value(root: Value, absolute_lanes: bool) -> Result<Self, ChartError> {
+    fn from_legacy_value(root: Value) -> Result<Self, ChartError> {
+        // Psych 1.0 (`psych_v1`, `psych_v1_convert`): 0..=3 é sempre do jogador, seja qual for o `mustHitSection`.
+        let format = match root.get("song") {
+            Some(s @ Value::Object(_)) => s.get("format"),
+            _ => root.get("format"),
+        };
+        let absolute_lanes = format.and_then(Value::as_str).is_some_and(|f| f.starts_with("psych_v1"));
         let raw: RawSong = match root.get("song") {
             Some(Value::Object(_)) => serde_json::from_value::<RawWrapper>(root)?.song,
             _ => serde_json::from_value(root)?,
@@ -646,12 +654,7 @@ impl Chart {
 
     /// Chart antigo/Psych dentro do layout da Codename, com o `events.json` da música.
     fn from_codename_legacy(root: Value, display: Option<String>, folder: &str, extra: &[Value]) -> Result<Self, ChartError> {
-        let format = match root.get("song") {
-            Some(s @ Value::Object(_)) => s.get("format"),
-            _ => root.get("format"),
-        };
-        let absolute = format.and_then(Value::as_str).is_some_and(|f| f.starts_with("psych_v1"));
-        let mut chart = Self::from_legacy_value(root, absolute)?;
+        let mut chart = Self::from_legacy_value(root)?;
         // Strumlines que a Codename monta para um chart antigo: oponente, jogador, GF.
         let targets = [FOCUS_OPPONENT, FOCUS_PLAYER, FOCUS_GF];
         let mut bpm = BpmMap::new(chart.bpm);
@@ -767,6 +770,7 @@ impl Chart {
             .unwrap_or(1.0);
         let chars = meta.play_data.characters;
         let files = SongFiles {
+            song: None,
             difficulty: Some(diff.to_lowercase()),
             inst: chars.instrumental.as_str().map(|s| s.trim().to_owned()),
             player_voices: voice_ids(&chars.player_vocals),
@@ -1318,6 +1322,29 @@ mod tests {
         assert_eq!((n2.side, n2.direction), (Side::Player, Direction::Down));
         let n3 = c.notes.iter().find(|n| n.time_ms == 3000.0).unwrap();
         assert_eq!((n3.side, n3.direction), (Side::Opponent, Direction::Up));
+    }
+
+    #[test]
+    fn psych_v1_lanes_ignore_must_hit_section() {
+        let sides = |format: &str, wrapped: bool| {
+            let song = format!(
+                r#"{{{format}"song": "X", "bpm": 120, "notes": [{{"mustHitSection": false, "sectionNotes": [[0, 0, 0], [100, 5, 0]]}}, {{"mustHitSection": true, "sectionNotes": [[2000, 0, 0], [2100, 5, 0]]}}]}}"#
+            );
+            let text = if wrapped { format!(r#"{{"song": {song}}}"#) } else { song };
+            let c = Chart::from_json_str(&text).unwrap();
+            // A câmera continua pela seção.
+            assert_eq!(c.sections.iter().map(|s| s.must_hit).collect::<Vec<_>>(), [false, true]);
+            c.notes.iter().map(|n| n.side).collect::<Vec<_>>()
+        };
+        use Side::{Opponent, Player};
+        for wrapped in [false, true] {
+            for format in [r#""format": "psych_v1", "#, r#""format": "psych_v1_convert", "#] {
+                assert_eq!(sides(format, wrapped), [Player, Opponent, Player, Opponent]);
+            }
+            for format in ["", r#""format": "psych_legacy", "#, r#""format": 1, "#] {
+                assert_eq!(sides(format, wrapped), [Opponent, Player, Player, Opponent]);
+            }
+        }
     }
 
     #[test]

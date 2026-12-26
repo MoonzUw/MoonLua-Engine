@@ -1,13 +1,13 @@
 //! Backend winit + wgpu no binário principal (`--features wgpu-backend`).
 //!
-//! `moonlua-engine --select` (ou `MOONLUA_SELECT=1`) abre o Character Select / Freeplay numa janela winit + wgpu (o
-//! `WgpuPainter` escolhe o adaptador Vulkan -> Metal -> DX12 -> GL e respeita `WGPU_BACKEND`, `WGPU_PRESENT`
-//! e `MOONLUA_FONT`). Ao escolher uma música, o **gameplay roda na mesma janela e no mesmo processo**
-//! ([`crate::play::PlayState`] montado com `from_parts` + `step` + `render`) e, no fim, o Results abre ali mesmo;
-//! ao sair dele o Select retoma sem recarregar o catálogo.
+//! É o caminho padrão do `moonlua-engine` nesse build: o jogo inteiro (Title, menus, Select, gameplay e Results) numa janela só.
+//! `--select` (ou `MOONLUA_SELECT=1`) começa direto no Character Select, uma pasta de música começa direto nela e
+//! `MOONLUA_BACKEND=macroquad` não passa por aqui. A decisão vive em [`crate::startup`]. Se a janela ou a GPU não abrirem,
+//! [`dispatch`] devolve `None` e o `main` segue no macroquad.
 //!
-//! **Sem pedido explícito o host não abre**: `moonlua-engine` sem argumentos roda o jogo completo em macroquad
-//! (Title, menu principal, opções, gameplay e resultados). A decisão vive em [`crate::startup`].
+//! O `WgpuPainter` escolhe o adaptador Vulkan -> Metal -> DX12 -> GL e respeita `WGPU_BACKEND`, `WGPU_PRESENT` e `MOONLUA_FONT`.
+//! Ao escolher uma música, o gameplay roda na mesma janela e no mesmo processo ([`crate::play::PlayState`] montado com
+//! `from_parts` + `step` + `render`) e, no fim, o Results abre ali mesmo; ao sair dele o Select retoma sem recarregar o catálogo.
 //!
 //! **Gameplay no wgpu** ([`Mode::Play`]): cena (stage, personagens, ícones) carregada com
 //! `PlayScene::load_with` no próprio `WgpuPainter` (como `TextureStore`), skin das notas carregada 1× com o
@@ -35,11 +35,11 @@
 //! Variáveis:
 //!
 //! * `WGPU_BACKEND=vulkan|gl|dx12|metal` (ou lista `vulkan,gl`): só esses; sem ela, Vulkan -> Metal -> DX12 -> GL;
-//! * `WGPU_PRESENT=fifo|mailbox|immediate` (padrão `fifo`);
+//! * `WGPU_PRESENT=fifo|mailbox|immediate` (padrão: `mailbox` em janela Wayland, `fifo` no resto e onde não houver o pedido);
 //! * `MOONLUA_FONT=<arquivo .ttf/.otf>` (senão `fonts/vcr.ttf` nas raízes; sem ela, ProggyClean embutida);
 //! * `WGPU_SCREEN=charselect|freeplay` (padrão `charselect`);
-//! * `--select` / `MOONLUA_SELECT=1`: pedem este Select (sem isso o executável abre o jogo completo);
-//! * `MOONLUA_BACKEND=macroquad`: sempre abre o jogo normal completo e ignora o pedido de Select (é o que o
+//! * `--select` / `MOONLUA_SELECT=1`: começa no Character Select em vez do Title;
+//! * `MOONLUA_BACKEND=macroquad`: sempre abre o jogo no macroquad e ignora o pedido de Select (é o que o
 //!   host define no processo filho que roda a música);
 //! * `MOONLUA_GAME_BIN=<executável>`: roda esse executável no lugar do próprio (padrão: `current_exe`);
 //! * `MOONLUA_REQUIRE_ASSETS=1`: sai com código 3 se faltar fonte ou imagens do Select (nada de fallback);
@@ -60,6 +60,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::frame_log::{Frame, FrameLog};
 use crate::gfx::pacing::FramePacing;
 use crate::gfx::{Painter2D, RenderList, TexTracker, LOGICAL_HD};
 use crate::online::protocol::Progress;
@@ -71,6 +72,7 @@ use crate::play::{self, PlayCtx, PlayExit, PlayFrame, PlayState, SongPick, SongS
 use crate::results::{ResultsParams, ResultsState, Tallies, RESULTS_OUT_ENV};
 use crate::scene::PlayScene;
 use crate::song::Difficulty;
+use crate::startup::{Backend, Decision, Start};
 use crate::story::StoryRun;
 use crate::select_adapter::cpu_vfs::CpuVfs;
 use crate::select_adapter::input::WinitInput;
@@ -233,10 +235,21 @@ impl Host {
         }
     }
 
-    fn painter(&self, choice: PresentChoice, font: Option<PathBuf>) -> Result<WgpuPainter, String> {
+    /// `wanted`: o modo de `WGPU_PRESENT`; `None` = o padrão para esta janela.
+    fn painter(&self, wanted: Option<PresentChoice>, font: Option<PathBuf>) -> Result<WgpuPainter, String> {
         let window = self.app.window.clone().ok_or("sem janela")?;
+        let system = window_system(&window);
+        let choice = wanted.unwrap_or_else(|| PresentChoice::default_for(is_wayland(&window)));
         // Sem contexto GL do macroquad no processo: qualquer backend do wgpu serve (WGPU_BACKEND restringe).
-        WgpuPainter::new(window, self.el.owned_display_handle(), choice, font.as_deref(), wgpu::Backends::all())
+        let painter = WgpuPainter::new(window, self.el.owned_display_handle(), choice, font.as_deref(), wgpu::Backends::all())?;
+        let used = painter.present_choice();
+        let why = match wanted {
+            _ if used != choice => format!("{choice:?} não suportado"),
+            Some(_) => "WGPU_PRESENT".to_owned(),
+            None => "padrão".to_owned(),
+        };
+        eprintln!("[tela] backend: wgpu, {} | {system} | apresentação: {used:?} ({why})", painter.adapter_info);
+        Ok(painter)
     }
 
     fn show(&self, visible: bool) {
@@ -267,6 +280,20 @@ const MAX_DT: f32 = 1.0 / 20.0;
 const WARMUP_FRAMES: u32 = 2;
 /// Nos últimos instantes do ritmo, em vez de `sleep` (granularidade de ~1 ms ou pior) gira-se a CPU.
 const SPIN_MARGIN: Duration = Duration::from_micros(1500);
+
+fn is_wayland(window: &Window) -> bool {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    window.window_handle().is_ok_and(|h| matches!(h.as_raw(), RawWindowHandle::Wayland(_)))
+}
+
+/// Por onde a janela aparece, para o log.
+fn window_system(window: &Window) -> &'static str {
+    match is_wayland(window) {
+        true => "janela Wayland",
+        false if cfg!(target_os = "linux") => "janela X11",
+        false => "janela do sistema",
+    }
+}
 
 /// Taxa de atualização do monitor da janela (Hz), ou 60 se o SO não disser.
 fn monitor_hz(window: &Window) -> f32 {
@@ -434,7 +461,6 @@ struct Live {
     present_locked: bool,
 }
 
-/// Carrega o Select (CPU) e cria o painter wgpu. É a parte lenta (decodifica as texturas).
 /// Abre o Select na CPU (catálogo + texturas decodificadas). Lento: segundos com todos os assets.
 fn open_select(save: &SaveData, vol: f32, resume: Option<Resume>) -> SelectScreen<CpuVfs> {
     let t_open = Instant::now();
@@ -453,44 +479,58 @@ fn open_select(save: &SaveData, vol: f32, resume: Option<Resume>) -> SelectScree
     select
 }
 
-/// Carrega o Select (CPU), cria o painter wgpu e carrega os menus nele. É a parte lenta.
-fn open_live(host: &mut Host, choice: PresentChoice, resume: Option<Resume>) -> Result<Live, String> {
+/// Cria o painter wgpu, carrega os menus nele e, com `with_select`, o Select (CPU). É a parte lenta. Sem o Select, começa no
+/// Title.
+fn open_live(host: &mut Host, wanted: Option<PresentChoice>, resume: Option<Resume>, with_select: bool) -> Result<Live, String> {
     // Recarrega config e placar: o jogo pode ter salvo recordes.
     let settings = Settings::load();
     let save = SaveData::load();
+    if !with_select {
+        crate::preload::begin("menus", &[]);
+    }
     let mut ctx = MenuContext::load_audio();
     let vol = settings.volume_linear();
-    let select = open_select(&save, vol, resume);
+    let select = with_select.then(|| open_select(&save, vol, resume));
 
-    let font = find_select_font(&select_roots()).or_else(|| select.font_path().map(Path::to_path_buf));
-    match host.painter(choice, font) {
+    let font = find_select_font(&select_roots()).or_else(|| select.as_ref()?.font_path().map(Path::to_path_buf));
+    match host.painter(wanted, font) {
         Ok(mut painter) => {
             let t = Instant::now();
             let mut menu_textures = TexTracker::default();
+            crate::preload::begin("menus", &[]);
+            let scope = crate::preload::scope("menus");
             let (flow, skin) = menu_textures.track(&mut painter, |s| {
                 ctx.load_contract(s);
                 (MenuFlow::load_with(s, crate::assets::songs_dir()), NoteSkin2D::load_with(s))
             });
+            drop(scope);
+            crate::preload::end();
             eprintln!("[menus] carregados no wgpu em {:.1} ms ({} textura(s))", t.elapsed().as_secs_f64() * 1e3, painter.g2d_live());
-            Ok(Live {
-                select: Some(select),
+            let mut live = Live {
+                mode: if select.is_some() { Mode::Select } else { Mode::Menus },
+                select,
+                choice: painter.present_choice(),
                 painter,
                 ctx,
                 vol,
-                choice,
                 flow,
                 list: RenderList::default(),
-                mode: Mode::Select,
                 resume,
                 results: None,
                 skin,
                 menu_textures,
                 play: None,
-                present_locked: std::env::var("WGPU_PRESENT").is_ok_and(|v| !v.trim().is_empty()),
-            })
+                present_locked: wanted.is_some(),
+            };
+            if live.select.is_none() {
+                live.flow.enter(HostScreen::Title, &mut live.ctx);
+            }
+            Ok(live)
         }
         Err(e) => {
-            select.close(&mut ctx);
+            if let Some(select) = select {
+                select.close(&mut ctx);
+            }
             Err(format!("sem wgpu: {e}"))
         }
     }
@@ -627,11 +667,14 @@ fn load_play(painter: &mut WgpuPainter, settings: &Settings, src: SongSource, di
 fn load_play_raw(painter: &mut WgpuPainter, settings: &Settings, src: SongSource, difficulty: Option<Difficulty>) -> PlayState {
     let t = Instant::now();
     let before = painter.g2d_live();
+    // O áudio decodifica nas outras threads enquanto esta monta a cena.
+    play::preload_song(&src);
+    let scene = PlayScene::load_with(painter, &src.chart);
     let audio = play::load_audio(&src.chart, &src.audio_dir);
     for w in audio.warnings() {
         eprintln!("[audio] {w}");
     }
-    let scene = PlayScene::load_with(painter, &src.chart);
+    crate::preload::end();
     eprintln!(
         "[play] {} carregada no wgpu em {:.1} ms ({} textura(s) da cena)",
         src.label,
@@ -662,14 +705,34 @@ fn start_play(host: &mut Host, live: &mut Live, job: GameJob<'_>) {
             (play::load_song_from(&first, Some(difficulty.as_str())), difficulty, Some(run))
         }
     };
+    open_play(host, live, src, Some(difficulty), story, &pick);
+}
+
+/// Uma pasta (ou chart) da linha de comando: direto no gameplay. Sair dela volta ao Freeplay.
+fn start_song_arg(host: &mut Host, live: &mut Live, args: &[String]) {
+    let Some(song) = args.first() else { return };
+    host.pump();
+    live.ctx.audio.pause_music();
+    let asked = args.get(1).map(String::as_str);
+    let pick = SongPick::default();
+    let src = play::load_song_pick(Path::new(song), asked, &pick);
+    live.resume = Some(Resume { ch: moonz_select::ids::CharId::NONE, skin: 0 });
+    open_play(host, live, src, asked.and_then(Difficulty::parse), None, &pick);
+}
+
+/// Monta a cena e começa a música. Se ela (ou um mod dela) quebrar, volta ao menu.
+fn open_play(host: &mut Host, live: &mut Live, src: SongSource, difficulty: Option<Difficulty>, story: Option<StoryRun>, pick: &SongPick) {
     let is_story = story.is_some();
-    let Some(state) = load_play(&mut live.painter, &live.flow.settings, src, Some(difficulty)) else {
+    let Some(state) = load_play(&mut live.painter, &live.flow.settings, src, difficulty) else {
         return_from_game(live, is_story);
         host.pump();
         host.app.input = WinitInput::default();
         return;
     };
-    let mut state = state.with_pick(&pick);
+    let mut state = state.with_pick(pick);
+    if is_story {
+        state = state.with_story_videos();
+    }
     if let Some(g) = live.ctx.online.game() {
         state.start_rival(g.wait_ms(Instant::now()));
     }
@@ -705,6 +768,7 @@ fn play_frame_raw(live: &mut Live, dt: f32, keys: &play::KeyFrame, t_list: &mut 
         live.ctx.online.play_tick(dt, me, p.state.audio.length_ms());
     }
     *t_list = Some(Instant::now());
+    p.state.sync_video(&mut live.painter);
     live.list.begin(LOGICAL_HD);
     live.list.clear(crate::menu::c32(play::CLEAR_COLOR));
     p.state.render(&mut live.list, &live.painter, &p.frame, &pc);
@@ -736,7 +800,7 @@ fn finish_play(host: &mut Host, live: &mut Live) {
                 let loaded = load_play(&mut live.painter, &live.flow.settings, play::load_song_from(&next, Some(d.as_str())), Some(d));
                 host.pump();
                 match loaded {
-                    Some(state) => live.play = Some(HostPlay { state, story, week_tallies, frame: PlayFrame::default(), show_debug }),
+                    Some(state) => live.play = Some(HostPlay { state: state.with_story_videos(), story, week_tallies, frame: PlayFrame::default(), show_debug }),
                     None => return_from_game(live, true),
                 }
                 return;
@@ -968,6 +1032,9 @@ fn run_frames(host: &mut Host, live: &mut Live, stats: bool, allocs: Option<fn()
     let mut stages_session = StageTimes::default();
     let mut last_report = Instant::now();
     let mut watch = PresentWatch::default();
+    let system = window_system(live.painter.window());
+    let log_name = |c: PresentChoice| format!("wgpu ({system}) | {c:?} | monitor {hz:.0} Hz");
+    let mut log = FrameLog::from_env(log_name(live.choice));
 
     let mut outcome = Outcome::Quit;
     let (mut frame, mut with_alloc, mut skipped) = (0u64, 0u64, 0u64);
@@ -1029,7 +1096,8 @@ fn run_frames(host: &mut Host, live: &mut Live, stats: bool, allocs: Option<fn()
                     SelectStep::Play { dir, difficulty, pick } => next = Some(Outcome::Play { dir, difficulty, pick }),
                 }
             }
-            (Mode::Select, None) => enter_menus(live, HostScreen::MainMenu),
+            // Volta de uma música aberta pela linha de comando: o Freeplay ainda não foi carregado.
+            (Mode::Select, None) => enter_select(host, live),
             (Mode::Menus, _) => {
                 let action = live.flow.step(&MenuInput::from_frame(&inp).with_text(text), dt, &mut live.ctx, beat);
                 live.flow.sync_thumbs(&mut live.painter);
@@ -1079,6 +1147,8 @@ fn run_frames(host: &mut Host, live: &mut Live, stats: bool, allocs: Option<fn()
             }
         }
         let a1 = allocs_now();
+        let song_ms = live.play.as_ref().map(|p| (p.frame.song_ms, p.frame.audio_ms, p.frame.restarted));
+        let built = Instant::now();
         if let Some(tl) = t_list {
             stages.add(ST_LOGIC, tl - t_logic);
             stages.add(ST_LIST, tl.elapsed());
@@ -1106,6 +1176,29 @@ fn run_frames(host: &mut Host, live: &mut Live, stats: bool, allocs: Option<fn()
         let frame_end = Instant::now();
         stages.add(ST_PACE, frame_end - work_end);
         stages.end_frame(frame_end - frame_start);
+        if log.is_on() && mode_before == Mode::Play {
+            match (song_ms, t_list) {
+                (Some((song_ms, aud, restarted)), Some(tl)) if !switched => {
+                    if restarted {
+                        log.end_song("reinício");
+                    }
+                    let ms = |d: Duration| d.as_secs_f32() * 1e3;
+                    log.push(Frame {
+                        song_ms,
+                        total: ms(frame_end - frame_start),
+                        upd: ms(tl - t_pump),
+                        rend: ms(built - tl),
+                        aud,
+                        gl: ms(p.encode_submit),
+                        gpu: ms(p.gpu),
+                        acquire: ms(p.acquire),
+                        present: ms(p.present),
+                        pace: ms(frame_end - work_end),
+                    });
+                }
+                _ => log.end_song("fim da música"),
+            }
+        }
 
         // Vigia do FIFO (fora das cargas). Ver `PresentWatch`: troca o modo uma vez, se não foi forçado.
         if p.presented && settled > 30 && !live.present_locked {
@@ -1119,6 +1212,7 @@ fn run_frames(host: &mut Host, live: &mut Live, stats: bool, allocs: Option<fn()
                         live.choice = to;
                         let cap = resolve_cap(to, hz, cap_env.as_deref());
                         clock.set_cap(cap);
+                        log.set_what(log_name(to));
                         eprintln!(
                             "[wgpu] {using:?} preso: {wait_ms:.1} ms por frame esperando o swapchain (vsync {period_ms:.1} ms, CPU \
                              {cpu_ms:.1} ms). O compositor/driver não devolve as imagens no ritmo do monitor; trocando para \
@@ -1152,6 +1246,7 @@ fn run_frames(host: &mut Host, live: &mut Live, stats: bool, allocs: Option<fn()
             break;
         }
     }
+    log.end_song("saída");
     if stats {
         stages_session.merge(&stages);
         if stages_session.frames > 0 {
@@ -1262,37 +1357,64 @@ fn run_game(host: &mut Host, job: GameJob<'_>, self_is_game: bool) -> Result<boo
 // -----------------------------------------------------------------------
 
 /// Opções de quem chama o host.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub struct RunOptions {
     /// Contador de alocações do laço (só o exemplo instala um alocador contador; `None` = não mede).
     pub allocs: Option<fn() -> u64>,
     /// O próprio executável sabe rodar o jogo (`moonlua-engine`); no exemplo é `false` (usa `cargo run`).
     pub self_is_game: bool,
+    pub start: HostStart,
 }
 
-/// `true` só quando o Select em wgpu foi pedido de forma explícita (`--select` ou `MOONLUA_SELECT=1`), sem
-/// pasta de música e sem `MOONLUA_BACKEND=macroquad` (ver [`crate::startup::decide`]). Sem pedido, o padrão é o
-/// jogo completo em macroquad.
-pub fn wants_host() -> bool {
-    crate::startup::start_mode() == crate::startup::Start::Select
+/// Por onde o host começa.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum HostStart {
+    #[default]
+    Select,
+    Title,
+    /// Argumentos da linha de comando: música e, se houver, dificuldade.
+    Song(Vec<String>),
 }
 
-/// Chamada no início do `main` do `moonlua-engine`: roda o host e devolve o código de saída, ou `None`
-/// para seguir no jogo macroquad como sempre.
-pub fn dispatch() -> Option<i32> {
-    wants_host().then(|| run(&RunOptions { allocs: None, self_is_game: true }))
+/// Chamada no início do `main` do `moonlua-engine`: roda o host e devolve o código de saída. `None` = seguir no macroquad, por
+/// escolha ou porque a janela wgpu não abriu.
+pub fn dispatch(decision: Decision) -> Option<i32> {
+    if decision.backend != Backend::Wgpu {
+        return None;
+    }
+    let args = crate::startup::song_args();
+    let start = match decision.start {
+        Start::Select => HostStart::Select,
+        Start::Game if args.is_empty() => HostStart::Title,
+        Start::Game => HostStart::Song(args),
+    };
+    match try_run(&RunOptions { allocs: None, self_is_game: true, start }) {
+        Ok(code) => Some(code),
+        Err(e) => {
+            eprintln!("[tela] o wgpu não abriu ({e}); usando o macroquad");
+            None
+        }
+    }
 }
 
-/// Abre o Select em winit + wgpu e roda o gameplay na mesma janela quando uma música/semana é escolhida
-/// (ou no processo filho macroquad, com [`GAMEPLAY_ENV`]).
+/// [`try_run`] para quem não tem outro backend: não abrir = código 1.
 pub fn run(opts: &RunOptions) -> i32 {
+    try_run(opts).unwrap_or_else(|e| {
+        eprintln!("[moonlua_wgpu] {e}");
+        1
+    })
+}
+
+/// Abre a janela winit + wgpu e roda o jogo nela até sair (o gameplay vai para o processo filho macroquad com
+/// [`GAMEPLAY_ENV`]). `Err` = a janela ou a GPU não abriram; nada ficou aberto.
+fn try_run(opts: &RunOptions) -> Result<i32, String> {
     crate::assets::init_base_dir();
     let require = std::env::var("MOONLUA_REQUIRE_ASSETS").is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0");
     let stats = std::env::var("MOONLUA_FRAME_STATS").is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0");
     // `MOONLUA_WGPU_RELOAD=1`: comportamento antigo (fecha o Select ao jogar e reabre depois); útil se o
     // dispositivo de áudio não puder ficar aberto nos dois processos ao mesmo tempo.
     let reload = std::env::var("MOONLUA_WGPU_RELOAD").is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0");
-    let choice = PresentChoice::from_env("WGPU_PRESENT");
+    let wanted = PresentChoice::requested("WGPU_PRESENT");
     let child_gameplay = gameplay_in_child(std::env::var(GAMEPLAY_ENV).ok().as_deref());
     eprintln!(
         "[game] gameplay {}",
@@ -1301,26 +1423,17 @@ pub fn run(opts: &RunOptions) -> i32 {
 
     if !report_assets(&check_assets(&select_roots())) && require {
         eprintln!("[assets] MOONLUA_REQUIRE_ASSETS=1: abortando");
-        return 3;
+        return Ok(3);
     }
 
-    let mut host = match Host::new() {
-        Ok(h) => h,
-        Err(e) => {
-            eprintln!("[moonlua_wgpu] {e}");
-            return 1;
-        }
-    };
+    let mut host = Host::new()?;
     let mut resume = std::env::var("WGPU_SCREEN")
         .is_ok_and(|v| v.trim().eq_ignore_ascii_case("freeplay"))
-        .then_some(Resume { ch: moonz_select::ids::CharId(0), skin: 0 });
-    let mut live = match open_live(&mut host, choice, resume) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("[moonlua_wgpu] {e}");
-            return 1;
-        }
-    };
+        .then_some(Resume { ch: moonz_select::ids::CharId::NONE, skin: 0 });
+    let mut live = open_live(&mut host, wanted, resume, opts.start == HostStart::Select)?;
+    if let HostStart::Song(args) = &opts.start {
+        start_song_arg(&mut host, &mut live, args);
+    }
     loop {
         let outcome = run_frames(&mut host, &mut live, stats, opts.allocs);
         let job = match &outcome {
@@ -1373,7 +1486,7 @@ pub fn run(opts: &RunOptions) -> i32 {
             Some(mut l) => {
                 if !again {
                     close_live(l);
-                    return 0;
+                    return Ok(0);
                 }
                 if let Some(p) = finished {
                     // Results no wgpu; a volta (Story ou Freeplay) acontece ao sair dele.
@@ -1389,7 +1502,7 @@ pub fn run(opts: &RunOptions) -> i32 {
                 }
                 l
             }
-            None if again => match open_live(&mut host, choice, resume) {
+            None if again => match open_live(&mut host, wanted, resume, true) {
                 Ok(mut l) => {
                     if let Some(p) = finished {
                         enter_results(&mut l, p, AfterResults::Select);
@@ -1398,14 +1511,14 @@ pub fn run(opts: &RunOptions) -> i32 {
                 }
                 Err(e) => {
                     eprintln!("[moonlua_wgpu] {e}");
-                    return 1;
+                    return Ok(1);
                 }
             },
-            None => return 0,
+            None => return Ok(0),
         };
     }
     close_live(live);
-    0
+    Ok(0)
 }
 
 #[cfg(test)]

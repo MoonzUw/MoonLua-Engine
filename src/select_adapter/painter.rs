@@ -240,8 +240,8 @@ impl Painter for MqPainter<'_> {
         let mut active: Option<Blend> = None;
         for cmd in list.cmds() {
             let want = match cmd {
-                DrawCmd::Sprite { blend: Blend::Additive, .. } if self.additive.is_some() => Some(Blend::Additive),
-                DrawCmd::Sprite { blend: Blend::Multiply, .. } if self.multiply.is_some() => Some(Blend::Multiply),
+                DrawCmd::Sprite { blend: Blend::Additive, .. } | DrawCmd::Quad { blend: Blend::Additive, .. } if self.additive.is_some() => Some(Blend::Additive),
+                DrawCmd::Sprite { blend: Blend::Multiply, .. } | DrawCmd::Quad { blend: Blend::Multiply, .. } if self.multiply.is_some() => Some(Blend::Multiply),
                 _ => None,
             };
             if want != active {
@@ -280,6 +280,22 @@ impl Painter for MqPainter<'_> {
                         // Textura sumiu (ex.: descarregada): quad sólido com o tint, nunca panic.
                         None => draw_rectangle(dst.x.min(dst.x + dst.w), dst.y.min(dst.y + dst.h), dst.w.abs(), dst.h.abs(), c),
                     }
+                }
+                DrawCmd::Quad { tex, p, uv, color, blend } => {
+                    let Some(t) = self.gfx.texture(tex).filter(|_| tex.0 != 0) else { continue };
+                    let mut c = color_of(color);
+                    match blend {
+                        Blend::Additive if self.additive.is_none() => c.a *= 0.5,
+                        Blend::Multiply if self.multiply.is_none() => c.a *= 0.35,
+                        _ => {}
+                    }
+                    let (w, h) = (t.width().max(1.0), t.height().max(1.0));
+                    let v = std::array::from_fn::<_, 4, _>(|i| macroquad::models::Vertex::new(p[i][0], p[i][1], 0.0, uv[i][0] / w, uv[i][1] / h, c));
+                    // Direto na fila do macroquad: um `Mesh` alocaria a cada pedaço.
+                    let gl = unsafe { get_internal_gl() };
+                    gl.quad_gl.texture(Some(t));
+                    gl.quad_gl.draw_mode(DrawMode::Triangles);
+                    gl.quad_gl.geometry(&v, &[0, 1, 2, 0, 2, 3]);
                 }
                 DrawCmd::Text { start, len, .. } => {
                     let s = list.text_of(start, len);

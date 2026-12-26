@@ -276,7 +276,8 @@ fn synthetic() {
     assert!(!assets::find_song_dir(&assets::songs_dir(), "spaghetti").exists());
     assert!(assets::find_asset("data/songs/spaghetti/spaghetti-chart.json").is_none());
     assert!(assets::find_asset("data/levels/sserafim.json").is_none());
-    assert!(cat.songs[0].entries.iter().all(|e| cat.variation_name(e.variation) == "default"), "mix do pacote na semana 1");
+    // As semanas 1 a 3 do pacote também trazem Erect/Nightmare e os mixes; a música comum continua a de `assets/`.
+    assert!(cat.songs[0].entries.iter().any(|e| cat.variation_name(e.variation) == "default"), "semana 1 sem a música comum");
 
     // ---- prioridade do menu de mods: semana, metadata e cenário seguem a mesma ordem.
     for (order, name, zoom, title) in [(["mix", "outro"], "DO MIX", 0.7, "MIX"), (["outro", "mix"], "DO OUTRO", 0.5, "OUTRO")] {

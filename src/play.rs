@@ -18,6 +18,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use macroquad::prelude::{is_key_down, is_key_pressed, Color, KeyCode, WHITE};
 
+use crate::video::{SongVideos, VideoScreen};
 use crate::audio::{ClockSource, SongAudio, Stems};
 use crate::character::CharacterData;
 use crate::chart::{Chart, Direction, SongEvent};
@@ -194,12 +195,17 @@ pub fn load_song_from(arg: &Path, difficulty: Option<&str>) -> SongSource {
 /// Carrega o chart de `arg` (pasta da música ou `.json`) na variação e com o personagem de `pick`; sem chart, usa o
 /// demo.
 pub fn load_song_pick(arg: &Path, difficulty: Option<&str>, pick: &SongPick) -> SongSource {
+    let ready = PREPARED.with(|p| p.take());
+    if let Some(p) = ready.filter(|p| p.arg == arg && p.difficulty.as_deref() == difficulty && p.pick == *pick) {
+        return p.src;
+    }
     let difficulty = pick.difficulty.as_deref().or(difficulty);
     if let Some((chart_path, audio_dir)) = find_song(arg, difficulty, pick.variation.as_deref()) {
         match Chart::from_file_difficulty(&chart_path, difficulty) {
             Ok(mut chart) => {
                 let mut audio_dir = audio_dir;
                 complete_variant(&mut chart, arg);
+                chart.files.song = audio_dir.file_name().map(|n| n.to_string_lossy().into_owned());
                 if chart.files.difficulty.is_none() && chart.codename.is_none() {
                     // Psych e base antiga: a dificuldade é o nome do arquivo, e o áudio dela pode ser próprio.
                     let played = crate::song::file_difficulty(&chart_path, difficulty);
@@ -265,6 +271,11 @@ fn complete_variant(chart: &mut Chart, song_dir: &Path) {
 /// `Inst.ogg` + vozes (`Voices.ogg` ou `Voices-<bf>.ogg`/`Voices-<dad>.ogg`), nos arquivos da variação ou da dificuldade.
 pub fn load_audio(chart: &Chart, dir: &Path) -> SongAudio {
     let fallback_len = chart.end_ms() + 2000.0;
+    with_stems(chart, dir, |stems| SongAudio::load_stems(dir, chart.needs_voices, fallback_len, stems))
+}
+
+/// Os arquivos de áudio que a música usa.
+fn with_stems<R>(chart: &Chart, dir: &Path, f: impl FnOnce(&Stems) -> R) -> R {
     let (mut p1, mut p2, _, _) = crate::scene::scene_names(chart);
     if let Some(v) = &chart.player_voice {
         p1.clone_from(v);
@@ -276,7 +287,7 @@ pub fn load_audio(chart: &Chart, dir: &Path) -> SongAudio {
     }
     let (files, variation) = (&chart.files, chart.variation.as_deref());
     if chart.codename.is_some() {
-        return SongAudio::load_variant(dir, chart.needs_voices, fallback_len, Some(&p1), Some(&p2), variation);
+        return f(&Stems { player: Some(&p1), opponent: Some(&p2), inst: variation, voices: variation, common_voices: true });
     }
     let inst = files.inst.as_deref().or(variation).filter(|i| !i.is_empty());
     let voices = variation.or(inst);
@@ -288,7 +299,37 @@ pub fn load_audio(chart: &Chart, dir: &Path) -> SongAudio {
     };
     let (p1, p2) = (owner(&files.player_voices, p1), owner(&files.opponent_voices, p2));
     let stems = Stems { player: Some(&p1), opponent: Some(&p2), inst, voices, common_voices: inst.is_none() };
-    SongAudio::load_stems(dir, chart.needs_voices, fallback_len, &stems)
+    f(&stems)
+}
+
+/// Música escolhida que já começou a carregar ([`prepare`]).
+struct Prepared {
+    arg: PathBuf,
+    difficulty: Option<String>,
+    pick: SongPick,
+    src: SongSource,
+}
+
+thread_local! {
+    static PREPARED: std::cell::RefCell<Option<Prepared>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Adianta a música enquanto a animação da confirmação roda: lê o chart e põe o áudio e as imagens para decodificar em
+/// outras threads. O [`load_song_pick`] com os mesmos dados aproveita tudo. Sem isto (ou com outra escolha), carrega normal.
+pub fn prepare(arg: &Path, difficulty: Option<&str>, pick: &SongPick) {
+    crate::preload::clear();
+    PREPARED.with(|p| p.take());
+    let src = load_song_pick(arg, difficulty, pick);
+    preload_song(&src);
+    let prepared = Prepared { arg: arg.to_path_buf(), difficulty: difficulty.map(str::to_owned), pick: pick.clone(), src };
+    PREPARED.with(|p| p.replace(Some(prepared)));
+}
+
+/// Põe o áudio e as imagens da música para decodificar. O que já estiver na fila não entra de novo.
+pub fn preload_song(src: &SongSource) {
+    with_stems(&src.chart, &src.audio_dir, |stems| SongAudio::preload_stems(&src.audio_dir, src.chart.needs_voices, stems));
+    let (own, parts) = PlayScene::load_scopes(&src.chart);
+    crate::preload::begin(&own, &parts);
 }
 
 /// Chave do recorde: a pasta da música, com a variação do v0.8 à parte (`bopeebo-nene`), para um mix não disputar o
@@ -479,6 +520,14 @@ pub struct PlayState {
     pub ending: Option<f32>,
     /// Partida contra outra pessoa ([`start_rival`](Self::start_rival)).
     rival: Option<RivalRules>,
+    /// Vídeo antes ou depois da música (Story Mode).
+    video: VideoScreen,
+    /// A próxima música da semana já começou a carregar.
+    next_prepared: bool,
+    /// Vídeo que falta tocar no fim.
+    outro: Option<PathBuf>,
+    /// O vídeo do fim já passou: sai sem mostrar a cena de novo.
+    after_outro: bool,
     /// Ícones carregados no painter global do macroquad ([`PlayState::new`]): o `Drop` os devolve lá.
     global_icons: bool,
     events: Vec<GameEvent>,
@@ -493,8 +542,11 @@ impl Drop for PlayState {
     /// devolve ao trocar de música / sair do gameplay, para não acumular slots a cada partida.
     fn drop(&mut self) {
         if self.global_icons {
-            let icons = &mut self.scene.icons;
-            let _ = crate::gfx::mq::with_global(|p| icons.release(p));
+            let (icons, video) = (&mut self.scene.icons, &mut self.video);
+            let _ = crate::gfx::mq::with_global(|p| {
+                icons.release(p);
+                video.release(p);
+            });
         }
     }
 }
@@ -502,11 +554,14 @@ impl Drop for PlayState {
 impl PlayState {
     /// Carrega áudio e cena (painter global do macroquad: precisa da janela) e começa a contagem.
     pub fn new(src: SongSource, difficulty: Option<Difficulty>, settings: &Settings) -> Self {
+        // O áudio decodifica nas outras threads enquanto esta monta a cena.
+        preload_song(&src);
+        let scene = PlayScene::load(&src.chart);
         let audio = load_audio(&src.chart, &src.audio_dir);
         for w in audio.warnings() {
             eprintln!("[audio] {w}");
         }
-        let scene = PlayScene::load(&src.chart);
+        crate::preload::end();
         let mut s = Self::from_parts(src, difficulty, settings, scene, audio);
         s.global_icons = true;
         s
@@ -538,6 +593,10 @@ impl PlayState {
             score_saved: false,
             ending: None,
             rival: None,
+            video: VideoScreen::default(),
+            next_prepared: false,
+            outro: None,
+            after_outro: false,
             global_icons: false,
             events: Vec::with_capacity(32),
             sounds: Vec::with_capacity(8),
@@ -580,6 +639,40 @@ impl PlayState {
     /// (só para cenas de [`from_parts`](Self::from_parts) com `PlayScene::load_with`).
     pub fn release(&mut self, store: &mut dyn TextureStore) {
         self.scene.release(store);
+        self.video.release(store);
+    }
+
+    /// Story Mode: os vídeos que o script da música toca antes e depois dela. A contagem espera o primeiro acabar.
+    pub fn with_story_videos(mut self) -> Self {
+        let videos = self.chart.files.song.as_deref().map(SongVideos::of_song).unwrap_or_default();
+        self.outro = videos.outro;
+        if let Some(p) = videos.intro {
+            self.video.start(&p);
+        }
+        self
+    }
+
+    /// Leva o quadro do vídeo para a textura: o host chama uma vez por frame, antes de [`render`](Self::render).
+    pub fn sync_video(&mut self, store: &mut dyn TextureStore) {
+        self.video.sync(store);
+    }
+
+    /// Um frame de cutscene. Esc sai da música; Enter pula.
+    fn step_video(&mut self, dt: f32, input: &KeyFrame, out: &mut PlayFrame) -> PlayExit {
+        if input.back {
+            out.exit = PlayExit::Back;
+            return out.exit;
+        }
+        out.song_ms = self.audio.position_ms();
+        let audio = &mut self.audio;
+        if !self.video.update(dt, input.pause, |d| audio.play_clip(d)) {
+            if self.after_outro {
+                out.exit = PlayExit::Finished;
+            } else {
+                self.audio.start(self.conductor.crochet_at(0.0) * COUNTDOWN_BEATS);
+            }
+        }
+        out.exit
     }
 
     /// Aplica as opções (não mexe no relógio do áudio).
@@ -590,6 +683,7 @@ impl PlayState {
         self.fx.layout = render::Layout { downscroll: settings.downscroll, middlescroll };
         self.fx.reduce_flashing = !settings.flashing_lights;
         self.scene.camera_bumps = settings.camera_zoom;
+        self.scene.script.calm = !settings.flashing_lights;
         self.audio.set_master_volume(settings.volume_linear());
     }
 
@@ -671,6 +765,9 @@ impl PlayState {
     /// (a música acabou de ser abandonada).
     pub fn step(&mut self, dt: f32, input: &KeyFrame, ctx: &PlayCtx, out: &mut PlayFrame) -> PlayExit {
         *out = PlayFrame::default();
+        if self.video.is_playing() {
+            return self.step_video(dt, input, out);
+        }
         if let Some(r) = &mut self.rival {
             r.quitting = (r.quitting - dt).max(0.0);
         }
@@ -717,7 +814,9 @@ impl PlayState {
                     self.hit_offset.1 += 1;
                 }
                 self.fx.on_event(ev);
-                self.scene.on_event(ev);
+                let kind = crate::note_anims::kind_of(&self.gameplay, ev, song_ms);
+                let hurt = self.scene.on_note(ev, kind, self.gameplay.stats.health);
+                self.gameplay.stats.health = (self.gameplay.stats.health - hurt).clamp(0.0, crate::rhythm::MAX_HEALTH);
             }
             if let Some(r) = self.rival.as_mut().filter(|_| self.gameplay.stats.is_dead()) {
                 r.failed = true;
@@ -749,6 +848,15 @@ impl PlayState {
             }
         }
 
+        // Sem mais notas: o resto da música serve para adiantar a próxima da semana.
+        if self.gameplay.is_finished()
+            && !self.next_prepared
+            && let Some(next) = ctx.story.and_then(|run| run.songs.get(run.index + 1))
+        {
+            self.next_prepared = true;
+            prepare(next, ctx.story.map(|run| run.difficulty.as_str()), &SongPick::default());
+        }
+
         // O que vai por cima do HUD (a saída só acontece depois do quadro desenhado).
         let finished =
             self.audio.is_finished() || (self.gameplay.is_finished() && song_ms > self.audio.length_ms());
@@ -756,6 +864,8 @@ impl PlayState {
             out.banner = Some(("Game Over", "R para tentar de novo | Esc para voltar"));
         } else if self.audio.is_paused() {
             out.banner = Some(("Pausado", "Enter para continuar | Esc para voltar"));
+        } else if finished && self.outro.as_deref().is_some_and(|p| self.video.start(p)) {
+            (self.outro, self.after_outro) = (None, true);
         } else if finished {
             if ctx.story.is_some_and(|run| run.index + 1 < run.songs.len()) {
                 // No meio da semana vai direto para a próxima música.
@@ -777,6 +887,10 @@ impl PlayState {
     /// Desenho do frame no contrato: mundo (câmera do mundo) + HUD + FPS + linha do Story + banner + fade.
     /// Termina com a câmera da tela. Não aloca depois do aquecimento (textos em cache).
     pub fn render(&mut self, out: &mut RenderList, m: &dyn TextMetrics, frame: &PlayFrame, ctx: &PlayCtx) {
+        if self.video.is_playing() || self.after_outro {
+            out.view(crate::gfx::View::screen(out.logical()));
+            return self.video.render(out);
+        }
         self.scene.render_world(out);
         if ctx.show_debug {
             self.write_debug(frame, ctx);

@@ -271,7 +271,12 @@ fn art_of(value: &str, atlas_of: &dyn Fn(&str) -> Option<String>) -> Option<Opti
         let mut n = a.split([',', ')']).map(|n| n.trim().parse::<f32>().ok().filter(|n| *n > 0.0 && *n < 10_000.0));
         return Some(n.next().flatten().zip(n.next().flatten()).map(|(w, h)| Art::Solid([w, h])));
     }
-    let class = value.strip_prefix("new ")?.split('(').next()?.trim();
+    // `ScriptedFunkinSprite.init('ABotAtlasSprite', 0, 0)`: o mesmo que `new ABotAtlasSprite(0, 0)`.
+    let scripted = value.strip_prefix("Scripted").and_then(|v| quoted(v.split_once(".init(")?.1.trim_start())).map(|q| q.0);
+    let class = match scripted {
+        Some(class) => class,
+        None => value.strip_prefix("new ")?.split('(').next()?.trim(),
+    };
     if matches!(class, "FunkinSprite" | "FlxSprite") {
         return Some(None);
     }
@@ -574,6 +579,8 @@ pub struct Support {
     /// As barras entram antes desta peça, na passada de trás ou da frente.
     bars_at: usize,
     bars_front: bool,
+    /// Cor que multiplica o conjunto (a do personagem).
+    pub tint: [f32; 3],
 }
 
 impl Support {
@@ -588,6 +595,7 @@ impl Support {
             bars: None,
             bars_at: 0,
             bars_front: false,
+            tint: [1.0; 3],
         };
         for part in parts {
             let Some(piece) = Piece::load(store, part) else {
@@ -665,7 +673,7 @@ impl Support {
     pub fn render(&self, out: &mut RenderList, pos: Vec2, extra_scale: f32, alpha: f32, light: f32, front: bool) {
         let bars = |i: usize, out: &mut RenderList| {
             if let Some(b) = self.bars.as_ref().filter(|_| i == self.bars_at && front == self.bars_front) {
-                b.draw(out, pos, extra_scale, color_u32(Color::new(1.0, 1.0, 1.0, alpha)));
+                b.draw(out, pos, extra_scale, color_u32(Color::new(self.tint[0], self.tint[1], self.tint[2], alpha)));
             }
         };
         for (i, p) in self.pieces.iter().enumerate() {
@@ -675,7 +683,7 @@ impl Support {
             }
             let [lit, rest] = p.colors;
             let mix = |a: f32, b: f32| a * light + b * (1.0 - light);
-            let tint = |alpha: f32| color_u32(Color::new(mix(lit.r, rest.r), mix(lit.g, rest.g), mix(lit.b, rest.b), alpha));
+            let tint = |alpha: f32| color_u32(Color::new(mix(lit.r, rest.r) * self.tint[0], mix(lit.g, rest.g) * self.tint[1], mix(lit.b, rest.b) * self.tint[2], alpha));
             let (at, scale) = (pos + p.offset * extra_scale, p.scale * extra_scale);
             if p.dark.is_none() || light > 0.0 {
                 p.gfx.draw(out, at, scale, tint(alpha));
@@ -701,6 +709,26 @@ mod tests {
 
     fn read(script: &str) -> Vec<Part> {
         parse(&[script], [4.0, -89.0], 2.0, &|c| (c == "RobotSprite").then(|| "characters/r/body".into()))
+    }
+
+    /// Uma Nene de mod cria a A-Bot por `init`: sem o corpo, sobravam o fundo preto e os olhos.
+    #[test]
+    fn scripted_sprites_are_pieces_too() {
+        let p = read(
+            r#"class X {
+            function onCreate(e) {
+              body = ScriptedFunkinSprite.init('RobotSprite', 0, 0);
+              body.zIndex = this.zIndex - 1;
+            }
+            function onUpdate(e) {
+              body.x = this.x - 95;
+              body.y = this.y + 384;
+              body.zIndex = this.zIndex - 10;
+            }
+        }"#,
+        );
+        assert_eq!(p.len(), 1);
+        assert_eq!((&p[0].art, p[0].offset, p[0].z), (&Art::Atlas("characters/r/body".into()), [-95.0, 384.0], -10.0));
     }
 
     const BOX: &str = r#"class X extends AnimateAtlasCharacter {

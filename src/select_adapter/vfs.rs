@@ -27,9 +27,10 @@ use std::sync::{Arc, Mutex};
 
 use macroquad::prelude::*;
 use moonz_select::engine::Rect as SRect;
-use moonz_select::engine::{SpriteFrame, Vfs};
+use moonz_select::engine::{Rig, RigMark, SpriteFrame, Vfs};
 use moonz_select::ids::{FontId, SoundId, TextureId};
 
+use super::rig::RigHost;
 use crate::animate::{Affine, AnimSource, AnimateAtlas, AnimateSprite, AtlasPlayer};
 use crate::assets::{find_case_insensitive, ASSET_ROOTS};
 use crate::sparrow::{load_texture_file, SparrowAtlas};
@@ -151,6 +152,22 @@ impl Roots {
         }
         out
     }
+    /// Todas as pastas do Animate `logical`, da maior para a menor prioridade, mesmo com um Sparrow de mesmo nome ao lado
+    /// (o pacote traz `charSelectStage.xml` antigo junto da pasta).
+    pub fn animate_dirs(&self, logical: &str) -> Vec<PathBuf> {
+        let rel = format!("images/{logical}/Animation.json");
+        let mut out: Vec<PathBuf> = Vec::new();
+        for roots in self.tiers() {
+            let exact = roots.iter().map(|r| r.join(&rel)).filter(|p| p.is_file());
+            let any_case = roots.iter().filter_map(|r| find_case_insensitive(r, &rel)).filter(|p| p.is_file());
+            for dir in exact.chain(any_case).filter_map(|p| p.parent().map(Path::to_path_buf)) {
+                if !out.contains(&dir) {
+                    out.push(dir);
+                }
+            }
+        }
+        out
+    }
     /// Imagem do atlas Sparrow `xml`: a de maior prioridade do overlay, a que está ao lado dele e a do `imagePath`. Vale a
     /// primeira em que os recortes cabem.
     pub fn sheet_image(&self, xml: &Path, parsed: &SparrowAtlas, logical: &str) -> Option<PathBuf> {
@@ -175,6 +192,21 @@ impl Roots {
     /// `CS_locked` -> `<raiz>/sounds/CS_locked.ogg`; `songs/<id>/Inst` -> `<raiz>/songs/<id>/Inst.ogg`.
     pub fn sound(&self, logical: &str) -> Option<PathBuf> {
         self.find(&["", "sounds", "music"], &format!("{logical}.ogg"))
+    }
+}
+
+/// Ícones pixelados (`<id>pixel.png`): sem suavização, como no V-Slice.
+pub(super) fn is_pixel_art(path: &Path) -> bool {
+    path.file_stem().is_some_and(|s| s.to_string_lossy().to_lowercase().ends_with("pixel"))
+}
+
+pub(super) fn white_key(path: &Path) -> String {
+    format!("{}#branco", path.display())
+}
+
+pub(super) fn whiten(rgba: &mut [u8]) {
+    for p in rgba.chunks_exact_mut(4) {
+        p[..3].copy_from_slice(&[255; 3]);
     }
 }
 
@@ -281,12 +313,35 @@ impl Gfx {
             return Some(id);
         }
         match load_texture_file(path) {
-            Ok(t) => Some(self.insert(key, t, None)),
+            Ok(t) => {
+                if is_pixel_art(path) {
+                    t.set_filter(FilterMode::Nearest);
+                }
+                Some(self.insert(key, t, None))
+            }
             Err(e) => {
                 eprintln!("[select] textura inválida {}: {e}", path.display());
                 None
             }
         }
+    }
+
+    /// Como [`acquire`](Self::acquire), com todos os pixels brancos (o alfa fica).
+    fn acquire_white(&mut self, path: &Path) -> Option<TextureId> {
+        let key: Box<str> = white_key(path).into();
+        if let Some(id) = self.retain_key(&key) {
+            return Some(id);
+        }
+        let mut img = crate::preload::image(path).ok()?;
+        whiten(&mut img.bytes);
+        let t = Texture2D::from_image(&img);
+        t.set_filter(if is_pixel_art(path) { FilterMode::Nearest } else { FilterMode::Linear });
+        Some(self.insert(key, t, None))
+    }
+
+    /// Arquivo de onde `id` veio (`None` = assada ou placeholder).
+    fn path_of(&self, id: TextureId) -> Option<PathBuf> {
+        self.slots.get(id.0 as usize)?.key.as_deref().map(PathBuf::from).filter(|p| p.is_file())
     }
 
     fn release(&mut self, id: TextureId) {
@@ -498,18 +553,29 @@ impl EngineVfs {
             self.misses += 1;
             return None;
         };
-        let mut textures = Vec::with_capacity(images.len());
-        for img in &images {
-            match load_texture_file(img) {
-                Ok(t) => textures.push(t),
-                Err(e) => {
-                    eprintln!("[select] {e}");
-                    self.misses += 1;
-                    return None;
-                }
-            }
-        }
-        let sprite = AnimateSprite { atlas, textures, player: AtlasPlayer::default() };
+        let Some(rt) = bake_pages(&atlas, &images, &source, std::slice::from_ref(&plan)).and_then(|mut v| v.pop()) else {
+            self.misses += 1;
+            return None;
+        };
+        let tex = self.gfx.insert(key.clone(), rt.texture.clone(), Some(rt));
+        let frames: Box<[SpriteFrame]> = plan
+            .frame_cells
+            .iter()
+            .map(|&c| SpriteFrame { tex, src: plan.cell_rect(c), off: [0.0, 0.0], full: [plan.cell.x, plan.cell.y], rotated: false })
+            .collect();
+        self.baked.insert(key, frames.clone());
+        Some(frames)
+    }
+}
+
+/// Desenha os quadros de cada plano numa textura própria (os spritemaps são lidos uma vez só). `None` = imagem ruim.
+fn bake_pages(atlas: &AnimateAtlas, images: &[PathBuf], source: &AnimSource, plans: &[BakePlan]) -> Option<Vec<RenderTarget>> {
+    let mut textures = Vec::with_capacity(images.len());
+    for img in images {
+        textures.push(load_texture_file(img).map_err(|e| eprintln!("[select] {e}")).ok()?);
+    }
+    let sprite = AnimateSprite { atlas: atlas.clone(), textures, player: AtlasPlayer::default() };
+    let pages = plans.iter().map(|plan| {
         let (tw, th) = plan.texture_size();
         let rt = render_target(tw, th);
         rt.texture.set_filter(FilterMode::Linear);
@@ -526,19 +592,29 @@ impl EngineVfs {
         for (c, &f) in plan.cell_frames.iter().enumerate() {
             let r = plan.cell_rect(c as u32);
             let t = Affine([1.0, 0.0, 0.0, 1.0, r.x - plan.origin.x, r.y - plan.origin.y]);
-            sprite.draw_source_frame(&source, f, t, WHITE);
+            sprite.draw_source_frame(source, f, t, WHITE);
         }
         set_default_camera(); // descarrega os draws no render target
         pop_camera_state();
+        rt
+    });
+    Some(pages.collect())
+}
 
-        let tex = self.gfx.insert(key.clone(), rt.texture.clone(), Some(rt));
-        let frames: Box<[SpriteFrame]> = plan
-            .frame_cells
-            .iter()
-            .map(|&c| SpriteFrame { tex, src: plan.cell_rect(c), off: [0.0, 0.0], full: [plan.cell.x, plan.cell.y], rotated: false })
-            .collect();
-        self.baked.insert(key, frames.clone());
-        Some(frames)
+impl RigHost for EngineVfs {
+    fn retain(&mut self, key: &str) -> Option<TextureId> {
+        self.gfx.retain_key(key)
+    }
+    fn map(&mut self, path: &Path, white: bool) -> Option<TextureId> {
+        if white { self.gfx.acquire_white(path) } else { self.gfx.acquire(path) }
+    }
+    fn bake(&mut self, atlas: &AnimateAtlas, images: &[PathBuf], source: &AnimSource, pages: &[(String, BakePlan)]) -> Option<Vec<TextureId>> {
+        let plans: Vec<BakePlan> = pages.iter().map(|(_, p)| p.clone()).collect();
+        let baked = bake_pages(atlas, images, source, &plans)?;
+        Some(pages.iter().zip(baked).map(|((key, _), rt)| self.gfx.insert(key.as_str().into(), rt.texture.clone(), Some(rt))).collect())
+    }
+    fn drop_texture(&mut self, id: TextureId) {
+        self.gfx.release(id);
     }
 }
 
@@ -586,6 +662,20 @@ impl Vfs for EngineVfs {
                 None
             }
         }
+    }
+
+    fn load_rig(&mut self, atlas: &str, labels: &[&str], mark: RigMark) -> Option<Rig> {
+        let dirs = self.roots.animate_dirs(atlas);
+        super::rig::load(self, dirs, labels, mark)
+    }
+
+    fn text_width(&self, font: FontId, size: f32, s: &str) -> f32 {
+        measure_text(s, self.gfx.font(font), size.round().clamp(4.0, 200.0) as u16, 1.0).width
+    }
+
+    fn load_white(&mut self, tex: TextureId) -> Option<TextureId> {
+        let path = self.gfx.path_of(tex)?;
+        self.gfx.acquire_white(&path)
     }
 
     fn resolve_sound(&mut self, logical: &str) -> Option<SoundId> {

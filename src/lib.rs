@@ -41,10 +41,9 @@
 //!   do frame e `render` (mundo + HUD) numa única lista do contrato `gfx`.
 //! - [`select_adapter`]: liga o crate `moonz_select` (Character Select + Freeplay
 //!   do V-Slice) ao macroquad/kira/VFS da engine.
-//! - [`startup`]: decide a abertura. Padrão = jogo completo (macroquad); o Select em wgpu só com
-//!   `--select` ou `MOONLUA_SELECT=1`.
-//! - `wgpu_host` (feature `wgpu-backend`): abre o Select em winit + wgpu no próprio `moonlua-engine`
-//!   (só quando pedido de forma explícita).
+//! - [`startup`]: decide a abertura: wgpu nos builds com `wgpu-backend` (`MOONLUA_BACKEND=macroquad` força o outro) e
+//!   macroquad nos demais; jogo completo, música da linha de comando ou o Select (`--select` / `MOONLUA_SELECT=1`).
+//! - `wgpu_host` (feature `wgpu-backend`): o jogo inteiro em winit + wgpu; se a janela não abrir, segue no macroquad.
 //! - [`results`]: tela de resultados do FNF v0.8 (rank, contagem, personagem).
 //! - [`gfx`]: contrato interno de desenho independente de backend ([`gfx::RenderCmd`], [`gfx::RenderList`],
 //!   [`gfx::Painter2D`]), backend macroquad ([`gfx::mq::MqPainter2D`]) e métricas de frame pacing
@@ -58,8 +57,11 @@ pub mod assets;
 pub mod audio;
 pub mod character;
 pub mod button_text;
+pub mod cans;
 pub mod chart;
 pub mod color_adjust;
+pub mod fight;
+pub mod frame_log;
 pub mod gfx;
 pub mod host_flow;
 pub mod healthicon;
@@ -73,12 +75,15 @@ pub mod mod_thumb;
 pub mod mods;
 pub mod mods_browser;
 pub mod mods_menu;
+pub mod note_anims;
 pub mod newgrounds;
 pub mod noteskin;
 pub mod online;
 pub mod online_menu;
 pub mod options;
 pub mod play;
+pub mod preload;
+pub mod prop_rain;
 pub mod render;
 pub mod results;
 pub mod rhythm;
@@ -95,7 +100,9 @@ pub mod startup;
 pub mod story;
 pub mod spectrum;
 pub mod stage_look;
+pub mod stage_motion;
 pub mod support;
+pub mod video;
 pub mod visualizer;
 pub mod window_mode;
 /// Backend winit + wgpu no binário principal (só com `--features wgpu-backend`).

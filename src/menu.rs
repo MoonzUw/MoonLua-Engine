@@ -1152,6 +1152,10 @@ impl MainMenuState {
         if input.accept {
             ctx.audio.play(MenuSfx::Confirm);
             self.confirming = Some((CONFIRM_DELAY, self.current()));
+            if self.current() == MenuOption::Freeplay {
+                // A piscada da confirmação já serve para decodificar as imagens da próxima tela.
+                crate::preload::begin("select", &[]);
+            }
         }
         Transition::Stay
     }

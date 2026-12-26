@@ -13,6 +13,15 @@
 //! - **limoRide** (semana 4): 10% de chance por beat de um carro passar (`fastCar`, `carPass0/1`); na versão Erect,
 //!   também a estrela cadente (`shootingStar`).
 //!
+//! - **phillyTrainErect**: o mesmo trem e as mesmas janelas, com as cores da versão Erect.
+//!
+//! - **phillyStreets** (weekend 1, com a Erect): semáforo, carros nos dois sentidos e a chuva, que aperta ao longo da música.
+//!
+//! - **phillyBlazin** (com a Erect): raios com clarão a cada 7–15 s, chuva forte que quase para no ar entre um golpe e
+//!   outro, e os lutadores escurecidos.
+//!
+//! - **tankmanBattlefield** (semana 7): o tanque que dá a volta no fundo; na Erect, o atirador que bebe.
+//!
 //! Lógica pura (sem GPU nem áudio): devolve [`ScriptAction`]s que a cena
 //! aplica no stage, nos personagens e no áudio. Aleatoriedade com semente
 //! fixa para os testes.
@@ -37,6 +46,12 @@ pub enum ScriptAction {
     LayerAnim { layer: &'static str, anim: &'static str },
     /// Posição x absoluta de um prop.
     LayerX { layer: &'static str, x: f32 },
+    /// Posição e giro (graus) absolutos de um prop.
+    LayerPlace { layer: &'static str, pos: [f32; 2], angle: f32 },
+    /// Opacidade de um prop, no lugar da do JSON.
+    LayerAlpha { layer: &'static str, alpha: f32 },
+    /// Cor que multiplica um personagem.
+    CharTint { target: Target, rgb: [f32; 3] },
     /// Cor (RGB 0..1) e alpha de um prop.
     LayerTint { layer: &'static str, rgb: [f32; 3], alpha: f32 },
     /// Som relativo à pasta da semana (`sounds/thunder_1.ogg`).
@@ -205,7 +220,12 @@ pub struct Philly {
     /// Tempo desde que o som do trem começou (s).
     pub train_sound_time: f32,
     frame_timer: f32,
+    /// Cores das janelas.
+    pub colors: [u32; 5],
 }
+
+/// Cores das janelas do `phillyTrainErect`.
+pub const PHILLY_ERECT_LIGHT_COLORS: [u32; 5] = [0xB66F43, 0x329A6D, 0x932C28, 0x2663AC, 0x502D64];
 
 /// Posição inicial/de reinício do trem (FNF: `FlxG.width + 200`).
 pub const TRAIN_RESET_X: f32 = 1480.0;
@@ -223,6 +243,7 @@ impl Default for Philly {
             train_cooldown: 0,
             train_sound_time: 0.0,
             frame_timer: 0.0,
+            colors: PHILLY_LIGHT_COLORS,
         }
     }
 }
@@ -238,6 +259,208 @@ pub struct Limo {
     pub next_star: i64,
 }
 
+/// Um carro do `phillyStreets` numa curva de Bézier.
+#[derive(Debug, Clone, Copy)]
+struct Drive {
+    path: [[f32; 2]; 3],
+    /// Giro no começo e no fim (graus).
+    turn: [f32; 2],
+    seconds: f32,
+    delay: f32,
+    time: f32,
+    ease: fn(f32) -> f32,
+    /// Para no semáforo no fim.
+    stops: bool,
+}
+
+impl Drive {
+    /// Posição e giro agora.
+    fn place(&self) -> ([f32; 2], f32) {
+        let t = (self.ease)(((self.time - self.delay) / self.seconds).clamp(0.0, 1.0));
+        let u = 1.0 - t;
+        let at = |i: usize| u * u * self.path[0][i] + 2.0 * u * t * self.path[1][i] + t * t * self.path[2][i];
+        ([at(0), at(1)], self.turn[0] + (self.turn[1] - self.turn[0]) * t)
+    }
+
+    fn done(&self) -> bool {
+        self.time >= self.delay + self.seconds
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Streets {
+    /// Semáforo vermelho.
+    pub red: bool,
+    last_change: i64,
+    interval: i64,
+    /// Carro da pista de cá e da de lá.
+    cars: [Option<Drive>; 2],
+    /// Desvio da arte do carro sorteado.
+    art: [[f32; 2]; 2],
+    /// Parado no sinal vermelho.
+    waiting: bool,
+}
+
+const CAR_LAYERS: [&str; 2] = ["phillyCars", "phillyCars2"];
+/// `(animação, desvio da arte, segundos no mínimo e no máximo)` de cada modelo.
+const CARS: [(&str, [f32; 2], [f32; 2]); 4] =
+    [("car1", [0.0, 0.0], [1.0, 1.7]), ("car2", [20.0, -15.0], [0.6, 1.2]), ("car3", [30.0, 50.0], [1.5, 2.5]), ("car4", [10.0, 60.0], [1.5, 2.5])];
+
+impl Streets {
+    fn new() -> Self {
+        Self { interval: 8, ..Default::default() }
+    }
+
+    /// Carro novo: da esquerda para a direita (0) ou voltando (1). Com o sinal vermelho, o de cá para nele.
+    fn drive(&mut self, lane: usize, rng: &mut Rng, out: &mut Vec<ScriptAction>) {
+        let (anim, art, [min, max]) = CARS[rng.range(0, 3) as usize];
+        let seconds = min + (max - min) * rng.next_f32();
+        let (path, turn, ease): (_, _, fn(f32) -> f32) = match (lane, self.red) {
+            (0, true) => ([[1173.4, 860.7], [1383.4, 835.7], [1563.4, 826.7]], [-7.0, -5.0], |t| 1.0 - (1.0 - t).powi(3)),
+            (0, false) => ([[1263.4, 850.7], [2093.4, 761.7], [2795.4, 1058.7]], [-8.0, 18.0], |t| t),
+            _ => ([[2795.4, 1018.7], [2093.4, 781.7], [1263.4, 870.7]], [18.0, -8.0], |t| t),
+        };
+        let stops = lane == 0 && self.red;
+        self.art[lane] = art;
+        self.cars[lane] = Some(Drive { path, turn, seconds, delay: 0.0, time: 0.0, ease, stops });
+        out.push(ScriptAction::LayerAnim { layer: CAR_LAYERS[lane], anim });
+    }
+
+    /// O sinal abriu para o carro que esperava.
+    fn leave(&mut self, rng: &mut Rng) {
+        self.waiting = false;
+        self.cars[0] = Some(Drive {
+            path: [[1563.4, 826.7], [2093.4, 761.7], [2795.4, 1058.7]],
+            turn: [-5.0, 18.0],
+            seconds: 1.8 + 1.2 * rng.next_f32(),
+            delay: 0.2 + rng.next_f32(),
+            time: 0.0,
+            ease: |t| 1.0 - (t * std::f32::consts::FRAC_PI_2).cos(),
+            stops: false,
+        });
+    }
+
+    fn on_beat(&mut self, beat: i64, rng: &mut Rng, out: &mut Vec<ScriptAction>) {
+        let change = beat == self.last_change + self.interval;
+        if rng.chance(10.0) && !change && self.cars[0].is_none() && !self.waiting {
+            self.drive(0, rng, out);
+        }
+        if rng.chance(10.0) && !change && self.cars[1].is_none() && !self.red {
+            self.drive(1, rng, out);
+        }
+        if change {
+            self.last_change = beat;
+            self.red = !self.red;
+            self.interval = if self.red { 20 } else { 30 };
+            let anim = if self.red { "tored" } else { "togreen" };
+            out.push(ScriptAction::LayerAnim { layer: "phillyTraffic", anim });
+            if !self.red && self.waiting {
+                self.leave(rng);
+            }
+        }
+    }
+
+    fn update(&mut self, dt: f32, rng: &mut Rng, out: &mut Vec<ScriptAction>) {
+        for lane in 0..2 {
+            let Some(car) = &mut self.cars[lane] else { continue };
+            car.time += dt;
+            let (p, angle) = car.place();
+            let (done, stops) = (car.done(), car.stops);
+            let art = self.art[lane];
+            out.push(ScriptAction::LayerPlace { layer: CAR_LAYERS[lane], pos: [p[0] - art[0], p[1] - art[1]], angle });
+            if done {
+                self.cars[lane] = None;
+                if stops {
+                    self.waiting = true;
+                    if !self.red {
+                        self.leave(rng);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Raios de Blazin'.
+#[derive(Debug, Clone)]
+pub struct Storm {
+    /// Segundos até o próximo raio.
+    pub next: f32,
+    /// Segundos desde o raio, enquanto o clarão dura.
+    pub flash: Option<f32>,
+}
+
+/// Camadas acesas só pelo raio: `(nome, opacidade no começo, segundos até apagar)`.
+const STORM_LIGHTS: [(&str, f32, f32); 3] = [("skyAdditive", 0.7, STORM_LONG), ("foregroundMultiply", 0.64, STORM_LONG), ("additionalLighten", 0.3, STORM_SHORT)];
+const STORM_LONG: f32 = 1.5;
+const STORM_SHORT: f32 = 0.3;
+/// Luz normal dos lutadores e do espectador, e a de todos no instante do raio.
+const STORM_CAST: [(Target, f32); 3] = [(Target::Boyfriend, 0.871), (Target::Opponent, 0.871), (Target::Girlfriend, 0.533)];
+const STORM_DARK: f32 = 0.376;
+
+impl Storm {
+    fn cast(out: &mut Vec<ScriptAction>, flash: f32) {
+        out.extend(STORM_CAST.map(|(target, lit)| {
+            let c = STORM_DARK + (lit - STORM_DARK) * (flash / STORM_SHORT).min(1.0);
+            ScriptAction::CharTint { target, rgb: [c; 3] }
+        }));
+    }
+
+    fn update(&mut self, dt: f32, rng: &mut Rng, calm: bool, out: &mut Vec<ScriptAction>) {
+        self.next -= dt;
+        if self.next <= 0.0 {
+            self.next = 7.0 + 8.0 * rng.next_f32();
+            self.flash = Some(0.0);
+            let x = if rng.chance(65.0) { rng.range(-250, 280) } else { rng.range(780, 900) };
+            out.push(ScriptAction::LayerX { layer: "lightning", x: x as f32 });
+            out.push(ScriptAction::LayerAlpha { layer: "lightning", alpha: 1.0 });
+            out.push(ScriptAction::LayerAnim { layer: "lightning", anim: "strike" });
+            out.push(ScriptAction::Sound(format!("sounds/Lightning{}.ogg", rng.range(1, 3))));
+        }
+        let Some(t) = &mut self.flash else { return };
+        *t += dt;
+        let now = *t;
+        if !calm {
+            out.extend(STORM_LIGHTS.map(|(layer, from, secs)| ScriptAction::LayerAlpha { layer, alpha: from * (1.0 - now / secs).max(0.0) }));
+        }
+        Self::cast(out, now);
+        if now >= STORM_LONG {
+            self.flash = None;
+            out.push(ScriptAction::LayerAlpha { layer: "lightning", alpha: 0.0 });
+        }
+    }
+}
+
+/// Tanque do fundo da semana 7: ângulo na volta e velocidade (graus por segundo). Na Erect, só o atirador.
+#[derive(Debug, Clone, Default)]
+pub struct Battlefield {
+    pub angle: f32,
+    pub speed: f32,
+    erect: bool,
+}
+
+impl Battlefield {
+    /// O tanque anda num arco enorme, só com a parte de cima dele acima do chão.
+    fn place(&self) -> Option<ScriptAction> {
+        let (sin, cos) = (self.angle + 180.0).to_radians().sin_cos();
+        let pos = [400.0 + cos * 1500.0, 1300.0 + sin * 1100.0];
+        (!self.erect).then_some(ScriptAction::LayerPlace { layer: "tankRolling", pos, angle: self.angle - 75.0 })
+    }
+}
+
+/// Chuva do cenário ([`StageScript::rain`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rain {
+    /// Do começo ao fim da música.
+    intensity: [f32; 2],
+    /// `rainTimeScale`: a chuva de Blazin' quase para e cada nota a acelera.
+    speed: f32,
+    slows: bool,
+    /// Relógio da queda.
+    pub time: f32,
+    pub color: [f32; 3],
+}
+
 #[derive(Debug, Clone)]
 pub enum Behavior {
     None,
@@ -245,6 +468,9 @@ pub enum Behavior {
     SpookyErect(SpookyErect),
     PhillyTrain(Philly),
     LimoRide(Limo),
+    PhillyStreets(Streets),
+    Blazin(Storm),
+    Battlefield(Battlefield),
 }
 
 /// Comportamento nativo de um stage do jogo base: ids aceitos (v0.8 e
@@ -263,7 +489,31 @@ pub const NATIVE: &[NativeStage] = &[
     },
     NativeStage { ids: &["limoRide", "limoRideErect", "limo"], make: || Behavior::LimoRide(Limo::default()) },
     NativeStage { ids: &["phillyTrain", "philly"], make: || Behavior::PhillyTrain(Philly::default()) },
+    NativeStage {
+        ids: &["phillyTrainErect"],
+        make: || Behavior::PhillyTrain(Philly { colors: PHILLY_ERECT_LIGHT_COLORS, ..Default::default() }),
+    },
+    NativeStage { ids: &["phillyStreets", "phillyStreetsErect"], make: || Behavior::PhillyStreets(Streets::new()) },
+    NativeStage { ids: &["phillyBlazin", "phillyBlazinErect"], make: || Behavior::Blazin(Storm { next: 3.0, flash: None }) },
+    NativeStage { ids: &["tankmanBattlefield"], make: || Behavior::Battlefield(Battlefield::default()) },
+    NativeStage {
+        ids: &["tankmanBattlefieldErect"],
+        make: || Behavior::Battlefield(Battlefield { erect: true, ..Default::default() }),
+    },
 ];
+
+/// Chuva de um cenário nativo.
+fn native_rain(name: &str) -> Option<Rain> {
+    let color = if name.ends_with("Erect") { [0.659, 0.678, 0.710] } else { [0.4, 0.5, 0.8] };
+    let rain = |intensity, slows| Some(Rain { intensity, speed: 1.0, slows, time: 0.0, color });
+    match name {
+        "phillyBlazin" => rain([0.5; 2], true),
+        "phillyBlazinErect" => rain([0.3; 2], true),
+        // O resto depende da música ([`StageScript::set_song`]).
+        "phillyStreets" | "phillyStreetsErect" => rain([0.0; 2], false),
+        _ => None,
+    }
+}
 
 /// Comportamento nativo para o id (comparação exata; vazio = nenhum).
 pub fn native_behavior(name: &str) -> Behavior {
@@ -277,13 +527,23 @@ pub struct StageScript {
     pub scripts: Vec<ScriptEntry>,
     /// Spookeez: relâmpago sem som no beat 4 ([`set_song`](Self::set_song)).
     pub opening_strike: bool,
+    /// Menos clarões ([`crate::settings::Settings::flashing_lights`] desligado).
+    pub calm: bool,
+    rain: Option<Rain>,
+    erect: bool,
     rng: Rng,
 }
 
 impl StageScript {
     /// Só o comportamento nativo (lógica pura, sem disco).
     pub fn for_stage(name: &str, seed: u64) -> Self {
-        Self { behavior: native_behavior(name), scripts: Vec::new(), opening_strike: false, rng: Rng::new(seed) }
+        let mut rng = Rng::new(seed);
+        let mut behavior = native_behavior(name);
+        if let Behavior::Battlefield(b) = &mut behavior {
+            (b.angle, b.speed) = (rng.range(-90, 45) as f32, 5.0 + 2.0 * rng.next_f32());
+        }
+        let erect = name.ends_with("Erect");
+        Self { behavior, scripts: Vec::new(), opening_strike: false, calm: false, rain: native_rain(name), erect, rng }
     }
 
     /// Nativo + scripts do mod encontrados nos assets.
@@ -307,7 +567,41 @@ impl StageScript {
 
     /// Diz qual é a música (alguns cenários têm um momento marcado numa delas).
     pub fn set_song(&mut self, song: &str) {
-        self.opening_strike = song.to_lowercase().starts_with("spookeez");
+        let song = song.to_lowercase();
+        self.opening_strike = song.starts_with("spookeez");
+        if let (Behavior::PhillyStreets(_), Some(rain)) = (&self.behavior, &mut self.rain) {
+            let [from, to] = match song.replace(' ', "-").as_str() {
+                s if s.starts_with("darnell") => [0.0, 0.1],
+                s if s.starts_with("lit-up") => [0.1, 0.2],
+                s if s.starts_with("2hot") => [0.2, 0.4],
+                _ => [0.0, 0.0],
+            };
+            // Na Erect a chuva é um décimo disso, contra um fundo já enevoado.
+            let k = if self.erect { 0.1 } else { 1.0 };
+            rain.intensity = [from * k, to * k];
+        }
+    }
+
+    /// Leva a chuva de um script para outro (reinício da música).
+    pub fn keep_song(&mut self, old: &Self) {
+        (self.opening_strike, self.calm) = (old.opening_strike, old.calm);
+        if let (Some(new), Some(old)) = (&mut self.rain, &old.rain) {
+            new.intensity = old.intensity;
+        }
+    }
+
+    /// `(intensidade agora, chuva)`, com `progress` = quanto da música já passou (0..1).
+    pub fn rain(&self, progress: f32) -> Option<(f32, &Rain)> {
+        let r = self.rain.as_ref()?;
+        let now = r.intensity[0] + (r.intensity[1] - r.intensity[0]) * progress.clamp(0.0, 1.0);
+        (now > 0.0).then_some((now, r))
+    }
+
+    /// Nota acertada: em Blazin' a chuva acelera.
+    pub fn on_hit(&mut self) {
+        if let Some(r) = self.rain.as_mut().filter(|r| r.slows) {
+            r.speed += 0.7;
+        }
     }
 
     /// Estado do cenário antes do primeiro quadro, que o JSON não traz: as luzes do relâmpago começam em repouso.
@@ -316,6 +610,12 @@ impl StageScript {
         if let Behavior::SpookyErect(_) = self.behavior {
             push_light(&mut out, AMBIENT_LIGHT);
         }
+        if let Behavior::Blazin(_) = self.behavior {
+            Storm::cast(&mut out, STORM_SHORT);
+        }
+        if let Behavior::Battlefield(b) = &self.behavior {
+            out.extend(b.place());
+        }
         out
     }
 
@@ -323,7 +623,13 @@ impl StageScript {
         let mut out = Vec::new();
         let rng = &mut self.rng;
         match &mut self.behavior {
-            Behavior::None => {}
+            Behavior::None | Behavior::Blazin(_) => {}
+            Behavior::PhillyStreets(s) => s.on_beat(beat, rng, &mut out),
+            Behavior::Battlefield(b) => {
+                if b.erect && rng.chance(2.0) {
+                    out.push(ScriptAction::LayerAnim { layer: "sniper", anim: "sip" });
+                }
+            }
             Behavior::SpookyMansion(s) => {
                 if rng.chance(10.0) && beat > s.last_strike + s.offset {
                     let n = rng.range(1, 2);
@@ -366,9 +672,9 @@ impl StageScript {
                 }
                 if beat.rem_euclid(4) == 0 {
                     // Cor nova, diferente da atual.
-                    let mut next = rng.range(0, PHILLY_LIGHT_COLORS.len() as i64 - 1) as usize;
+                    let mut next = rng.range(0, p.colors.len() as i64 - 1) as usize;
                     if next == p.light {
-                        next = (next + 1) % PHILLY_LIGHT_COLORS.len();
+                        next = (next + 1) % p.colors.len();
                     }
                     p.light = next;
                     p.lights_alpha = 1.0;
@@ -386,16 +692,45 @@ impl StageScript {
 
     pub fn update(&mut self, dt: f32, crochet_ms: f64) -> Vec<ScriptAction> {
         let mut out = Vec::new();
+        self.update_into(dt, crochet_ms, &mut out);
+        out
+    }
+
+    /// [`update`](Self::update) num `Vec` reaproveitado: não aloca por frame.
+    pub fn update_into(&mut self, dt: f32, crochet_ms: f64, out: &mut Vec<ScriptAction>) {
+        if let Some(r) = &mut self.rain {
+            r.time += dt * r.speed;
+            if r.slows {
+                // `smoothLerpPrecision(velocidade, 0.02, dt, 1.535)`: falta 1% depois de 1,535 s.
+                r.speed = 0.02 + (r.speed - 0.02) * 0.01f32.powf(dt / 1.535);
+            }
+        }
+        match &mut self.behavior {
+            Behavior::PhillyStreets(s) => {
+                s.update(dt, &mut self.rng, out);
+                return;
+            }
+            Behavior::Blazin(s) => {
+                s.update(dt, &mut self.rng, self.calm, out);
+                return;
+            }
+            Behavior::Battlefield(b) => {
+                b.angle += dt * b.speed;
+                out.extend(b.place());
+                return;
+            }
+            _ => {}
+        }
         if let Behavior::SpookyErect(s) = &mut self.behavior {
             if let Some(t) = &mut s.flash {
                 *t += dt;
                 let light = lightning_light(*t);
-                push_light(&mut out, light);
+                push_light(out, light);
                 if *t >= 0.12 && light <= AMBIENT_LIGHT {
                     s.flash = None;
                 }
             }
-            return out;
+            return;
         }
         if let Behavior::LimoRide(l) = &mut self.behavior {
             if let Some((x, speed, time)) = &mut l.car {
@@ -408,12 +743,12 @@ impl StageScript {
                     l.car = None;
                 }
             }
-            return out;
+            return;
         }
-        let Behavior::PhillyTrain(p) = &mut self.behavior else { return out };
+        let Behavior::PhillyTrain(p) = &mut self.behavior else { return };
         // Janelas apagando (como o shader de luz do PhillyTrainStage).
         p.lights_alpha = (p.lights_alpha - (crochet_ms as f32 / 1000.0) * dt * 1.5).max(0.0);
-        out.push(ScriptAction::LayerTint { layer: "lights", rgb: rgb(PHILLY_LIGHT_COLORS[p.light]), alpha: p.lights_alpha });
+        out.push(ScriptAction::LayerTint { layer: "lights", rgb: rgb(p.colors[p.light]), alpha: p.lights_alpha });
 
         if p.train_moving {
             p.train_sound_time += dt;
@@ -448,7 +783,6 @@ impl StageScript {
             }
         }
         out.push(ScriptAction::LayerX { layer: "train", x: p.train_x });
-        out
     }
 }
 
@@ -627,5 +961,88 @@ mod tests {
         let Behavior::PhillyTrain(p) = &s.behavior else { panic!() };
         assert!(!p.train_moving);
         assert_eq!(p.train_x, TRAIN_RESET_X);
+    }
+
+    #[test]
+    fn erect_train_has_its_own_window_colors() {
+        let mut s = StageScript::for_stage("phillyTrainErect", 3);
+        s.on_beat(4);
+        let Behavior::PhillyTrain(p) = &s.behavior else { panic!() };
+        assert_eq!(p.colors, PHILLY_ERECT_LIGHT_COLORS);
+        assert!(s.update(0.01, 400.0).iter().any(|a| matches!(a, ScriptAction::LayerTint { layer: "lights", .. })));
+    }
+
+    #[test]
+    fn traffic_lights_and_cars() {
+        let mut s = StageScript::for_stage("phillyStreetsErect", 9);
+        let (mut lights, mut stopped, mut places) = (Vec::new(), false, 0);
+        for beat in 0..400 {
+            for a in s.on_beat(beat) {
+                if let ScriptAction::LayerAnim { layer: "phillyTraffic", anim } = a {
+                    lights.push((beat, anim));
+                }
+            }
+            for _ in 0..24 {
+                for a in s.update(1.0 / 60.0, 400.0) {
+                    let ScriptAction::LayerPlace { layer, pos, angle } = a else { panic!("{a:?}") };
+                    assert!(CAR_LAYERS.contains(&layer) && (1100.0..2900.0).contains(&pos[0]) && (-9.0..19.0).contains(&angle));
+                    places += 1;
+                }
+            }
+            let Behavior::PhillyStreets(st) = &s.behavior else { panic!() };
+            stopped |= st.waiting;
+        }
+        assert_eq!(lights[..4], [(8, "tored"), (28, "togreen"), (58, "tored"), (78, "togreen")]);
+        assert!(places > 500 && stopped, "carros passam, e algum espera no sinal");
+    }
+
+    #[test]
+    fn storm_strikes_and_fades() {
+        let run = |calm: bool| {
+            let mut s = StageScript::for_stage("phillyBlazinErect", 5);
+            s.calm = calm;
+            let acts: Vec<ScriptAction> = (0..60 * 40).flat_map(|_| s.update(1.0 / 60.0, 400.0)).collect();
+            acts
+        };
+        let acts = run(false);
+        let strikes = acts.iter().filter(|a| matches!(a, ScriptAction::Sound(f) if f.starts_with("sounds/Lightning"))).count();
+        assert!((3..=6).contains(&strikes), "{strikes}");
+        let sky: Vec<f32> = acts.iter().filter_map(|a| if let ScriptAction::LayerAlpha { layer: "skyAdditive", alpha } = a { Some(*alpha) } else { None }).collect();
+        assert!(sky[0] > 0.6 && sky.iter().all(|a| (0.0..=0.7).contains(a)) && sky.contains(&0.0));
+        assert!(!run(true).iter().any(|a| matches!(a, ScriptAction::LayerAlpha { layer: "skyAdditive", .. })), "sem clarões, se o jogador pediu");
+        let start = StageScript::for_stage("phillyBlazin", 5).start();
+        assert!(start.contains(&ScriptAction::CharTint { target: Target::Girlfriend, rgb: [0.533; 3] }));
+    }
+
+    #[test]
+    fn rain_follows_the_song_and_the_blows() {
+        let mut s = StageScript::for_stage("phillyStreets", 1);
+        s.set_song("2hot");
+        assert!((s.rain(0.0).unwrap().0 - 0.2).abs() < 1e-6 && (s.rain(9.0).unwrap().0 - 0.4).abs() < 1e-6);
+        s.set_song("Darnell (BF Mix)");
+        assert!(s.rain(0.0).is_none() && s.rain(0.5).is_some());
+        let mut b = StageScript::for_stage("phillyBlazin", 1);
+        let step = |b: &mut StageScript| {
+            let before = b.rain(0.0).unwrap().1.time;
+            b.update(0.1, 400.0);
+            b.rain(0.0).unwrap().1.time - before
+        };
+        for _ in 0..50 {
+            step(&mut b);
+        }
+        let slow = step(&mut b);
+        b.on_hit();
+        assert!(slow < 0.01 && step(&mut b) > slow * 10.0);
+        assert!(StageScript::for_stage("mainStage", 1).rain(1.0).is_none());
+    }
+
+    #[test]
+    fn the_tank_goes_around() {
+        let mut s = StageScript::for_stage("tankmanBattlefield", 2);
+        let at = |a: Vec<ScriptAction>| a.iter().find_map(|a| if let ScriptAction::LayerPlace { layer: "tankRolling", pos, .. } = a { Some(*pos) } else { None });
+        let from = at(s.start()).unwrap();
+        let to = at(s.update(1.0, 400.0)).unwrap();
+        assert!(from != to);
+        assert!(at(StageScript::for_stage("tankmanBattlefieldErect", 2).start()).is_none());
     }
 }

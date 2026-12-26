@@ -1,6 +1,6 @@
 //! [`Vfs`] que troca o nome de uma animação que o `moonz_select` pede com um nome fixo pelo que o atlas tem de verdade.
 
-use moonz_select::engine::{SpriteFrame, Vfs};
+use moonz_select::engine::{Rig, RigMark, SpriteFrame, Vfs};
 use moonz_select::ids::{FontId, SoundId, TextureId};
 
 /// Pedidos de `from` no atlas `atlas` tentam `to` primeiro; o resto passa direto.
@@ -19,6 +19,15 @@ impl Vfs for AliasVfs<'_> {
             }
         }
         self.inner.load_frames(atlas, prefix)
+    }
+    fn load_rig(&mut self, atlas: &str, labels: &[&str], mark: RigMark) -> Option<Rig> {
+        self.inner.load_rig(atlas, labels, mark)
+    }
+    fn load_white(&mut self, tex: TextureId) -> Option<TextureId> {
+        self.inner.load_white(tex)
+    }
+    fn text_width(&self, font: FontId, size: f32, s: &str) -> f32 {
+        self.inner.text_width(font, size, s)
     }
     fn load_texture(&mut self, logical: &str) -> Option<TextureId> {
         self.inner.load_texture(logical)

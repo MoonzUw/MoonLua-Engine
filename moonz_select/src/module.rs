@@ -88,7 +88,7 @@ impl SelectModule {
                 self.cs_view.update(dt, &self.flow.cs, &m);
                 self.cs_view.update_gf(dt, &self.flow.cs, &self.cat);
             }
-            Screen::Freeplay => self.fp_view.update(dt, &self.flow.fp, &m),
+            Screen::Freeplay => self.fp_view.update(dt, &self.flow.fp, &self.cat, &m),
         }
         outcome
     }

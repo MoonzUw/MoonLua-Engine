@@ -362,7 +362,10 @@ fn stages() {
     let mut out = RenderList::default();
     out.begin(LOGICAL_HD);
     s.render_world(&mut out);
-    assert!(!out.cmds().iter().any(|c| matches!(c, RenderCmd::Quad { tex: TexId::WHITE, .. })), "clarão branco aceso");
+    // Riscos de chuva também são quads brancos, mas finos.
+    let covers = |p: &[[f32; 2]; 4]| (p[2][0] - p[0][0]).abs() > 400.0 && (p[2][1] - p[0][1]).abs() > 400.0;
+    assert!(!out.cmds().iter().any(|c| matches!(c, RenderCmd::Quad { tex: TexId::WHITE, pos, .. } if covers(pos))), "clarão branco aceso");
+    assert!(out.cmds().iter().any(|c| matches!(c, RenderCmd::Quad { tex: TexId::WHITE, .. })), "sem chuva");
     // Sem `FocusCamera`: câmera parada no espectador, também depois de reiniciar.
     let want = s.focus_point(Focus::Girlfriend) + macroquad::prelude::vec2(50.0, -90.0);
     assert_eq!(s.camera.pos, want);
@@ -541,7 +544,7 @@ fn check_real(id: &str, src: &SongSource, want: [&str; 5]) {
     let mut store = Store::default();
     let mut s = PlayScene::load_with(&mut store, c);
     assert_eq!(s.stage.name, want[4], "{tag}: cenário trocado");
-    assert!(s.stage.data.layers.iter().any(|l| l.tile_w > 0.0), "{tag}: sem céu");
+    assert!(s.stage.data.layers.iter().any(|l| l.tile_w > 0.0 || l.motion.repeat[0]), "{tag}: sem céu");
     let solid = s.stage.data.layers.iter().filter(|l| l.fallback.is_some()).count();
     assert_eq!(s.stage.loaded_textures() + solid, s.stage.data.layers.len(), "{tag}: camada sem imagem");
     let d = &s.stage.data;

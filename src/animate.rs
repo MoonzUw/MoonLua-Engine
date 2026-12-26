@@ -91,7 +91,7 @@ pub struct RawLayer {
 }
 
 impl RawLayer {
-    fn is_mask(&self) -> bool {
+    pub fn is_mask(&self) -> bool {
         matches!(self.lt.as_deref(), Some("Clp" | "Clipper"))
     }
 }
@@ -144,6 +144,65 @@ pub struct RawSi {
     /// Matriz 4x4 (`M3D`) que o Animate exporta no lugar de `MX` nos atlas novos.
     #[serde(rename = "M3D", alias = "Matrix3D", default, deserialize_with = "matrix_3d")]
     pub m3d: Option<Vec<f32>>,
+    /// Efeito de cor da instância (`{"M": "CA", "AM": 0.5}`...), ver [`instance_color`].
+    #[serde(rename = "C", alias = "color", default)]
+    pub color: Option<serde_json::Value>,
+    /// Modo de mistura do OpenFL (0 = somar, 9 = multiplicar...).
+    #[serde(rename = "B", alias = "blend", default)]
+    pub blend: Option<serde_json::Value>,
+}
+
+/// Cor da instância: só o que cabe numa multiplicação (alfa, multiplicadores, brilho negativo, tinta).
+pub fn instance_color(c: &serde_json::Value) -> u32 {
+    let num = |keys: [&str; 2]| keys.iter().find_map(|k| c[*k].as_f64());
+    let mode = c["M"].as_str().or_else(|| c["mode"].as_str()).unwrap_or("");
+    let unit = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let pack = |r: f64, g: f64, b: f64, a: f64| (unit(r) << 24) | (unit(g) << 16) | (unit(b) << 8) | unit(a);
+    match mode {
+        "CA" | "Alpha" => pack(1.0, 1.0, 1.0, num(["AM", "alphaMultiplier"]).unwrap_or(1.0)),
+        "AD" | "Advanced" => {
+            let part = |m: [&str; 2], o: [&str; 2]| num(m).unwrap_or(1.0) + num(o).unwrap_or(0.0) / 255.0;
+            pack(
+                part(["RM", "RedMultiplier"], ["RO", "redOffset"]),
+                part(["GM", "greenMultiplier"], ["GO", "greenOffset"]),
+                part(["BM", "blueMultiplier"], ["BO", "blueOffset"]),
+                part(["AM", "alphaMultiplier"], ["AO", "AlphaOffset"]),
+            )
+        }
+        "CBRT" | "Brightness" => {
+            let k = 1.0 + num(["BRT", "brightness"]).unwrap_or(0.0).min(0.0);
+            pack(k, k, k, 1.0)
+        }
+        _ => u32::MAX,
+    }
+}
+
+/// Modo de mistura da instância (número do OpenFL).
+fn instance_blend(b: &serde_json::Value) -> Option<crate::gfx::Blend> {
+    use crate::gfx::{Blend, BlendFn};
+    Some(match b.as_i64()? {
+        0 => Blend::Additive,
+        9 => Blend::Multiply,
+        2 => Blend::Backdrop(BlendFn::Darken),
+        3 => Blend::Backdrop(BlendFn::Difference),
+        5 => Blend::Backdrop(BlendFn::HardLight),
+        8 => Blend::Backdrop(BlendFn::Lighten),
+        11 => Blend::Backdrop(BlendFn::Overlay),
+        12 => Blend::Backdrop(BlendFn::Screen),
+        14 => Blend::Backdrop(BlendFn::Subtract),
+        _ => return None,
+    })
+}
+
+/// `a × b`, canal a canal (`0xRRGGBBAA`).
+fn mul_rgba(a: u32, b: u32) -> u32 {
+    if b == u32::MAX {
+        return a;
+    }
+    (0..4).fold(0, |out, i| {
+        let k = |c: u32| (c >> (i * 8)) & 0xFF;
+        out | (((k(a) * k(b) + 127) / 255) << (i * 8))
+    })
 }
 
 /// `M3D`: lista de 16 números ou, no formato sem abreviação, um objeto `m00`..`m33` na mesma ordem.
@@ -167,7 +226,7 @@ fn identity() -> [f32; 6] {
 }
 
 /// `MX` ou, se houver, o 2D de `M3D` (`[a, b, _, _, c, d, _, _, _, _, _, _, tx, ty, _, _]`).
-fn element_matrix(mx: &[f32; 6], m3d: &Option<Vec<f32>>) -> Affine {
+pub fn element_matrix(mx: &[f32; 6], m3d: &Option<Vec<f32>>) -> Affine {
     match m3d.as_deref() {
         Some(m) if m.len() >= 14 => Affine([m[0], m[1], m[4], m[5], m[12], m[13]]),
         _ => Affine(*mx),
@@ -371,6 +430,10 @@ pub struct Piece {
     pub sprite: String,
     pub matrix: Affine,
     pub role: PieceRole,
+    /// Cor das instâncias por onde ele passou, multiplicada (`0xRRGGBBAA`).
+    pub color: u32,
+    /// Mistura da instância mais próxima que pede uma.
+    pub blend: Option<crate::gfx::Blend>,
 }
 
 #[derive(Debug, Clone)]
@@ -433,7 +496,8 @@ impl AnimateAtlas {
             .sd
             .map(|sd| sd.s.into_iter().map(|s| (s.sn, Timeline::new(s.tl))).collect())
             .unwrap_or_default();
-        let stage_matrix = raw.an.sti.as_ref().map(|s| &s["SI"]["MX"]).and_then(|m| <[f32; 6]>::deserialize(m).ok());
+        let instance = raw.an.sti.as_ref().map(|s| s.get("SI").or_else(|| s.get("SYMBOL_Instance")).unwrap_or(s));
+        let stage_matrix = instance.and_then(|i| RawSi::deserialize(i).ok()).map(|i| element_matrix(&i.mx, &i.m3d).0);
         Ok(Self {
             root: raw.an.sn.filter(|n| !n.is_empty()),
             stage_matrix: stage_matrix.map_or(Affine::IDENTITY, Affine),
@@ -520,6 +584,8 @@ impl AnimateAtlas {
                             sprite: asi.n.clone(),
                             matrix: m.then(&element_matrix(&asi.mx, &asi.m3d)),
                             role: PieceRole::Plain,
+                            color: u32::MAX,
+                            blend: None,
                         });
                     } else if let Some(si) = &e.si {
                         let Some(child) = self.symbols.get(&si.sn) else { continue };
@@ -530,13 +596,24 @@ impl AnimateAtlas {
                             // Movie clips tocam sozinhos; gráficos seguem o pai.
                             _ => (si.ff + rel) % child.length,
                         };
+                        let color = si.color.as_ref().map_or(u32::MAX, instance_color);
+                        let blend = si.blend.as_ref().and_then(instance_blend);
+                        let from = out.len();
                         self.flatten(child, cf, m.then(&element_matrix(&si.mx, &si.m3d)), out, depth + 1);
+                        if (color, blend) != (u32::MAX, None) {
+                            for p in &mut out[from..] {
+                                p.color = mul_rgba(p.color, color);
+                                p.blend = p.blend.or(blend);
+                            }
+                        }
                     }
                 }
             }
             if layer.is_mask() {
                 for p in &mut out[start..] {
                     p.role = PieceRole::Mask;
+                    // Da máscara só vale a forma.
+                    (p.color, p.blend) = (u32::MAX, None);
                 }
                 // Mesmo sem pedaços neste quadro a máscara "fecha" o que ela recorta
                 // (nada aparece), então os recortados são liberados de qualquer jeito.
@@ -835,6 +912,8 @@ impl AnimateSprite {
             let corners = [Vec2::ZERO, vec2(s.x, 0.0), s, vec2(0.0, s.y)];
             let uvs = r.corner_pixels();
             let base = vertices.len() as u16;
+            let [pr, pg, pb, pa] = p.color.to_be_bytes().map(|c| f32::from(c) / 255.0);
+            let color = Color::new(color.r * pr, color.g * pg, color.b * pb, color.a * pa);
             for (c, uv) in corners.iter().zip(uvs) {
                 let w = m.apply(*c);
                 vertices.push(Vertex::new(w.x, w.y, 0.0, uv.x / tw, uv.y / th, color));
@@ -862,6 +941,9 @@ pub struct BakedPiece {
     pub matrix: Affine,
     /// Pedaço de camada recortada (`Clpb`): desenhado com [`crate::gfx::Blend::Masked`].
     pub masked: bool,
+    /// Efeito de cor da instância (`0xRRGGBBAA`) e mistura dela.
+    pub color: u32,
+    pub blend: Option<crate::gfx::Blend>,
 }
 
 /// Todos os quadros de uma linha do tempo, achatados: `frames[f] = (início, quantidade)` em `pieces`.
@@ -912,6 +994,8 @@ impl AnimateAtlas {
                     uv: r.corner_pixels().map(|c| [c.x, c.y]),
                     matrix: p.matrix,
                     masked: p.role == PieceRole::Masked,
+                    color: p.color,
+                    blend: p.blend,
                 });
             }
             // u32 basta: um atlas com mais de 4 bilhões de pedaços não carrega de qualquer jeito.
@@ -1068,7 +1152,16 @@ impl AnimateSprite2D {
         use crate::gfx::Blend;
         for p in pieces {
             let Some(t) = self.textures.get(p.texture as usize) else { continue };
-            let blend = if p.masked { Blend::Masked } else { base };
+            let color = mul_rgba(color, p.color);
+            if color & 0xFF == 0 {
+                continue;
+            }
+            // Quem pede uma mistura para o desenho todo (silhueta, prop aditivo) manda nos pedaços.
+            let blend = match base {
+                _ if p.masked => Blend::Masked,
+                Blend::Alpha => p.blend.unwrap_or(base),
+                _ => base,
+            };
             out.affine_uv(t.id, p.size, p.uv, transform.then(&p.matrix).0, color, blend);
         }
     }

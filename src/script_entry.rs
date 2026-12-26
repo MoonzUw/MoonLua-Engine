@@ -126,6 +126,28 @@ pub(crate) fn stage_script(stage: &str) -> Option<String> {
     read_script(&path)
 }
 
+/// Texto do script (`.hxc`) de uma música: `<id>.hxc` ou, com outro nome de arquivo, o que se registra com `super('<id>')`.
+pub(crate) fn song_script(song: &str) -> Option<String> {
+    if !safe_name(song) {
+        return None;
+    }
+    let named = assets::find_asset(&format!("scripts/songs/{song}.hxc")).and_then(|p| read_script(&p));
+    let header = [format!("super('{song}')"), format!("super(\"{song}\")")];
+    named.or_else(|| scripts_in("scripts/songs").iter().filter_map(|p| read_script(p)).find(|t| header.iter().any(|h| t.contains(h))))
+}
+
+/// Todos os `.hxc` de `dir`, dos mods e da base.
+fn scripts_in(dir: &str) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = assets::find_all(dir)
+        .iter()
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .flat_map(|dir| dir.flatten().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "hxc"))
+        .collect();
+    files.sort();
+    files
+}
+
 fn read_script(path: &Path) -> Option<String> {
     let small = std::fs::metadata(path).ok()?.len() <= MAX_SCRIPT_BYTES;
     small.then(|| std::fs::read_to_string(path).ok()).flatten()
@@ -138,14 +160,7 @@ pub(crate) fn class_script(character: &str, class: &str) -> Option<String> {
     let defines = |text: &String| text.lines().any(|l| l.trim_start().starts_with(&header));
     let related = crate::character::variant_chain(character).skip(1).filter_map(character_script).find(defines);
     related.or_else(|| {
-        let mut files: Vec<PathBuf> = assets::find_all("scripts/characters")
-            .iter()
-            .filter_map(|dir| std::fs::read_dir(dir).ok())
-            .flat_map(|dir| dir.flatten().map(|e| e.path()))
-            .filter(|p| p.extension().is_some_and(|e| e == "hxc"))
-            .collect();
-        files.sort();
-        files.iter().filter_map(|p| read_script(p)).find(defines)
+        scripts_in("scripts/characters").iter().filter_map(|p| read_script(p)).find(defines)
     })
 }
 

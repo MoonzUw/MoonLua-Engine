@@ -6,7 +6,8 @@ Núcleo de uma engine nativa de Friday Night Funkin' em Rust (macroquad + kira).
 
 ```sh
 cargo run --release                                   # jogo completo: Title -> MainMenu -> Story/Freeplay/Online/Mods/Options -> Gameplay -> Resultados
-cargo run --release --features wgpu-backend -- --select   # só o Character Select/Freeplay em winit + wgpu (ou MOONLUA_SELECT=1)
+cargo run --release --features wgpu-backend           # o mesmo jogo completo em winit + wgpu (Wayland nativo; recomendado)
+cargo run --release --features wgpu-backend -- --select   # começa no Character Select (ou MOONLUA_SELECT=1)
 cargo run --release -- assets/songs/bopeebo           # direto no gameplay (<musica>.json, Inst.ogg, Voices.ogg)
 cargo run --release -- assets/songs/bopeebo hard      # usa bopeebo-hard.json
 cargo run --release -- caminho/para/chart.json        # chart direto (áudio da mesma pasta)
@@ -20,9 +21,14 @@ E no da Codename Engine: `songs/<musica>/charts/<dif>.json` (variantes em `chart
 dificuldade `<variante>-<dif>`), `meta.json`, `events.json` e o áudio em `songs/<musica>/song/`
 (`Inst.ogg`, `Voices.ogg`; só `.ogg`).
 
-Sem argumentos o jogo **sempre abre completo** (macroquad), inclusive em um build com `--features wgpu-backend`.
-O Select em wgpu só abre com `--select` ou `MOONLUA_SELECT=1`; `MOONLUA_BACKEND=macroquad` tem precedência e mantém o
-jogo completo. Detalhes e botão dedicado no launcher: `launcher/README.md`.
+Com `--features wgpu-backend` o jogo abre no wgpu, com ou sem argumentos; se a janela ou a GPU não abrirem, segue no
+macroquad. Sem a feature, é sempre o macroquad. A linha `[tela] backend: …` do log diz o que valeu.
+
+- `MOONLUA_BACKEND=macroquad`: força o macroquad (vence tudo, inclusive `--select`).
+- `WGPU_PRESENT=fifo|mailbox|immediate`: modo de apresentação. Padrão: `mailbox` em janela Wayland, `fifo` no resto e onde
+  a placa não tiver o pedido.
+
+Detalhes do launcher: `launcher/README.md`.
 
 Linux: precisa de `libasound2-dev` e `pkg-config` para o kira (cpal/ALSA).
 

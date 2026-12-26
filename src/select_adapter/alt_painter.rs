@@ -159,6 +159,14 @@ impl Painter for AltPainter {
                     }
                     self.pending.covered_px += Self::area(&dst);
                 }
+                DrawCmd::Quad { tex, p, uv: _, color: _, blend } => {
+                    if tex.is_none() || !p.iter().flatten().all(|v| v.is_finite()) {
+                        self.pending.skipped += 1;
+                        continue;
+                    }
+                    self.touch(BatchKey::Sprite { tex, blend });
+                    self.pending.sprites += 1;
+                }
                 DrawCmd::Text { font, size, x, y, color: _, clip_w: _, align: _, start, len } => {
                     if !(size > 0.0 && x.is_finite() && y.is_finite()) {
                         self.pending.skipped += 1;

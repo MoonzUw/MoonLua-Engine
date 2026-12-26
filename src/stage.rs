@@ -46,7 +46,8 @@ use crate::gfx::mq::color_u32;
 use crate::gfx::{Blend, RenderList, SpriteParams, Tex, TextureStore, View};
 use crate::render::{VIRTUAL_H, VIRTUAL_W};
 use crate::sparrow::{load_tex_filter, pixel_filter, try_load_sheet_2d, Sprite2D};
-use crate::stage_look::StageLook;
+use crate::stage_motion::{Formula, Motion, ScriptProp};
+use crate::stage_look::{SongContext, StageLook};
 use macroquad::prelude::*;
 use serde::Deserialize;
 
@@ -150,7 +151,13 @@ pub struct StageLayer {
     /// Cor que multiplica a imagem (`color` do Flixel).
     #[serde(skip, default = "white_rgb")]
     pub color: [u8; 3],
+    /// Repetição e movimento, nos props que o script do cenário cria.
+    #[serde(skip)]
+    pub motion: Motion,
 }
+
+/// Palco do V-Slice para músicas cujo cenário é de um pacote que não está instalado, do melhor para o mais simples.
+const DEFAULT_STAGES: [&str; 2] = ["mainStageErect", "mainStage"];
 
 const WHITE_RGB: [u8; 3] = [255; 3];
 fn white_rgb() -> [u8; 3] {
@@ -226,6 +233,7 @@ impl StageLayer {
             tile_w: 0.0,
             adjust: None,
             color: WHITE_RGB,
+            motion: Motion::default(),
         }
     }
 
@@ -235,6 +243,28 @@ impl StageLayer {
         l.fallback = None;
         l.z = 10;
         l.tile_w = width;
+        l
+    }
+
+    /// Prop criado pelo script do cenário.
+    fn scripted(p: &ScriptProp) -> Self {
+        let mut l = Self::builtin(&p.image, p.pos[0], p.pos[1], 1.0, 1.0, LayerFallback::Solid { w: 0.0, h: 0.0, color: [0; 3] });
+        l.fallback = None;
+        l.name.clone_from(&p.name);
+        (l.scroll, l.scale, l.z, l.alpha, l.blend, l.pixel) = (p.scroll, p.scale, p.z, p.alpha, p.blend, p.pixel);
+        l.color = p.color.unwrap_or(WHITE_RGB);
+        l.motion = p.motion.clone();
+        if let Some((prefix, fps, looped)) = &p.anim {
+            l.anim_type = Some("sparrow".into());
+            l.animations = vec![LayerAnim {
+                name: "script".into(),
+                prefix: prefix.clone(),
+                looped: *looped,
+                frame_indices: Vec::new(),
+                frame_rate: Some(*fps),
+                offsets: None,
+            }];
+        }
         l
     }
 
@@ -548,6 +578,7 @@ fn psych_object(o: &serde_json::Value, after_chars: bool) -> StageLayer {
         tile_w: 0.0,
         adjust: None,
         color: WHITE_RGB,
+        motion: Motion::default(),
     };
     match s("type").as_str() {
         "sprite" => l.image = s("image"),
@@ -834,6 +865,7 @@ impl StageData {
                     tile_w: 0.0,
                     adjust: None,
                     color: WHITE_RGB,
+                    motion: Motion::default(),
                     stage_matrix: p.atlas_settings.is_some_and(|s| s["applyStageMatrix"].as_bool() == Some(true)),
                 }
             })
@@ -872,8 +904,8 @@ impl StageData {
         let sky = match name {
             "phillyStreets" => StageLayer::tiled_sky("phillyStreets/phillySkybox", [-650.0, -375.0], 0.1, 2922.0),
             "phillyStreetsErect" => StageLayer::tiled_sky("phillyStreets/erect/phillySkybox", [-650.0, -375.0], 0.1, 2922.0),
-            "phillyBlazin" => {
-                self.camera_on_spectator = Some([50.0, -90.0]);
+            "phillyBlazin" | "phillyBlazinErect" => {
+                self.camera_on_spectator = Some(if name == "phillyBlazin" { [50.0, -90.0] } else { [50.0, -50.0] });
                 self.centered_strums = true;
                 StageLayer::tiled_sky("phillyBlazin/skyBlur", [-700.0, -120.0], 0.0, 4000.0)
             }
@@ -940,6 +972,19 @@ impl StageData {
         } else {
             self.opponent = [self.opponent[0] + shift[0], self.opponent[1] + shift[1]];
         }
+    }
+
+    /// Acrescenta os props que o script cria. O céu do script vence o embutido ([`native_setup`](Self::native_setup)). Só
+    /// vale nos cenários com `zIndex`.
+    fn add_script_props(&mut self, props: &[ScriptProp]) {
+        if self.slots.is_none() || props.is_empty() {
+            return;
+        }
+        if props.iter().any(|p| p.motion.repeat[0] && self.layers.iter().any(|l| l.tile_w > 0.0 && l.z == p.z)) {
+            self.layers.retain(|l| l.tile_w == 0.0);
+        }
+        self.layers.extend(props.iter().map(StageLayer::scripted));
+        self.layers.sort_by_key(|l| l.z);
     }
 
     /// Põe por cima do JSON o que o script do cenário declara em constantes. Em cenário com comportamento nativo a
@@ -1083,12 +1128,33 @@ pub struct StageCamera {
     /// Zoom da HUD (bump de 0.03 por compasso no FNF).
     pub hud_zoom: f32,
     pub speed: f32,
+    /// Tremor em andamento: força (fração da tela) e segundos que faltam.
+    shake: (f32, f32),
+    shake_offset: Vec2,
+    shake_rng: crate::stage_script::Rng,
 }
 
 impl StageCamera {
     pub fn new(default_zoom: f32, speed: f32) -> Self {
         let center = vec2(VIRTUAL_W / 2.0, VIRTUAL_H / 2.0);
-        Self { pos: center, target: center, zoom: default_zoom, default_zoom, hud_zoom: 1.0, speed }
+        Self {
+            pos: center,
+            target: center,
+            zoom: default_zoom,
+            default_zoom,
+            hud_zoom: 1.0,
+            speed,
+            shake: (0.0, 0.0),
+            shake_offset: Vec2::ZERO,
+            shake_rng: crate::stage_script::Rng::new(0x5EED),
+        }
+    }
+
+    /// `FlxCamera.shake`: `intensity` = fração da tela, por `seconds`. Um tremor não corta outro, como lá.
+    pub fn shake(&mut self, intensity: f32, seconds: f32) {
+        if self.shake.1 <= 0.0 {
+            self.shake = (intensity, seconds);
+        }
     }
 
     pub fn snap(&mut self) {
@@ -1100,8 +1166,13 @@ impl StageCamera {
 
     /// Bump de zoom do compasso (FNF: +0.015 no jogo, +0.03 na HUD).
     pub fn bump(&mut self) {
-        self.zoom += Self::BUMP;
-        self.hud_zoom += 0.03;
+        self.bump_by(1.0);
+    }
+
+    /// Bump com a força do evento `SetCameraBop`.
+    pub fn bump_by(&mut self, intensity: f32) {
+        self.zoom += Self::BUMP * intensity;
+        self.hud_zoom += 0.03 * intensity;
     }
 
     pub fn update(&mut self, dt: f32) {
@@ -1113,6 +1184,13 @@ impl StageCamera {
         let back = 1.0 - 0.95f32.powf(frames);
         self.zoom += (self.default_zoom - self.zoom) * back;
         self.hud_zoom += (1.0 - self.hud_zoom) * back;
+        self.shake.1 -= dt;
+        self.shake_offset = if self.shake.1 > 0.0 {
+            let mut side = |size: f32| (self.shake_rng.next_f32() * 2.0 - 1.0) * self.shake.0 * size;
+            vec2(side(VIRTUAL_W), side(VIRTUAL_H))
+        } else {
+            Vec2::ZERO
+        };
     }
 
     /// Canto superior esquerdo da visão (o `scroll` do Flixel).
@@ -1132,7 +1210,7 @@ impl StageCamera {
 
     /// Câmera do mundo no contrato (`SetView`): mesmo centro e zoom de [`camera`](Self::camera).
     pub fn view(&self) -> View {
-        View { center: [self.pos.x, self.pos.y], zoom: self.zoom }
+        View { center: (self.pos + self.shake_offset).into(), zoom: self.zoom }
     }
 }
 
@@ -1178,13 +1256,18 @@ impl LayerGraphic {
 pub struct LayerState {
     /// Substitui o `x` do JSON (trem do Philly).
     pub x: Option<f32>,
+    pub y: Option<f32>,
+    /// Substitui o `angle` do JSON (graus).
+    pub angle: Option<f32>,
+    /// Substitui a opacidade do JSON (clarões).
+    pub alpha: Option<f32>,
     pub tint: Color,
     pub visible: bool,
 }
 
 impl Default for LayerState {
     fn default() -> Self {
-        Self { x: None, tint: WHITE, visible: true }
+        Self { x: None, y: None, angle: None, alpha: None, tint: WHITE, visible: true }
     }
 }
 
@@ -1193,7 +1276,12 @@ pub struct Stage {
     pub data: StageData,
     graphics: Vec<Option<LayerGraphic>>,
     pub states: Vec<LayerState>,
+    /// Luz de todas as camadas (1 = normal): o cenário escurece sem os personagens.
+    pub light: f32,
     dances: Vec<Option<LayerDance>>,
+    /// Relógio dos props que se movem sozinhos (s) e tempo da música (ms).
+    clock: f32,
+    song_ms: f32,
 }
 
 /// Dança de um prop com `danceEvery` (`Bopper` do v0.8). Nomes prontos: dançar não monta texto.
@@ -1223,7 +1311,7 @@ impl Stage {
     pub fn placeholder(name: &str, data: StageData) -> Self {
         let n = data.layers.len();
         let dances = data.layers.iter().map(|l| LayerDance::new(l, "")).collect();
-        Self { name: name.into(), data, graphics: (0..n).map(|_| None).collect(), states: vec![LayerState::default(); n], dances }
+        Self { name: name.into(), data, graphics: (0..n).map(|_| None).collect(), states: vec![LayerState::default(); n], dances, light: 1.0, clock: 0.0, song_ms: 0.0 }
     }
 
     /// Carrega dados e gráficos no painter global do macroquad. Precisa da janela.
@@ -1237,12 +1325,20 @@ impl Stage {
     /// camadas em que nenhuma carrega (as imagens são de outro pacote) seria um fundo vazio: passa ao próximo. Com só
     /// parte das imagens, vale: a camada que falta não é desenhada e as outras mantêm a ordem.
     pub fn load_with(store: &mut dyn TextureStore, name: &str) -> Self {
+        Self::load_for(store, name, &SongContext::default())
+    }
+
+    /// [`load_with`](Self::load_with) para uma música: vale também o que o script do cenário só faz nela.
+    pub fn load_for(store: &mut dyn TextureStore, name: &str, song: &SongContext) -> Self {
+        let _scope = crate::preload::scope(format!("stage:{name}"));
         for candidate in stage_chain(name) {
             let Some(mut data) = StageData::find_json(candidate) else { continue };
             data.native_setup(candidate);
             data.apply_stub_preset(candidate);
             if let Some(script) = crate::script_entry::stage_script(candidate) {
-                data.apply_look(candidate, &crate::stage_look::parse(&script));
+                let look = crate::stage_look::parse_for(&script, song);
+                data.apply_look(candidate, &look);
+                data.add_script_props(&look.script_props);
             }
             data.inherit_zoom(candidate);
             let mut s = Self::from_data_with(store, candidate, data);
@@ -1258,6 +1354,11 @@ impl Stage {
         }
         if name != "stage" {
             eprintln!("[stage] `{name}` sem cenário nos assets: usando o stage padrão");
+            // O palco do V-Slice põe os personagens pelos pés; no embutido, os do V-Slice ficariam fora do chão.
+            let palco = DEFAULT_STAGES.iter().find(|s| !DEFAULT_STAGES.contains(&name) && StageData::find_json(s).is_some());
+            if let Some(palco) = palco {
+                return Self::load_for(store, palco, song);
+            }
         }
         Self::from_data_with(store, name, StageData::builtin_stage())
     }
@@ -1269,7 +1370,7 @@ impl Stage {
         }
         let states = vec![LayerState::default(); data.layers.len()];
         let dances = data.layers.iter().map(|l| LayerDance::new(l, "")).collect();
-        Self { name: name.into(), data, graphics, states, dances }
+        Self { name: name.into(), data, graphics, states, dances, light: 1.0, clock: 0.0, song_ms: 0.0 }
     }
 
     /// Tem camadas, mas nenhuma com gráfico nem substituto geométrico.
@@ -1333,6 +1434,7 @@ impl Stage {
     /// Volta posição, cor e dança dos props ao começo (reinício da música).
     pub fn reset_layers(&mut self) {
         self.states.fill(LayerState::default());
+        (self.clock, self.song_ms) = (0.0, 0.0);
         self.dances.iter_mut().flatten().for_each(|d| d.right = false);
     }
 
@@ -1340,6 +1442,26 @@ impl Stage {
         if let Some(i) = self.layer_index(layer) {
             self.states[i].x = Some(x);
         }
+    }
+
+    /// Posição e giro absolutos de um prop (carros, tanque).
+    pub fn set_layer_place(&mut self, layer: &str, [x, y]: [f32; 2], angle: f32) {
+        if let Some(i) = self.layer_index(layer) {
+            let s = &mut self.states[i];
+            (s.x, s.y, s.angle) = (Some(x), Some(y), Some(angle));
+        }
+    }
+
+    /// Opacidade no lugar da do JSON.
+    pub fn set_layer_alpha(&mut self, layer: &str, alpha: f32) {
+        if let Some(i) = self.layer_index(layer) {
+            self.states[i].alpha = Some(alpha);
+        }
+    }
+
+    /// Tempo da música, para os props que se movem com ela.
+    pub fn set_song_ms(&mut self, song_ms: f64) {
+        self.song_ms = song_ms as f32;
     }
 
     pub fn set_layer_tint(&mut self, layer: &str, tint: Color) {
@@ -1350,6 +1472,7 @@ impl Stage {
 
     /// Avança as animações dos props; animação não-loop que terminou volta à inicial.
     pub fn update(&mut self, dt: f32) {
+        self.clock += dt;
         for ((layer, g), dance) in self.data.layers.iter().zip(self.graphics.iter_mut()).zip(&self.dances) {
             // Quem dança espera o próximo passo no último quadro.
             let rests = dance.is_none();
@@ -1405,8 +1528,28 @@ impl Stage {
         if !st.visible {
             return;
         }
-        let x = st.x.unwrap_or(layer.x);
-        let pos = cam.parallax(vec2(x, layer.y), vec2(layer.scroll[0], layer.scroll[1]));
+        let m = &layer.motion;
+        let formula = |f: &Option<Formula>| f.as_ref().map(|f| f.eval(self.song_ms, self.clock));
+        let place = |st: Option<f32>, f: &Option<Formula>, json: f32, speed: f32| {
+            st.or_else(|| formula(f)).unwrap_or(json) + speed * self.clock
+        };
+        let mut world = vec2(place(st.x, &m.x, layer.x, m.velocity[0]), place(st.y, &m.y, layer.y, m.velocity[1]));
+        if m.centered || m.from_center {
+            let size = match g {
+                Some(LayerGraphic::Texture(t)) => vec2(t.w, t.h),
+                Some(LayerGraphic::Sparrow(sp)) => sp.frame().logical_size(),
+                _ => Vec2::ZERO,
+            };
+            let scaled = size * vec2(layer.scale[0], layer.scale[1]);
+            if m.centered {
+                let middle = (vec2(VIRTUAL_W, VIRTUAL_H) - if m.from_center { size } else { scaled }) / 2.0;
+                world = middle + vec2(m.velocity[0], m.velocity[1]) * self.clock;
+            }
+            if m.from_center {
+                world += (size - scaled) / 2.0;
+            }
+        }
+        let pos = cam.parallax(world, vec2(layer.scroll[0], layer.scroll[1]));
         let scale = vec2(layer.scale[0], layer.scale[1]);
         let current = match g {
             Some(LayerGraphic::Sparrow(sp)) => sp.player.current(),
@@ -1415,9 +1558,12 @@ impl Stage {
         };
         let pos = pos - layer.anim_offset(current) * scale;
         let [red, green, blue] = layer.color.map(|c| f32::from(c) / 255.0);
-        let color = color_u32(Color::new(st.tint.r * red, st.tint.g * green, st.tint.b * blue, st.tint.a * layer.alpha));
+        let color = color_u32(Color::new(st.tint.r * red * self.light, st.tint.g * green * self.light, st.tint.b * blue * self.light, st.tint.a * st.alpha.unwrap_or(layer.alpha)));
         if color & 0xFF == 0 {
             return; // `alpha: 0` até um script ligar: não gasta quad nem cópia de tela.
+        }
+        if m.repeat != [false; 2] {
+            return self.render_repeated(out, cam, i, pos, color);
         }
         // `scale.set()` + `updateHitbox()` do Flixel: `pos` é o canto superior esquerdo depois da escala
         // (com escala negativa a imagem espelha dentro da mesma caixa).
@@ -1469,7 +1615,48 @@ impl Stage {
         if layer.flip_y {
             out.flip_y_since(start, pivot.y); // como no Flixel: espelha dentro da caixa, antes do giro
         }
-        out.rotate_since(start, pivot.into(), layer.angle.to_radians());
+        let angle = st.angle.or_else(|| formula(&m.angle)).unwrap_or(layer.angle);
+        out.rotate_since(start, pivot.into(), angle.to_radians());
+    }
+
+    /// Prop que se repete sem fim (`FlxBackdrop`): só as cópias que aparecem na câmera.
+    fn render_repeated(&self, out: &mut RenderList, cam: &StageCamera, i: usize, pos: Vec2, color: u32) {
+        /// Cópias por eixo: mais que isto só com uma imagem minúscula.
+        const MAX_COPIES: i32 = 40;
+        let layer = &self.data.layers[i];
+        let scale = vec2(layer.scale[0], layer.scale[1]).abs();
+        let size = match &self.graphics[i] {
+            Some(LayerGraphic::Texture(t)) => vec2(t.w, t.h),
+            Some(LayerGraphic::Sparrow(sp)) => sp.frame().logical_size(),
+            _ => return,
+        } * scale;
+        if size.x < 1.0 || size.y < 1.0 || cam.zoom <= 0.0 {
+            return;
+        }
+        // Folga para o "bump" e o tremor.
+        let half = vec2(VIRTUAL_W, VIRTUAL_H) / 2.0 / cam.zoom + 32.0;
+        let (min, max) = (cam.pos - half, cam.pos + half);
+        let span = |on: bool, at: f32, step: f32, lo: f32, hi: f32| {
+            if !on {
+                return (at, 1);
+            }
+            let first = at + ((lo - at) / step).floor() * step;
+            (first, (((hi - first) / step).ceil() as i32).clamp(1, MAX_COPIES))
+        };
+        let [rx, ry] = layer.motion.repeat;
+        let (x0, nx) = span(rx, pos.x, size.x, min.x, max.x);
+        let (y0, ny) = span(ry, pos.y, size.y, min.y, max.y);
+        for (ix, iy) in (0..ny).flat_map(|iy| (0..nx).map(move |ix| (ix, iy))) {
+            let p = vec2(x0 + ix as f32 * size.x, y0 + iy as f32 * size.y);
+            match &self.graphics[i] {
+                Some(LayerGraphic::Texture(t)) => {
+                    let params = SpriteParams { dest_size: Some([size.x, size.y]), flip_x: layer.flip_x, ..Default::default() };
+                    out.sprite(*t, p.x, p.y, color, &params, layer.blend);
+                }
+                Some(LayerGraphic::Sparrow(sp)) => sp.draw_blend(out, p, scale, color, layer.flip_x, layer.blend),
+                _ => {}
+            }
+        }
     }
 }
 

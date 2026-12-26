@@ -13,6 +13,8 @@
 //! Texturas (stage, personagens, ícones) vêm de um [`TextureStore`]: [`PlayScene::load_with`] + [`PlayScene::release`].
 //! [`PlayScene::load`] usa o painter global do macroquad e devolve as texturas do mundo sozinho no `Drop`.
 
+use crate::cans::Cans;
+use crate::prop_rain::PropRain;
 use crate::character::{Character, CharacterData};
 use crate::color_adjust::AdjustStore;
 use crate::healthicon::{HealthIcon2D, HealthIcons2D};
@@ -23,7 +25,10 @@ use crate::noteskin::NoteSkin2D;
 use crate::render::{Layout, BAR_BORDER, VIRTUAL_H};
 use crate::stage::{find_stage_asset, CharSlot, Stage, StageCamera, StageData};
 use crate::gfx::{RenderList, TextureStore, View};
-use crate::stage_script::{Behavior, ScriptAction, StageScript, Target};
+use crate::fight::{Blow, Fight, Ring};
+use crate::gfx::mq::color_u32;
+use crate::stage_look::SongContext;
+use crate::stage_script::{Behavior, Rain, ScriptAction, StageScript, Target};
 use macroquad::prelude::*;
 
 /// Quem a câmera está focando.
@@ -33,6 +38,9 @@ pub enum Focus {
     Opponent,
     Girlfriend,
 }
+
+/// Quanto dura a pose do Pico atingido pela lata, antes de ele piscar.
+const HURT_SECS: f32 = 1.0;
 
 pub struct PlayScene {
     pub stage: Stage,
@@ -67,6 +75,50 @@ pub struct PlayScene {
     dance_step: Option<i64>,
     /// Stage/personagens carregados no painter global do macroquad ([`PlayScene::load`]): o `Drop` devolve.
     global_textures: bool,
+    /// Luta de Blazin', quando os dois são lutadores.
+    pub fight: Option<Fight>,
+    /// Latas de 2hot.
+    pub cans: Option<Cans>,
+    /// Objetos que caem num trecho da música.
+    pub prop_rain: Option<PropRain>,
+    /// Quem está na frente na luta.
+    front: Side,
+    /// Ícones do evento `SetHealthIcon`, carregados com a cena: trocam de lugar com o atual.
+    spare_icons: Vec<(Side, HealthIcon2D)>,
+    /// Os ícones do começo, para o reinício.
+    first_icons: [String; 2],
+    bop: CameraBop,
+    /// Buffer das ações do cenário em cada frame.
+    script_actions: Vec<ScriptAction>,
+    /// Quanto da música já passou (0..1).
+    progress: f32,
+}
+
+/// Evento `SetCameraBop`: a cada quantos steps a câmera pulsa, com que atraso e força.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CameraBop {
+    every: i64,
+    offset: i64,
+    intensity: f32,
+}
+
+impl Default for CameraBop {
+    fn default() -> Self {
+        Self { every: 16, offset: 0, intensity: 1.0 }
+    }
+}
+
+impl CameraBop {
+    /// `{rate, offset (beats), intensity}`.
+    fn from_event(v: &serde_json::Value) -> Self {
+        let num = |k: &str, or: f64| v.get(k).and_then(|v| v.as_f64().or_else(|| v.as_str()?.trim().parse().ok())).filter(|n| n.is_finite()).unwrap_or(or);
+        let steps = |beats: f64| (beats * 4.0).round() as i64;
+        Self { every: steps(num("rate", 4.0)), offset: steps(num("offset", 0.0)), intensity: num("intensity", 1.0).clamp(0.0, 20.0) as f32 }
+    }
+
+    fn hits(&self, step: i64) -> bool {
+        self.every > 0 && self.intensity > 0.0 && (step + self.offset).rem_euclid(self.every) == 0
+    }
 }
 
 /// Zoom animado do evento `ZoomCamera` (v0.8).
@@ -87,6 +139,10 @@ pub enum Ease {
     Power(i32, EaseDir),
     Sine(EaseDir),
     Expo(EaseDir),
+    Circ(EaseDir),
+    /// Passa do ponto e volta.
+    Back(EaseDir),
+    Elastic(EaseDir),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -116,6 +172,9 @@ impl Ease {
             "quint" => Ease::Power(5, dir),
             "sine" => Ease::Sine(dir),
             "expo" => Ease::Expo(dir),
+            "circ" => Ease::Circ(dir),
+            "back" => Ease::Back(dir),
+            "elastic" => Ease::Elastic(dir),
             _ => Ease::Linear,
         }
     }
@@ -133,6 +192,15 @@ impl Ease {
             Ease::Linear => t,
             Ease::Power(n, d) => curve(&|x| x.powi(n), d),
             Ease::Sine(d) => curve(&|x| 1.0 - (x * std::f32::consts::FRAC_PI_2).cos(), d),
+            Ease::Circ(d) => curve(&|x| 1.0 - (1.0 - x * x).max(0.0).sqrt(), d),
+            Ease::Back(d) => curve(&|x| x * x * (2.70158 * x - 1.70158), d),
+            Ease::Elastic(d) => curve(
+                &|x| match x {
+                    0.0 | 1.0 => x,
+                    _ => -(2f32.powf(10.0 * (x - 1.0)) * ((x - 1.1) * std::f32::consts::TAU / 0.4).sin()),
+                },
+                d,
+            ),
             Ease::Expo(d) => curve(&|x| if x == 0.0 { 0.0 } else { 2f32.powf(10.0 * (x - 1.0)) }, d),
         }
     }
@@ -205,7 +273,23 @@ impl PlayScene {
             last_step: None,
             dance_step: None,
             global_textures: false,
+            fight: None,
+            cans: None,
+            prop_rain: None,
+            front: Side::Opponent,
+            spare_icons: Vec::new(),
+            first_icons: Default::default(),
+            bop: CameraBop::default(),
+            script_actions: Vec::new(),
+            progress: 0.0,
         };
+        scene.fight = {
+            let (bf, op) = (&scene.boyfriend, &scene.opponent);
+            Fight::between(seed_from_time(), |player, anim| if player { bf.has_anim(anim) } else { op.has_anim(anim) })
+        };
+        if scene.fight.is_some() {
+            (scene.boyfriend.still, scene.opponent.still) = (true, true);
+        }
         scene.start_script();
         scene.camera.target = scene.fixed_camera().unwrap_or_else(|| scene.focus_point(Focus::Opponent));
         scene.camera.snap();
@@ -225,11 +309,25 @@ impl PlayScene {
         }
     }
 
+    /// Nomes, na carga adiantada ([`crate::preload`]), da música e das partes dela: cenário e elenco.
+    pub fn load_scopes(chart: &Chart) -> (String, [String; 4]) {
+        let (p1, p2, gf, stage) = scene_names(chart);
+        let song = chart.files.song.as_deref().unwrap_or(&chart.name);
+        let own = format!("song:{song}:{}", chart.variation.as_deref().unwrap_or("default"));
+        (own, [format!("stage:{stage}"), format!("char:{p2}"), format!("char:{p1}"), format!("char:{gf}")])
+    }
+
     /// Carrega stage, personagens e ícones (`icons/icon-<id>.png`) do chart no `store` (assets ou fallback).
     /// Quem descarta a cena devolve as texturas com [`release`](Self::release).
     pub fn load_with(store: &mut dyn TextureStore, chart: &Chart) -> Self {
+        let (own, _) = Self::load_scopes(chart);
+        let _scope = crate::preload::scope(own);
         let (p1, p2, gf, stage) = scene_names(chart);
-        let mut stage = Stage::load_with(store, &stage);
+        let context = SongContext {
+            song: chart.files.song.clone(),
+            variation: chart.files.song.is_some().then(|| chart.variation.clone().unwrap_or_else(|| "default".into())),
+        };
+        let mut stage = Stage::load_for(store, &stage, &context);
         stage.data.resolve_optional_gf(chart.gf.as_deref());
         let [bf_adjust, dad_adjust, gf_adjust] = stage.data.character_adjust;
         let mut s = Self::assemble(
@@ -245,6 +343,19 @@ impl PlayScene {
             player: HealthIcon2D::load_pixel_with(store, &pl_id, pl_c, pl_px),
             opponent: HealthIcon2D::load_pixel_with(store, &op_id, op_c, op_px),
         };
+        s.first_icons = [pl_id, op_id];
+        for e in chart.events.iter().filter(|e| e.kind == "SetHealthIcon") {
+            let Some((side, id)) = icon_event(&e.value) else { continue };
+            let known = s.spare_icons.iter().any(|(s, i)| *s == side && i.id == id) || s.first_icons[(side == Side::Opponent) as usize] == id;
+            if !known {
+                let pixel = e.value.get("isPixel").and_then(|v| v.as_bool()).unwrap_or(false);
+                let color = if side == Side::Player { pl_c } else { op_c };
+                s.spare_icons.push((side, HealthIcon2D::load_pixel_with(store, id, color, pixel)));
+            }
+        }
+        s.cans = Cans::load(store, chart, &s.stage, seed_from_time());
+        let directory = s.stage.data.directory.clone();
+        s.prop_rain = PropRain::load(store, &s.stage.name, directory.as_deref(), &context, seed_from_time());
         s.note_skin = chart.note_style.as_deref().and_then(|n| NoteSkin2D::load_style_with(store, n));
         s.script.set_song(&chart.name);
         // Personagens `-dark`: a versão normal só aparece no clarão, então só carrega onde há um.
@@ -288,6 +399,13 @@ impl PlayScene {
         self.stage.release(store);
         self.boyfriend.release(store);
         self.opponent.release(store);
+        self.spare_icons.iter_mut().for_each(|(_, i)| i.release(store));
+        if let Some(mut c) = self.cans.take() {
+            c.release(store);
+        }
+        if let Some(mut r) = self.prop_rain.take() {
+            r.release(store);
+        }
         if let Some(skin) = self.note_skin.take() {
             skin.release(store);
         }
@@ -309,6 +427,7 @@ impl PlayScene {
     /// Volta ao estado inicial (reinício da música) sem recarregar texturas.
     pub fn reset(&mut self) {
         for c in self.characters_mut() {
+            c.set_suffix("", true, true);
             c.dance();
         }
         self.last_beat = None;
@@ -316,9 +435,26 @@ impl PlayScene {
         self.next_event = 0;
         self.zoom_tween = None;
         self.camera.default_zoom = self.stage.data.default_zoom;
-        let opening_strike = self.script.opening_strike;
-        self.script = StageScript::load(&self.stage.name, seed_from_time());
-        self.script.opening_strike = opening_strike;
+        let mut script = StageScript::load(&self.stage.name, seed_from_time());
+        script.keep_song(&self.script);
+        self.script = script;
+        self.bop = CameraBop::default();
+        self.front = Side::Opponent;
+        if let Some(f) = &mut self.fight {
+            f.reset();
+        }
+        if let Some(c) = &mut self.cans {
+            c.reset();
+        }
+        if let Some(r) = &mut self.prop_rain {
+            r.reset();
+        }
+        self.stage.light = 1.0;
+        for (side, i) in [(Side::Player, 0), (Side::Opponent, 1)] {
+            let id = std::mem::take(&mut self.first_icons[i]);
+            self.set_icon(side, &id);
+            self.first_icons[i] = id;
+        }
         self.pending_sounds.clear();
         self.lua.restart();
         let _ = self.lua.take_actions();
@@ -335,8 +471,8 @@ impl PlayScene {
 
     /// O que o cenário define antes do primeiro quadro (luzes em repouso).
     fn start_script(&mut self) {
-        let acts = self.script.start();
-        self.apply_script(acts);
+        let mut acts = self.script.start();
+        self.apply_script(&mut acts);
     }
 
     fn characters_mut(&mut self) -> impl Iterator<Item = &mut Character> {
@@ -348,6 +484,12 @@ impl PlayScene {
         let v = |p: [f32; 2]| vec2(p[0], p[1]);
         match focus {
             Focus::Player => self.boyfriend.camera_focus(v(d.camera_boyfriend)),
+            // Sem sprite (o personagem é de um pacote que não está instalado), a câmera não fica num lugar vazio: mostra
+            // quem está em cena.
+            Focus::Opponent if self.opponent_missing() => match &self.girlfriend {
+                Some(gf) => (gf.midpoint() + self.boyfriend.camera_focus(v(d.camera_boyfriend))) / 2.0,
+                None => self.boyfriend.camera_focus(v(d.camera_boyfriend)),
+            },
             Focus::Opponent => self.opponent.camera_focus(v(d.camera_opponent)),
             Focus::Girlfriend => match &self.girlfriend {
                 Some(gf) => gf.camera_focus(v(d.camera_girlfriend)),
@@ -356,14 +498,47 @@ impl PlayScene {
         }
     }
 
+    /// O oponente não tem arte, mas o resto do elenco tem.
+    fn opponent_missing(&self) -> bool {
+        self.boyfriend.has_sprite() && !self.opponent.has_sprite()
+    }
+
     pub fn on_event(&mut self, ev: &GameEvent) {
+        self.on_note(ev, None, 1.0);
+    }
+
+    /// [`on_event`](Self::on_event) com o tipo da nota ([`crate::note_anims::kind_of`]) e a vida depois dela. Devolve a vida
+    /// que o cenário ainda tira (a lata que explode no jogador).
+    pub fn on_note(&mut self, ev: &GameEvent, kind: Option<&str>, health: f64) -> f64 {
         self.lua.on_note(ev);
+        if matches!(ev, GameEvent::PlayerHit { .. } | GameEvent::OpponentHit { .. }) {
+            self.script.on_hit();
+        }
+        if self.fight.is_some() {
+            self.fight_note(ev, kind, health);
+            return 0.0;
+        }
+        let hit = match ev {
+            GameEvent::PlayerHit { .. } | GameEvent::OpponentHit { .. } => Some(true),
+            GameEvent::PlayerMiss { .. } => Some(false),
+            _ => None,
+        };
+        let reaction = match (&mut self.cans, kind, hit) {
+            (Some(c), Some(k), Some(hit)) => c.on_note(k, hit, self.boyfriend.pos, &mut self.pending_sounds),
+            _ => Default::default(),
+        };
         match *ev {
             GameEvent::PlayerHit { direction, .. } => {
-                self.boyfriend.sing(direction, false);
+                if !kind.is_some_and(|k| self.boyfriend.sing_kind(direction, k)) {
+                    self.boyfriend.sing(direction, false);
+                }
                 self.streak += 1;
             }
-            GameEvent::OpponentHit { direction } => self.opponent.sing(direction, false),
+            GameEvent::OpponentHit { direction } => {
+                if !kind.is_some_and(|k| self.opponent.sing_kind(direction, k)) {
+                    self.opponent.sing(direction, false);
+                }
+            }
             GameEvent::PlayerMiss { direction }
             | GameEvent::SustainDropped { direction }
             | GameEvent::GhostMiss { direction } => {
@@ -378,6 +553,39 @@ impl PlayScene {
                 }
                 self.streak = 0;
             }
+        }
+        if reaction.hurt {
+            self.boyfriend.special("shootMISS");
+        }
+        reaction.damage
+    }
+
+    /// Uma nota da luta: os dois reagem, quem bate vai para a frente e a câmera treme.
+    fn fight_note(&mut self, ev: &GameEvent, kind: Option<&str>, health: f64) {
+        let blow = match *ev {
+            GameEvent::PlayerHit { judgement, .. } => Blow::Hit(Side::Player, Some(judgement)),
+            GameEvent::OpponentHit { .. } => Blow::Hit(Side::Opponent, None),
+            GameEvent::PlayerMiss { .. } => Blow::Miss,
+            GameEvent::GhostMiss { .. } => Blow::Ghost,
+            GameEvent::SustainDropped { .. } => return,
+        };
+        let ring = Ring { health, player_anim: self.boyfriend.current_anim(), opponent_anim: self.opponent.current_anim() };
+        let Some(m) = self.fight.as_mut().and_then(|f| f.react(blow, kind, ring)) else { return };
+        for (c, anims) in [(&mut self.boyfriend, m.player), (&mut self.opponent, m.opponent)] {
+            // Ficar parado não recomeça a pose.
+            let _ = anims.iter().any(|a| c.play_anim(a, *a != "idle"));
+        }
+        self.front = m.front.unwrap_or(self.front);
+        if let Some((intensity, seconds)) = m.shake {
+            self.camera.shake(intensity, seconds);
+        }
+    }
+
+    /// Troca o ícone de `side` pelo de reserva `id`, se for outro.
+    fn set_icon(&mut self, side: Side, id: &str) {
+        let now = if side == Side::Player { &mut self.icons.player } else { &mut self.icons.opponent };
+        if now.id != id && let Some((_, spare)) = self.spare_icons.iter_mut().find(|(s, i)| *s == side && i.id == id) {
+            std::mem::swap(now, spare);
         }
     }
 
@@ -461,8 +669,37 @@ impl PlayScene {
             match ev.kind.as_str() {
                 "ZoomCamera" => self.start_zoom(chart, ev.time_ms, &ev.value),
                 "PlayAnimation" => self.play_anim_event(&ev.value),
-                _ => {}
+                "SetCameraBop" => self.bop = CameraBop::from_event(&ev.value),
+                "SetHealthIcon" => {
+                    if let Some((side, id)) = icon_event(&ev.value) {
+                        self.set_icon(side, id);
+                    }
+                }
+                _ => self.suffix_event(&ev.value),
             }
+        }
+    }
+
+    /// Evento de sufixo de animação, reconhecido pelos campos (cada mod dá um nome ao dele):
+    /// `{target: bf|dad|gf, suffix, onIdle, onSing}`.
+    fn suffix_event(&mut self, v: &serde_json::Value) {
+        let text = |k: &str| v.get(k).and_then(|v| v.as_str());
+        let flag = |k: &str| v.get(k).and_then(|v| v.as_bool());
+        let (Some(target), Some(suffix)) = (text("target"), text("suffix")) else { return };
+        if flag("onIdle").is_none() && flag("onSing").is_none() {
+            return;
+        }
+        if let Some(c) = self.target_mut(target) {
+            c.set_suffix(suffix, flag("onIdle").unwrap_or(false), flag("onSing").unwrap_or(true));
+        }
+    }
+
+    fn target_mut(&mut self, target: &str) -> Option<&mut Character> {
+        match target {
+            "bf" | "boyfriend" | "player" => Some(&mut self.boyfriend),
+            "dad" | "opponent" => Some(&mut self.opponent),
+            "gf" | "girlfriend" => self.girlfriend.as_mut(),
+            _ => None,
         }
     }
 
@@ -470,13 +707,7 @@ impl PlayScene {
     fn play_anim_event(&mut self, value: &serde_json::Value) {
         let anim = value.get("anim").and_then(|v| v.as_str()).unwrap_or_default();
         let target = value.get("target").and_then(|v| v.as_str()).unwrap_or("bf");
-        let who = match target {
-            "bf" | "boyfriend" | "player" => Some(&mut self.boyfriend),
-            "dad" | "opponent" => Some(&mut self.opponent),
-            "gf" | "girlfriend" => self.girlfriend.as_mut(),
-            _ => None,
-        };
-        if let Some(c) = who {
+        if let Some(c) = self.target_mut(target) {
             c.special(anim);
         }
     }
@@ -542,13 +773,25 @@ impl PlayScene {
         }
     }
 
-    fn apply_script(&mut self, actions: Vec<ScriptAction>) {
-        for a in actions {
+    fn apply_script(&mut self, actions: &mut Vec<ScriptAction>) {
+        for a in actions.drain(..) {
             match a {
                 ScriptAction::LayerAnim { layer, anim } => {
                     self.stage.play_layer_anim(layer, anim);
                 }
                 ScriptAction::LayerX { layer, x } => self.stage.set_layer_x(layer, x),
+                ScriptAction::LayerPlace { layer, pos, angle } => self.stage.set_layer_place(layer, pos, angle),
+                ScriptAction::LayerAlpha { layer, alpha } => self.stage.set_layer_alpha(layer, alpha),
+                ScriptAction::CharTint { target, rgb } => {
+                    let who = match target {
+                        Target::Boyfriend => Some(&mut self.boyfriend),
+                        Target::Opponent => Some(&mut self.opponent),
+                        Target::Girlfriend => self.girlfriend.as_mut(),
+                    };
+                    if let Some(c) = who {
+                        c.set_tint(rgb);
+                    }
+                }
                 ScriptAction::LayerTint { layer, rgb, alpha } => {
                     self.stage.set_layer_tint(layer, Color::new(rgb[0], rgb[1], rgb[2], alpha))
                 }
@@ -568,6 +811,12 @@ impl PlayScene {
                         Target::Girlfriend => self.girlfriend.as_mut(),
                     };
                     if let Some(c) = who {
+                        // A Nene dá outros nomes ao cabelo no vento do trem.
+                        let anim = match anim {
+                            "hairBlow" if !c.has_anim(anim) => "hairBlowNormal",
+                            "hairFall" if !c.has_anim(anim) => "hairFallNormal",
+                            _ => anim,
+                        };
                         if force {
                             c.special(anim);
                         } else {
@@ -615,12 +864,12 @@ impl PlayScene {
                 c.on_beat(beat);
             }
             if song_ms >= 0.0 {
-                let acts = self.script.on_beat(beat);
-                self.apply_script(acts);
+                let mut acts = self.script.on_beat(beat);
+                self.apply_script(&mut acts);
                 self.lua.on_beat(beat);
-            }
-            if song_ms >= 0.0 && beat % 4 == 0 && self.camera_bumps {
-                self.camera.bump();
+                if let Some(r) = &mut self.prop_rain {
+                    r.on_beat(beat);
+                }
             }
             if song_ms >= 0.0 {
                 self.icons.bump();
@@ -632,14 +881,17 @@ impl PlayScene {
             self.dance_step = Some(step);
             self.stage.on_step(step);
         }
-        if song_ms >= 0.0 {
-            if self.last_step != Some(step) {
-                self.last_step = Some(step);
-                self.lua.on_step(step);
-            }
+        let new_step = song_ms >= 0.0 && self.last_step != Some(step);
+        if new_step {
+            self.last_step = Some(step);
+            self.lua.on_step(step);
         }
         self.lua.on_update(dt, song_ms);
         self.run_events(chart, song_ms);
+        // Depois dos eventos: um `SetCameraBop` no próprio step já vale.
+        if new_step && self.camera_bumps && self.bop.hits(step) {
+            self.camera.bump_by(self.bop.intensity);
+        }
         self.apply_lua();
         if let Some(z) = self.zoom_tween {
             let k = ((song_ms - z.start_ms) / z.duration_ms) as f32;
@@ -648,9 +900,21 @@ impl PlayScene {
                 self.zoom_tween = None;
             }
         }
-        let acts = self.script.update(dt, crochet);
-        self.apply_script(acts);
+        let mut acts = std::mem::take(&mut self.script_actions);
+        self.script.update_into(dt, crochet, &mut acts);
+        self.apply_script(&mut acts);
+        self.script_actions = acts;
+        if let Some(c) = &mut self.cans {
+            c.update(dt);
+            self.stage.light = c.shade();
+        }
+        if let Some(r) = &mut self.prop_rain {
+            r.update(dt);
+        }
+        self.stage.set_song_ms(song_ms);
         self.stage.update(dt);
+        let length = chart.notes.last().map_or(0.0, |n| n.end_ms());
+        self.progress = if length > 0.0 { (song_ms / length).clamp(0.0, 1.0) as f32 } else { 0.0 };
         (self.focus, self.camera.target) = self.camera_target_at(chart, song_ms);
         if let Some(gf) = self.girlfriend.as_mut()
             && self.focus != Focus::Girlfriend
@@ -705,9 +969,21 @@ impl PlayScene {
 
     /// Volta à câmera da tela e passa o filtro de cor do cenário sobre o mundo pronto.
     fn end_world(&self, out: &mut RenderList) {
+        if let Some(c) = &self.cans {
+            c.render_effects(out);
+        }
+        if let Some(r) = &self.prop_rain {
+            r.render(out);
+        }
         out.view(View::screen(out.logical()));
+        if let Some((intensity, rain)) = self.script.rain(self.progress) {
+            draw_rain(out, intensity, rain);
+        }
         if let Some(filter) = &self.stage.data.camera_filter {
             filter.draw_filter(out);
+        }
+        if let Some(r) = &self.prop_rain {
+            r.render_overlay(out);
         }
     }
 
@@ -718,17 +994,29 @@ impl PlayScene {
     pub fn render_world(&self, out: &mut RenderList) {
         out.view(self.camera.view());
         if let Some(slots) = &self.stage.data.slots {
+            let op_slot = if self.opponent_is_gf { &slots.girlfriend } else { &slots.opponent };
+            let (mut bf_z, mut op_z) = (slots.boyfriend.z, op_slot.z);
+            if self.fight.is_some() && (bf_z > op_z) != (self.front == Side::Player) {
+                std::mem::swap(&mut bf_z, &mut op_z);
+            }
             let mut order = [
-                (self.girlfriend.as_ref(), &slots.girlfriend),
-                (Some(&self.boyfriend), &slots.boyfriend),
-                (Some(&self.opponent), if self.opponent_is_gf { &slots.girlfriend } else { &slots.opponent }),
+                (self.girlfriend.as_ref(), &slots.girlfriend, slots.girlfriend.z),
+                (Some(&self.boyfriend), &slots.boyfriend, bf_z),
+                (Some(&self.opponent), op_slot, op_z),
             ];
-            order.sort_by_key(|(_, s)| s.z); // estável e, com 3 itens, sem alocar
+            order.sort_by_key(|(_, _, z)| *z); // estável e, com 3 itens, sem alocar
             let mut next = 0;
-            for (c, slot) in order {
+            for (c, slot, z) in order {
                 let Some(c) = c else { continue };
-                next = self.stage.render_layers_until(out, &self.camera, next, slot.z);
-                self.render_slot(out, c, slot);
+                next = self.stage.render_layers_until(out, &self.camera, next, z);
+                let hidden = std::ptr::eq(c, &self.boyfriend) && self.cans.as_ref().is_some_and(|c| c.hides_player(HURT_SECS));
+                if !hidden {
+                    self.render_slot(out, c, slot);
+                }
+            }
+            if let Some(c) = &self.cans {
+                next = self.stage.render_layers_until(out, &self.camera, next, c.z);
+                c.render(out);
             }
             self.stage.render_layers_until(out, &self.camera, next, i32::MAX);
             self.end_world(out);
@@ -751,6 +1039,35 @@ impl PlayScene {
     /// já estiver na tela. Termina com a câmera virtual 1280×720 ativa.
     pub fn draw_world(&self) {
         crate::gfx::mq::draw_now(|out, _| self.render_world(out), |_, _| {});
+    }
+}
+
+/// `SetHealthIcon`: `{char: 0 = jogador | 1 = oponente, id}`.
+fn icon_event(v: &serde_json::Value) -> Option<(Side, &str)> {
+    let side = if v.get("char").and_then(|c| c.as_i64()).unwrap_or(0) == 0 { Side::Player } else { Side::Opponent };
+    Some((side, v.get("id")?.as_str().filter(|i| crate::script_entry::safe_name(i))?))
+}
+
+/// Chuva sobre o mundo pronto, na câmera da tela: riscos cuja posição sai só do índice e do relógio. Três distâncias, as de
+/// perto maiores e mais rápidas. Não aloca.
+fn draw_rain(out: &mut RenderList, intensity: f32, rain: &Rain) {
+    const SLANT: f32 = 0.12;
+    /// Fração de `n` vezes um número irracional: espalha sem repetir.
+    fn spread(n: u32, k: f32) -> f32 {
+        (n as f32 * k).fract()
+    }
+    let [w, h] = out.logical();
+    let drops = (intensity.sqrt() * 260.0).min(260.0) as u32;
+    let [r, g, b] = rain.color;
+    for i in 0..drops {
+        let near = (1 + i % 3) as f32 / 3.0;
+        let len = 34.0 + 70.0 * near;
+        let fall = spread(i, 0.754_877_7) + rain.time * (0.9 + 1.5 * near);
+        // Cada volta cai em outra coluna.
+        let x = spread(i.wrapping_mul(7) + (fall as u32 % 512).wrapping_mul(31), 0.569_840_3) * (w + 200.0) - 40.0;
+        let y = fall.fract() * (h + len) - len;
+        let color = color_u32(Color::new(r, g, b, 0.10 + 0.22 * near));
+        out.line([x, y], [x - len * SLANT, y + len], 1.0 + 1.2 * near, color);
     }
 }
 
@@ -832,7 +1149,7 @@ mod tests {
         assert_eq!(Ease::parse("quart", "Out"), Ease::Power(4, EaseDir::Out));
         assert_eq!(Ease::parse("sineInOut", ""), Ease::Sine(EaseDir::InOut));
         assert_eq!(Ease::parse("linear", ""), Ease::Linear);
-        for e in [Ease::Linear, Ease::Power(4, EaseDir::Out), Ease::Sine(EaseDir::InOut), Ease::Expo(EaseDir::In)] {
+        for e in [Ease::Linear, Ease::Power(4, EaseDir::Out), Ease::Sine(EaseDir::InOut), Ease::Expo(EaseDir::In), Ease::Circ(EaseDir::Out), Ease::Back(EaseDir::In), Ease::Elastic(EaseDir::Out)] {
             assert!(e.apply(0.0).abs() < 1e-3 && (e.apply(1.0) - 1.0).abs() < 1e-3);
         }
         assert!(Ease::Power(4, EaseDir::Out).apply(0.5) > 0.9);
@@ -881,5 +1198,37 @@ mod tests {
         assert_eq!(s.focus, Focus::Girlfriend);
         s.update(0.016, 1600.0, &conductor, &c, false, false);
         assert_eq!(s.boyfriend.current_anim(), "hey");
+    }
+
+    #[test]
+    fn camera_bop_event_sets_rate_and_strength() {
+        let bop = |j: &str| CameraBop::from_event(&serde_json::from_str(j).unwrap());
+        assert_eq!(bop("{}"), CameraBop::default());
+        let b = bop(r#"{"rate": 2, "offset": 1, "intensity": 1.8}"#);
+        let hits: Vec<i64> = (0..32).filter(|s| b.hits(*s)).collect();
+        assert_eq!((hits, b.intensity), (vec![4, 12, 20, 28], 1.8));
+        assert!((0..32).all(|s| !bop(r#"{"rate": 0}"#).hits(s) && !bop(r#"{"rate": 1, "intensity": 0}"#).hits(s)));
+    }
+
+    #[test]
+    fn suffix_event_changes_dance_and_poses_until_the_restart() {
+        let mut data = CharacterData::builtin("dad").unwrap();
+        for a in ["danceLeft", "danceRight", "danceLeft-alt", "danceRight-alt", "singUP-alt"] {
+            data.animations.push(crate::character::AnimDef { anim: a.into(), ..data.animations[0].clone() });
+        }
+        let mut s = PlayScene::placeholder(&chart(""));
+        s.opponent = Character::placeholder("x", data, false);
+        s.suffix_event(&serde_json::json!({"target": "dad", "suffix": "-alt", "onIdle": true, "onSing": true}));
+        s.opponent.dance();
+        assert!(s.opponent.current_anim().ends_with("-alt"));
+        s.on_event(&GameEvent::OpponentHit { direction: Direction::Up });
+        assert_eq!(s.opponent.current_anim(), "singUP-alt");
+        s.on_event(&GameEvent::OpponentHit { direction: Direction::Left });
+        assert_eq!(s.opponent.current_anim(), "singLEFT", "sem a versão com sufixo, a comum");
+        s.reset();
+        assert!(!s.opponent.current_anim().contains("alt"));
+        s.suffix_event(&serde_json::json!({"target": "dad", "suffix": "-alt"}));
+        s.opponent.dance();
+        assert!(!s.opponent.current_anim().contains("alt"), "outro evento com campos parecidos");
     }
 }

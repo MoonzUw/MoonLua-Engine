@@ -18,7 +18,7 @@ use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle};
 use kira::sound::PlaybackState;
 use kira::{AudioManager, AudioManagerSettings, Decibels, DefaultBackend, Tween};
 use crate::spectrum::{beat_levels, Analyzer, Levels, BARS};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -352,6 +352,12 @@ impl SongAudio {
         }
     }
 
+    /// Toca um som já decodificado (o de uma cutscene), fora do relógio da música.
+    pub fn play_clip(&mut self, data: StaticSoundData) -> Option<StaticSoundHandle> {
+        let t = self.tracks.as_mut()?;
+        t.manager.play(data).map_err(|e| eprintln!("[audio] falha ao tocar a cutscene: {e}")).ok()
+    }
+
     /// Recolhe os efeitos que terminaram de decodificar e toca os pedidos.
     fn poll_sounds(&mut self) {
         let Some(t) = self.tracks.as_mut() else { return };
@@ -389,6 +395,25 @@ impl SongAudio {
         s
     }
 
+    /// Arquivos de voz que [`load_tracks`](Self::load_tracks) vai abrir.
+    fn voice_files(dir: &Path, needs_voices: bool, stems: &Stems, found_own: bool) -> Vec<PathBuf> {
+        let groups = if needs_voices { matching_voices(stems, found_own) } else { Vec::new() };
+        let files = |g: &Vec<(Vec<String>, bool)>| g.iter().filter_map(|(alts, _)| alts.iter().find_map(|f| audio_file(dir, f))).collect::<Vec<_>>();
+        groups.iter().map(files).find(|f| !f.is_empty()).unwrap_or_default()
+    }
+
+    /// Começa a decodificar o que [`load_stems`](Self::load_stems) vai pedir com os mesmos dados.
+    pub fn preload_stems(dir: &Path, needs_voices: bool, stems: &Stems) {
+        let clean = |s: Option<&str>| s.map(str::trim).filter(|v| !v.is_empty() && !v.contains('/')).map(str::to_owned);
+        let (inst, voices) = (clean(stems.inst), clean(stems.voices));
+        let stems = Stems { inst: inst.as_deref(), voices: voices.as_deref(), ..*stems };
+        let own = stems.inst.and_then(|v| audio_file(dir, &format!("Inst-{v}.ogg")));
+        let found_own = own.is_some();
+        let mut wanted: Vec<PathBuf> = own.or_else(|| audio_file(dir, "Inst.ogg")).into_iter().collect();
+        wanted.extend(Self::voice_files(dir, needs_voices, &stems, found_own));
+        crate::preload::want_sounds(&wanted);
+    }
+
     fn load_tracks<'a>(
         dir: &Path,
         needs_voices: bool,
@@ -405,8 +430,11 @@ impl SongAudio {
         let inst_path = own_inst
             .or_else(|| audio_file(dir, "Inst.ogg"))
             .ok_or_else(|| format!("{} não encontrado: usando relógio de fallback", dir.join("Inst.ogg").display()))?;
+        let mut wanted = vec![inst_path.clone()];
+        wanted.extend(Self::voice_files(dir, needs_voices, &stems, found_own));
+        crate::preload::want_sounds(&wanted);
         let inst_data =
-            decode_tolerant(&inst_path).map_err(|e| format!("erro ao decodificar {}: {e}", inst_path.display()))?;
+            crate::preload::sound(&inst_path).map_err(|e| format!("erro ao decodificar {}: {e}", inst_path.display()))?;
 
         let mut voices_data = Vec::new();
         if needs_voices {
@@ -420,7 +448,7 @@ impl SongAudio {
                             warnings.push(format!("sem {}", dir.join(alts.first().map_or("Voices.ogg", String::as_str)).display()));
                             continue;
                         };
-                        match decode_tolerant(&path) {
+                        match crate::preload::sound(&path) {
                             Ok(d) => voices_data.push((d, is_player)),
                             Err(e) => warnings.push(format!("erro ao decodificar {}: {e}", path.display())),
                         }

@@ -476,6 +476,9 @@ impl StoryMenuState {
             match self.current() {
                 Some(w) if !w.is_locked() => {
                     ctx.audio.play(MenuSfx::Confirm);
+                    if let Some(first) = w.playable_songs().first() {
+                        crate::play::prepare(first, Some(self.difficulty.as_str()), &Default::default());
+                    }
                     self.confirming = Some(STORY_CONFIRM_DELAY);
                     if let Some(props) = self.props.get_mut(self.selected) {
                         for p in props.iter_mut().filter(|p| p.has("confirm")) {
@@ -552,7 +555,9 @@ impl StoryMenuState {
         if let Some(props) = self.props.get(self.selected) {
             for (i, p) in props.iter().enumerate() {
                 if let Some(sp) = &p.sprite {
-                    let pos = p.data.offsets + vec2(VIRTUAL_W * 0.25 * i as f32, 0.0);
+                    // `LevelProp` escala sem `updateHitbox`: o quadro encolhe em torno do próprio meio, não do canto.
+                    let shrink = sp.size(1.0) * (1.0 - p.data.scale) / 2.0;
+                    let pos = p.data.offsets + vec2(VIRTUAL_W * 0.25 * i as f32, 0.0) + shrink;
                     sp.draw(out, pos, p.data.scale, 0xFFFF_FFFF);
                 }
             }

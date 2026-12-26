@@ -10,7 +10,7 @@ use moonlua_engine::chart::Chart;
 use moonlua_engine::gfx::{Filter, GfxError, Tex, TexId, TextureStore};
 use moonlua_engine::mods::ModManager;
 use moonlua_engine::play::{load_song_from, load_song_pick, SongPick, SongSource};
-use moonlua_engine::scene::PlayScene;
+use moonlua_engine::scene::{Focus, PlayScene};
 use moonlua_engine::select_adapter::catalog::{self, BuildReport};
 use moonlua_engine::select_adapter::scores::song_pick;
 use moonlua_engine::select_adapter::select_roots;
@@ -212,9 +212,19 @@ fn chosen_character_and_mix_reach_the_gameplay() {
     assert!(store.live.is_empty());
     set_mods(&[("outro", true), ("nenemixes", true)]);
     assert_eq!(Stage::load_with(&mut store, "mainStageErect").data.default_zoom, 0.5);
-    // Cenário do mod sem nenhuma imagem: o padrão, e nada de fundo vazio.
+    // Cenário do mod sem nenhuma imagem: o palco do V-Slice, com os personagens pelos pés, e nada de fundo vazio.
     let st = Stage::load_with(&mut store, "vazioNene");
-    assert!(st.data.layers.iter().all(|l| l.fallback.is_some()));
+    assert_eq!((st.name.as_str(), st.data.feet_positions), ("mainStage", true));
+    assert!(st.loaded_textures() > 0);
+    // Oponente de um pacote que não está instalado: a câmera fica com quem está em cena.
+    let mut chart = s.chart.clone();
+    chart.player2 = Some("ninguem".into());
+    let mut scene = PlayScene::load_with(&mut store, &chart);
+    assert!(!scene.opponent.has_sprite());
+    let seen = scene.focus_point(Focus::Opponent);
+    let mid = (scene.girlfriend.as_ref().unwrap().midpoint() + scene.focus_point(Focus::Player)) / 2.0;
+    assert_eq!(seen, mid);
+    scene.release(&mut store);
 
     // Mod desativado: some o mix e a personagem.
     set_mods(&[("nenemixes", false)]);

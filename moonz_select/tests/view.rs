@@ -12,6 +12,7 @@ fn is_visible(c: &DrawCmd, w: f32, h: f32) -> bool {
     let (x, y, cw, ch) = match c {
         DrawCmd::Rect { r, .. } => (r.x, r.y, r.w, r.h),
         DrawCmd::Sprite { dst, .. } => (dst.x, dst.y, dst.w, dst.h),
+        DrawCmd::Quad { p, .. } => (p[0][0], p[0][1], p[1][0] - p[0][0], p[2][1] - p[0][1]),
         DrawCmd::Text { x, y, .. } => (*x, *y, 1.0, 1.0),
     };
     x < w + 80.0 && y < h + 80.0 && x + cw > -80.0 && y + ch > -80.0
@@ -19,7 +20,7 @@ fn is_visible(c: &DrawCmd, w: f32, h: f32) -> bool {
 
 #[test]
 fn long_list_is_culled_to_a_handful_of_commands() {
-    let mut h = Harness::new(MockVfs::all_present(), 4000);
+    let mut h = Harness::new(MockVfs::all_present(), 12000);
     h.m.start_at_freeplay(CharId(0), 0, &h.scores, &mut h.favs, &mut h.audio, &h.clock);
     h.wait(1.5);
     // Rola ~200 itens.
@@ -27,7 +28,7 @@ fn long_list_is_culled_to_a_handful_of_commands() {
     h.wait(3.0);
     h.held.set(Action::Down, false);
     h.wait(1.0);
-    assert!(h.m.flow.fp.list.len() > 1500);
+    assert!(h.m.flow.fp.list.len() > 1000);
     let list = h.m.build_draw_list();
     assert!(list.len() < 250, "{} comandos para ~2000 cápsulas", list.len());
     assert!(list.cmds().iter().all(|c| is_visible(c, 1280.0, 720.0)), "nada fora da viewport foi emitido");
@@ -35,7 +36,7 @@ fn long_list_is_culled_to_a_handful_of_commands() {
 
 #[test]
 fn capsule_positions_follow_vslice_curve() {
-    let mut h = Harness::new(MockVfs::all_present(), 12);
+    let mut h = Harness::new(MockVfs::all_present(), 60);
     h.m.start_at_freeplay(CharId(0), 0, &h.scores, &mut h.favs, &mut h.audio, &h.clock);
     h.wait(3.0); // jump-in terminou e o lerp assentou
     let list = h.m.build_draw_list();

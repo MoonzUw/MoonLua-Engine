@@ -32,6 +32,9 @@ pub enum Ease {
     QuadInOut,
     QuartInOut,
     BackIn,
+    QuadOut,
+    SineOut,
+    CircInOut,
 }
 
 pub fn ease(e: Ease, t: f32) -> f32 {
@@ -44,6 +47,11 @@ pub fn ease(e: Ease, t: f32) -> f32 {
         Ease::QuintOut => 1.0 - (1.0 - t).powi(5),
         Ease::QuadInOut => if t <= 0.5 { 2.0 * t * t } else { (-2.0 * t + 4.0) * t - 1.0 },
         Ease::QuartInOut => if t <= 0.5 { 8.0 * t.powi(4) } else { 1.0 - 8.0 * (t - 1.0).powi(4) },
+        Ease::QuadOut => t * (2.0 - t),
+        Ease::SineOut => (t * std::f32::consts::FRAC_PI_2).sin(),
+        Ease::CircInOut => {
+            if t <= 0.5 { (1.0 - (1.0 - 4.0 * t * t).max(0.0).sqrt()) * 0.5 } else { ((1.0 - (t * 2.0 - 2.0).powi(2)).max(0.0).sqrt() + 1.0) * 0.5 }
+        }
         Ease::BackIn => t * t * (2.70158 * t - 1.70158),
     }
 }
@@ -68,7 +76,7 @@ mod tests {
 
     #[test]
     fn easing_endpoints() {
-        for e in [Ease::ExpoOut, Ease::QuartOut, Ease::QuintOut, Ease::QuadInOut, Ease::QuartInOut, Ease::BackIn, Ease::ExpoIn] {
+        for e in [Ease::ExpoOut, Ease::QuartOut, Ease::QuintOut, Ease::QuadInOut, Ease::QuartInOut, Ease::BackIn, Ease::ExpoIn, Ease::QuadOut, Ease::SineOut, Ease::CircInOut] {
             assert!(ease(e, 0.0).abs() < 1e-3, "{e:?}");
             assert!((ease(e, 1.0) - 1.0).abs() < 1e-3, "{e:?}");
         }

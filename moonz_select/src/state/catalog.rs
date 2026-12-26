@@ -3,7 +3,7 @@
 //! sempre com fallback (mod → padrão → placeholder). Nada aqui entra em panic.
 
 use crate::assets::AssetBank;
-use crate::engine::Vfs;
+use crate::engine::{RigMark, Vfs};
 use crate::ids::*;
 use crate::state::data::*;
 
@@ -44,6 +44,9 @@ pub mod paths {
 
 /// Diferença máxima (px) entre as células assadas de `slidein` e `idle` para usar o slide-in.
 pub const SLIDEIN_SIZE_TOLERANCE: f32 = 12.0;
+
+/// Rótulos do retrato usados pela view (`<k>Chill`), na ordem do `CharSelectPlayer`.
+pub const PORTRAIT_ANIMS: [&str; 7] = ["idle", "slidein", "slidein idle point", "slideout", "select", "deselect", "deselect loop start"];
 
 pub struct StyleSpec<'a> {
     pub key: &'a str,
@@ -160,6 +163,8 @@ impl CatalogBuilder {
             capsule_unselected: unsel,
             text_color: s.text_color,
             start_delay: s.start_delay,
+            numbers: None,
+            selector: None,
         });
         StyleId(id)
     }
@@ -204,21 +209,36 @@ impl CatalogBuilder {
         let nametag = bank
             .sprite(vfs, &[(&paths::nametag(k), ""), (&paths::nametag(d), "")], [300.0, 80.0])
             .frame;
-        let portrait_idle = bank.anim(vfs, &[(&paths::portrait(k), "idle"), (&paths::portrait(d), "idle")], [400.0, 500.0]);
-        let portrait_select = bank.anim(vfs, &[(&paths::portrait(k), "select"), (&paths::portrait(d), "select")], [400.0, 500.0]);
-        let portrait_deselect = bank.anim(vfs, &[(&paths::portrait(k), "deselect"), (&paths::portrait(d), "deselect")], [400.0, 500.0]);
+        // Do personagem ou, sem retrato nenhum, do `bf`. Atlas do Animate vai por pedaços; Sparrow, por quadros.
+        let own = |name: &str| paths::portrait(name);
+        let portrait_rig = bank.rig(vfs, &own(k), &PORTRAIT_ANIMS, RigMark::None).filter(|r| r.anim("idle").is_some());
+        let drawn = |bank: &mut AssetBank, vfs: &mut dyn Vfs| bank.try_anim(vfs, &[(&own(k), "idle")]).is_some();
+        let portrait_rig = match portrait_rig {
+            None if !drawn(bank, vfs) => bank.rig(vfs, &own(d), &PORTRAIT_ANIMS, RigMark::None).filter(|r| r.anim("idle").is_some()),
+            r => r,
+        };
+        let has_rig = portrait_rig.is_some();
+        let mut portrait = |bank: &mut AssetBank, label: &str| {
+            if has_rig { AnimId::NONE } else { bank.anim(vfs, &[(&own(k), label), (&own(d), label)], [400.0, 500.0]) }
+        };
+        let portrait_idle = portrait(bank, "idle");
+        let portrait_select = portrait(bank, "select");
+        let portrait_deselect = portrait(bank, "deselect");
         // Só o atlas do próprio personagem: o slide-in do `bf` num retrato de outro ficaria errado.
         // O VFS assa cada rótulo numa célula própria, sem a origem da timeline; só dá para
         // trocar `slidein` → `idle` sem salto se as células tiverem o mesmo tamanho (no
         // pacote oficial: bf 787×407 vs 318×405 → não; cai no deslize + fade da view).
-        let portrait_slidein = bank.try_anim(vfs, &[(&paths::portrait(k), "slidein")]).filter(|&a| {
+        let slidein = if has_rig { None } else { bank.try_anim(vfs, &[(&paths::portrait(k), "slidein")]) };
+        let portrait_slidein = slidein.filter(|&a| {
             let full = |id| bank.frames(id).first().map(|f| f.full);
             match (full(a), full(portrait_idle)) {
                 (Some(s), Some(i)) => (s[0] - i[0]).abs() <= SLIDEIN_SIZE_TOLERANCE && (s[1] - i[1]).abs() <= SLIDEIN_SIZE_TOLERANCE,
                 _ => false,
             }
         });
-        let gf = if s.gf_asset.is_empty() {
+        let gf_rig = if s.gf_asset.is_empty() { None } else { bank.rig(vfs, s.gf_asset, &["idle", "confirm", "deselect"], RigMark::None) };
+        let gf_rig = gf_rig.filter(|r| r.anim("idle").is_some());
+        let gf = if s.gf_asset.is_empty() || gf_rig.is_some() {
             None
         } else {
             bank.try_anim(vfs, &[(s.gf_asset, "idle")]).map(|idle| GfAnims {
@@ -229,7 +249,8 @@ impl CatalogBuilder {
         };
         // Rótulo `Idle` no Animate; `AnimateAtlas::find` aceita sem diferenciar maiúsculas.
         let dj_candidates: &[(&str, &str)] = if s.dj_asset.is_empty() { &[] } else { &[(s.dj_asset, "Idle")] };
-        let dj_idle = bank.anim(vfs, dj_candidates, [400.0, 500.0]);
+        let dj_idle = if s.dj_asset.is_empty() { AnimId::NONE } else { bank.anim(vfs, dj_candidates, [400.0, 500.0]) };
+        let icon_white = bank.frames(icon_idle).first().map(|f| f.tex).and_then(|t| bank.white(vfs, t));
 
         let default_style = StyleId(0);
         let mut skins: Vec<SkinDef> = Vec::with_capacity(s.skins.len().max(1));
@@ -238,7 +259,7 @@ impl CatalogBuilder {
         }
         for sk in s.skins {
             let style = if sk.style.is_empty() { default_style } else { self.styles.get(sk.style).map_or(default_style, StyleId) };
-            let portrait = if sk.portrait_suffix.is_empty() {
+            let portrait = if sk.portrait_suffix.is_empty() || has_rig {
                 portrait_idle
             } else {
                 let p = paths::portrait(&format!("{k}{}", sk.portrait_suffix));
@@ -265,6 +286,11 @@ impl CatalogBuilder {
             portrait_slidein,
             gf,
             dj_idle,
+            portrait_rig,
+            gf_rig,
+            dj: None,
+            card: CardDef::default(),
+            icon_white,
             owned_mask: 1u64 << id.0,
             show_unowned: s.show_unowned,
             skins: skins.into_boxed_slice(),
@@ -306,7 +332,7 @@ impl CatalogBuilder {
                     .map_or(PreviewSpec::NONE, |sound| PreviewSpec { sound, start_ms: p.start_ms, end_ms: p.end_ms }),
                 None => PreviewSpec::NONE,
             };
-            entries.push(DiffEntry { variation, diff, stars: e.stars.min(15), bpm: e.bpm, players_mask, preview });
+            entries.push(DiffEntry { variation, diff, stars: e.stars.min(15), bpm: e.bpm, players_mask, preview, album: NO_ALBUM });
         }
         self.cat().songs.push(SongDef {
             id,

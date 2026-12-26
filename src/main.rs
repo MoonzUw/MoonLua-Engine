@@ -13,6 +13,8 @@
 //! Sem chart encontrado, o gameplay roda um chart de demonstração com
 //! relógio de fallback, para testar o scroll logo de cara.
 
+use moonlua_engine::frame_log::{Frame, FrameLog};
+use moonlua_engine::gfx::pacing::Pacer;
 use moonlua_engine::assets;
 use moonlua_engine::gfx::TexTracker;
 use moonlua_engine::mods_menu::ModsState;
@@ -42,6 +44,11 @@ fn window_conf(fullscreen: bool) -> Conf {
         window_height: WINDOWED.1 as i32,
         high_dpi: false,
         fullscreen,
+        platform: miniquad::conf::Platform {
+            // A janela Wayland do miniquad 0.4.11 ainda quebra ao abrir: fica X11 (no Wayland, via XWayland).
+            swap_interval: vsync_off().then_some(0),
+            ..Default::default()
+        },
         ..Default::default()
     }
 }
@@ -77,7 +84,9 @@ impl Menus {
     /// Carrega tudo (e os gráficos do `ctx`) no painter macroquad, devolvendo antes o que `tex` tiver anotado.
     /// Precisa da janela.
     fn load(tex: &mut TexTracker, ctx: &mut MenuContext) -> Option<Self> {
-        moonlua_engine::gfx::mq::with_global(|p| {
+        moonlua_engine::preload::begin("menus", &[]);
+        let scope = moonlua_engine::preload::scope("menus");
+        let menus = moonlua_engine::gfx::mq::with_global(|p| {
             tex.release_all(p);
             tex.track(p, |s| {
                 ctx.load_graphics(s);
@@ -93,7 +102,10 @@ impl Menus {
                     options: OptionsState::load_with(s),
                 }
             })
-        })
+        });
+        drop(scope);
+        moonlua_engine::preload::end();
+        menus
     }
 
     /// Outro conjunto de mods: recarrega tudo, mantendo onde o jogador estava em cada tela.
@@ -108,106 +120,47 @@ impl Menus {
     }
 }
 
-/// Limiar padrão do log de picos (ms).
-const SPIKE_MS: f32 = 40.0;
-/// Liga o log `[frame]`: `1` usa [`SPIKE_MS`]; um número > 1 vira o limiar em ms.
-const FRAME_LOG_ENV: &str = "MOONLUA_FRAME_LOG";
-
-/// Lê [`FRAME_LOG_ENV`]: `None` = log desligado, `Some(limiar)` = ligado.
-fn frame_log_threshold() -> Option<f32> {
-    let v = std::env::var(FRAME_LOG_ENV).ok()?;
-    let v = v.trim();
-    match v {
-        "" | "0" | "false" | "off" => None,
-        "1" | "true" | "on" => Some(SPIKE_MS),
-        _ => match v.parse::<f32>() {
-            Ok(ms) if ms.is_finite() && ms > 1.0 => Some(ms),
-            _ => Some(SPIKE_MS),
-        },
-    }
-}
-/// Tamanho do anel de amostras de frame.
-const FRAME_RING: usize = 600;
-
-/// Tempos de um frame, em ms. `upd` inclui `aud`.
-#[derive(Debug, Clone, Copy, Default)]
-struct FrameSample {
-    total: f32,
-    upd: f32,
-    rend: f32,
-    aud: f32,
-    present: f32,
-    /// Tempo da música; `None` fora do gameplay (frame não entra no log).
-    song_ms: Option<f64>,
+/// `MOONLUA_VSYNC=0`: o jogo não espera a troca de buffers, só o próprio teto de fps ([`Pacer`]).
+fn vsync_off() -> bool {
+    std::env::var("MOONLUA_VSYNC").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"))
 }
 
-/// Medição de frame time do laço principal: anel de 600 frames e
-/// `eprintln!` só com [`FRAME_LOG_ENV`] ligado, nos frames do gameplay acima do limiar.
-struct FrameProbe {
-    ring: Vec<FrameSample>,
-    next: usize,
-    start: Instant,
-    prev_start: Option<Instant>,
-    cur: FrameSample,
-    spikes: u32,
-    /// Amostras válidas no anel (satura em [`FRAME_RING`]).
-    len: usize,
-    /// Frames de gameplay gravados desde o último `reset_song()`.
-    song_frames: usize,
-    /// Maior `total` de gameplay desde o último `reset_song()` (sobrevive ao wrap do anel).
-    song_worst: f32,
-    /// `None` = log desligado (release normal).
-    spike_ms: Option<f32>,
+/// Teto de fps com o vsync desligado (`MOONLUA_FPS_CAP`; padrão 60).
+fn fps_cap() -> f32 {
+    std::env::var("MOONLUA_FPS_CAP").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|h| h.is_finite() && *h > 0.0).unwrap_or(60.0)
 }
 
 fn ms_since(t: Instant) -> f32 {
     t.elapsed().as_secs_f32() * 1000.0
 }
 
+/// Tempos do quadro atual do laço principal; os do gameplay vão para o [`FrameLog`].
+struct FrameProbe {
+    log: FrameLog,
+    start: Instant,
+    cur: Frame,
+    /// O quadro atual é de gameplay.
+    playing: bool,
+    gpu_sync: bool,
+}
+
 impl FrameProbe {
     fn new() -> Self {
-        Self {
-            ring: vec![FrameSample::default(); FRAME_RING],
-            next: 0,
-            start: Instant::now(),
-            prev_start: None,
-            cur: FrameSample::default(),
-            spikes: 0,
-            len: 0,
-            song_frames: 0,
-            song_worst: 0.0,
-            spike_ms: frame_log_threshold(),
-        }
+        let mode = if vsync_off() { format!("sem vsync, teto {:.0} fps", fps_cap()) } else { "vsync".to_owned() };
+        let log = FrameLog::from_env(format!("macroquad (OpenGL, janela X11) | {mode}"));
+        Self { log, start: Instant::now(), cur: Frame::default(), playing: false, gpu_sync: moonlua_engine::frame_log::wants_gpu_sync() }
     }
 
-    /// Início do frame: fecha o anterior (total = início a início).
+    /// Início do quadro: fecha o anterior (total = início a início).
     fn begin(&mut self) {
         let now = Instant::now();
-        if let Some(prev) = self.prev_start {
-            self.cur.total = now.duration_since(prev).as_secs_f32() * 1000.0;
-            if let Some(slot) = self.ring.get_mut(self.next) {
-                *slot = self.cur;
-            }
-            self.next = (self.next + 1) % FRAME_RING;
-            self.len = (self.len + 1).min(FRAME_RING);
-            if self.cur.song_ms.is_some() {
-                self.song_frames = self.song_frames.saturating_add(1);
-                self.song_worst = self.song_worst.max(self.cur.total);
-            }
-            if let (Some(t), Some(lim)) = (self.cur.song_ms, self.spike_ms)
-                && self.cur.total > lim
-            {
-                self.spikes += 1;
-                let c = &self.cur;
-                eprintln!(
-                    "[frame] t={t:.0} ms | total {:.1} | upd {:.1} | rend {:.1} | aud {:.1} | present {:.1}",
-                    c.total, c.upd, c.rend, c.aud, c.present
-                );
-            }
+        if self.playing {
+            self.cur.total = now.duration_since(self.start).as_secs_f32() * 1000.0;
+            self.log.push(self.cur);
         }
-        self.prev_start = Some(now);
         self.start = now;
-        self.cur = FrameSample::default();
+        self.cur = Frame::default();
+        self.playing = false;
     }
 
     /// Tempo de áudio medido pelo `PlayState::step` (`PlayFrame::audio_ms`).
@@ -218,47 +171,39 @@ impl FrameProbe {
     /// Fim da lógica do gameplay (começa o desenho).
     fn end_update(&mut self, song_ms: f64) {
         self.cur.upd = ms_since(self.start);
-        self.cur.song_ms = Some(song_ms);
+        self.cur.song_ms = song_ms;
+        self.playing = true;
     }
 
-    /// Antes de `next_frame().await`.
+    /// Fim do desenho. As trocas de câmera já entregaram quase todos os comandos ao driver (tempo que fica em `rend`); com o
+    /// log ligado, o resto sai aqui, para não aparecer como `present` dentro do `next_frame`.
     fn end_render(&mut self) {
         self.cur.rend = (ms_since(self.start) - self.cur.upd).max(0.0);
-    }
-
-    fn set_present(&mut self, ms: f32) {
-        self.cur.present = ms;
-    }
-
-    /// Resumo da música e zera a contagem (música nova, reinício ou saída).
-    fn end_song(&mut self, why: &str) {
-        if let Some(lim) = self.spike_ms {
-            let worst = self.song_worst.max(self.ring_song_worst());
-            eprintln!(
-                "[frame] {why}: {} picos > {lim} ms (pior da música: {worst:.1} ms)",
-                self.spikes
-            );
+        if !self.log.is_on() || !self.playing {
+            return;
         }
-        self.reset_song();
+        let t = Instant::now();
+        // SAFETY: chamado da thread da janela, com o contexto do macroquad vivo e fora de qualquer outro desenho.
+        unsafe { macroquad::window::get_internal_gl().flush() };
+        self.cur.gl = ms_since(t);
+        if self.gpu_sync {
+            let t = Instant::now();
+            // SAFETY: idem; `glFinish` só espera os comandos já enviados.
+            unsafe { macroquad::miniquad::gl::glFinish() };
+            self.cur.gpu = ms_since(t);
+        }
     }
 
-    /// Pior `total` de gameplay entre as amostras válidas do anel desta música
-    /// (as mais recentes, voltando a partir de `next` com wrap).
-    fn ring_song_worst(&self) -> f32 {
-        let n = self.len.min(self.song_frames).min(FRAME_RING);
-        (1..=n)
-            .filter_map(|k| self.ring.get((self.next + FRAME_RING - k) % FRAME_RING))
-            .filter(|s| s.song_ms.is_some())
-            .map(|s| s.total)
-            .fold(0.0, f32::max)
+    /// Resumo da música e contagem zerada (fim, reinício ou saída).
+    fn end_song(&mut self, why: &str) {
+        self.log.end_song(why);
+        self.playing = false;
     }
 
-    /// Música nova: zera a contagem; o frame do carregamento não entra no log.
+    /// Música nova: o quadro do carregamento não entra no log.
     fn reset_song(&mut self) {
-        self.spikes = 0;
-        self.song_frames = 0;
-        self.song_worst = 0.0;
-        self.cur.song_ms = None;
+        self.log.reset();
+        self.playing = false;
     }
 }
 
@@ -295,6 +240,7 @@ fn gameplay_frame(
     }
 
     // --- desenho ---
+    moonlua_engine::gfx::mq::with_global(|p| state.sync_video(p));
     probe.end_update(frame.song_ms);
     clear_background(CLEAR_COLOR);
     let frame = &*frame;
@@ -313,51 +259,54 @@ fn gameplay_frame(
 /// Duração da transição em degradê entre telas (estilo FNF).
 const FADE_TIME: f32 = 0.45;
 
-/// Ponto de entrada. **Padrão: jogo completo em macroquad** (Title, menu principal, opções, gameplay e
-/// resultados), com ou sem `--features wgpu-backend`. O Select em winit + wgpu (`wgpu_host`) só abre quando é
-/// pedido de forma explícita (`--select` ou `MOONLUA_SELECT=1`, ver `moonlua_engine::startup`), antes de qualquer
-/// janela do macroquad existir; a música escolhida roda neste mesmo executável como jogo macroquad.
-/// `MOONLUA_BACKEND=macroquad` sempre vence e mantém o jogo completo.
+/// Ponto de entrada. A escolha do backend está em `moonlua_engine::startup`: com `--features wgpu-backend` o jogo inteiro abre
+/// em winit + wgpu (`wgpu_host`), antes de qualquer janela do macroquad existir. Sem a feature, com `MOONLUA_BACKEND=macroquad`
+/// ou se o wgpu não abrir, segue aqui no macroquad.
 fn main() {
     moonlua_engine::newgrounds::init();
     let decision = moonlua_engine::startup::decide_from_env();
     if let Some(why) = decision.ignored {
-        eprintln!("[moonlua] Select em wgpu ignorado ({why}); abrindo o jogo completo.");
+        eprintln!("[moonlua] pedido de Select/wgpu ignorado ({why})");
     }
     #[cfg(feature = "wgpu-backend")]
-    if let Some(code) = moonlua_engine::wgpu_host::dispatch() {
+    if let Some(code) = moonlua_engine::wgpu_host::dispatch(decision) {
         moonlua_engine::newgrounds::shutdown();
         std::process::exit(code);
     }
-    #[cfg(not(feature = "wgpu-backend"))]
-    if decision.start == moonlua_engine::startup::Start::Select {
-        eprintln!("[moonlua] Select em wgpu indisponível neste build (compile com --features wgpu-backend); abrindo o jogo completo.");
-    }
+    let mode = if vsync_off() { "sem vsync" } else { "vsync" };
+    eprintln!("[tela] backend: macroquad (OpenGL{}) | apresentação: {mode}", if cfg!(target_os = "linux") { ", janela X11" } else { "" });
     let fullscreen = Settings::load().fullscreen;
     macroquad::Window::from_config(window_conf(fullscreen), game(WindowMode::new(fullscreen)));
     moonlua_engine::newgrounds::shutdown();
 }
 
+/// Abre o Select, ou retoma o que ficou carregado durante a música.
+fn open_select(select: &mut Option<SelectScreen>, save: &SaveData, volume: f32, resume: Option<Resume>) {
+    match select {
+        Some(sel) if resume.is_some() => sel.resume(save),
+        _ => *select = Some(SelectScreen::open(save, volume, resume)),
+    }
+}
+
 async fn game(mut window: WindowMode) {
-    // Caminhos da linha de comando ficam absolutos antes de trocar de pasta.
-    // `--select` só vale para o host wgpu; aqui nunca é uma pasta de música.
-    let args: Vec<String> = moonlua_engine::startup::game_args(std::env::args().skip(1))
-        .into_iter()
-        .map(|a| match Path::new(&a).exists().then(|| std::path::absolute(&a).ok()).flatten() {
-            Some(abs) => abs.to_string_lossy().into_owned(),
-            None => a,
-        })
-        .collect();
+    // Lidos antes de trocar de pasta: os caminhos ficam absolutos.
+    let args = moonlua_engine::startup::song_args();
     assets::init_base_dir();
 
     let mut settings = Settings::load();
     let mut save = SaveData::load();
+    let opened = Instant::now();
+    // As imagens dos menus decodificam enquanto a música do título é lida.
+    moonlua_engine::preload::begin("menus", &[]);
     let mut ctx = MenuContext::load_audio();
     let mut menu_textures = TexTracker::default();
     let Some(mut menus) = Menus::load(&mut menu_textures, &mut ctx) else {
         eprintln!("[main] painter macroquad indisponível; encerrando");
         return;
     };
+    if moonlua_engine::frame_log::wanted() {
+        eprintln!("[frame] menus carregados em {:.0} ms", ms_since(opened));
+    }
     // Letras do HUD geradas já no primeiro frame (sem upload da fonte no gameplay).
     render::warm_hud_glyphs();
     // Character Select + Freeplay do V-Slice: carregado ao entrar, descarregado ao sair.
@@ -378,6 +327,7 @@ async fn game(mut window: WindowMode) {
     let mut show_debug = false;
     let mut fade = FADE_TIME;
     let mut probe = FrameProbe::new();
+    let mut pacer = vsync_off().then(|| Pacer::new(fps_cap()));
     // Saída do `PlayState::step`, reaproveitada entre frames.
     let mut play_frame = PlayFrame::default();
 
@@ -400,7 +350,7 @@ async fn game(mut window: WindowMode) {
             let first = run.current_song().map(Path::to_path_buf).unwrap_or_default();
             let d = run.difficulty;
             probe.reset_song();
-            play = Some(PlayState::new(load_song_from(&first, Some(d.as_str())), Some(d), &settings));
+            play = Some(PlayState::new(load_song_from(&first, Some(d.as_str())), Some(d), &settings).with_story_videos());
             story = Some(run);
             Screen::Gameplay
         }
@@ -452,7 +402,7 @@ async fn game(mut window: WindowMode) {
                             let d = run.difficulty;
                             drop(play.take()); // libera o áudio antes de carregar a próxima
                             probe.reset_song();
-                            play = Some(PlayState::new(load_song_from(&next, Some(d.as_str())), Some(d), &settings));
+                            play = Some(PlayState::new(load_song_from(&next, Some(d.as_str())), Some(d), &settings).with_story_videos());
                             fade = FADE_TIME;
                         } else {
                             let new_week_record = save.submit_week(&run.week_id, run.difficulty, run.score);
@@ -508,7 +458,7 @@ async fn game(mut window: WindowMode) {
                         screen = Screen::StoryMenu;
                     } else if !legacy_freeplay {
                         ctx.audio.start_music();
-                        select = Some(SelectScreen::open(&save, settings.volume_linear(), select_resume.take()));
+                        open_select(&mut select, &save, settings.volume_linear(), select_resume.take());
                         screen = Screen::Select;
                     } else {
                         menus.freeplay.on_enter(&mut ctx);
@@ -602,9 +552,15 @@ async fn game(mut window: WindowMode) {
                 results = None;
             }
             if changed && matches!(screen, Screen::Select) {
-                if let Some(sel) = select.take() {
-                    // Só uma partida iniciada pelo Select retoma o Freeplay depois.
-                    select_resume = matches!(transition, Transition::StartSong { .. }).then(|| sel.last_choice()).flatten();
+                if matches!(transition, Transition::StartSong { .. }) {
+                    // A tela fica carregada durante a música: a volta ao Freeplay é na hora.
+                    if let Some(sel) = select.as_mut() {
+                        select_resume = sel.last_choice();
+                        sel.suspend();
+                        ctx.audio.restore_music(0.0);
+                    }
+                } else if let Some(sel) = select.take() {
+                    select_resume = None;
                     sel.close(&mut ctx);
                 }
             }
@@ -614,6 +570,9 @@ async fn game(mut window: WindowMode) {
                     menus.reload(&mut menu_textures, &mut ctx);
                     // Os índices de personagem são do catálogo antigo.
                     select_resume = None;
+                    if let Some(old) = select.take() {
+                        old.close(&mut ctx);
+                    }
                 }
             }
             match transition {
@@ -630,7 +589,7 @@ async fn game(mut window: WindowMode) {
                 Transition::Freeplay if host_child => break,
                 Transition::Freeplay if !legacy_freeplay => {
                     ctx.audio.start_music();
-                    select = Some(SelectScreen::open(&save, settings.volume_linear(), select_resume.take()));
+                    open_select(&mut select, &save, settings.volume_linear(), select_resume.take());
                     screen = Screen::Select;
                 }
                 Transition::Freeplay => {
@@ -677,7 +636,7 @@ async fn game(mut window: WindowMode) {
                     if let Some(run) = StoryRun::new(week_id, songs, difficulty) {
                         ctx.audio.pause_music();
                         let first = run.current_song().map(Path::to_path_buf).unwrap_or_default();
-                        play = Some(PlayState::new(load_song_from(&first, Some(difficulty.as_str())), Some(difficulty), &settings));
+                        play = Some(PlayState::new(load_song_from(&first, Some(difficulty.as_str())), Some(difficulty), &settings).with_story_videos());
                         story = Some(run);
                         screen = Screen::Gameplay;
                     }
@@ -698,6 +657,11 @@ async fn game(mut window: WindowMode) {
         probe.end_render();
         let present = Instant::now();
         next_frame().await;
-        probe.set_present(ms_since(present));
+        probe.cur.present = ms_since(present);
+        if let Some(p) = pacer.as_mut() {
+            let t = Instant::now();
+            p.wait();
+            probe.cur.pace = ms_since(t);
+        }
     }
 }

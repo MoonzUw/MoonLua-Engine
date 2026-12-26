@@ -593,9 +593,7 @@ pub fn try_load_sheet_2d(
 
 /// Lê uma imagem do disco para `Texture2D` (filtro linear). Precisa da janela.
 pub fn load_texture_file(path: &Path) -> Result<Texture2D, SparrowError> {
-    let bytes = std::fs::read(path).map_err(|source| SparrowError::Io { path: path.to_path_buf(), source })?;
-    let image = Image::from_file_with_format(&bytes, None)
-        .map_err(|e| SparrowError::Image { path: path.to_path_buf(), msg: e.to_string() })?;
+    let image = crate::preload::image(path).map_err(|msg| SparrowError::Image { path: path.to_path_buf(), msg })?;
     let texture = Texture2D::from_image(&image);
     texture.set_filter(FilterMode::Linear);
     Ok(texture)

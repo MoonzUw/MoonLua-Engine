@@ -17,7 +17,7 @@
 #![forbid(unsafe_code)]
 
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, FontId, Frame, Layout, Margin, RichText, Sense, Stroke, TextStyle, Vec2,
+    self, Align, Color32, CornerRadius, FontId, Frame, Layout, Margin, RichText, Sense, Stroke, TextStyle, Vec2, pos2, vec2,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -40,41 +40,24 @@ mod engine_dl;
 mod funkin_assets;
 mod ready;
 mod installer;
+mod look;
+mod night;
 mod package;
 
 use funkin_assets::Fetch;
 use i18n::Lang;
 
+use look::{AMBER, DEEP, GREEN, LINE, MOON, MOON_HI, MUTED, NIGHT, RED, TEXT, bold, caption, card, moon_button, muted, pill, quiet_button, small};
 use ready::Ready;
 
 use installer::{Lv, Msg, Outcome, Request, StepState, Target};
 
-/// Official MoonLua Engine logo (embedded; decoded with `eframe::icon_data`, no new dependency).
-const LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
-
-// ───────────────────────────── paleta ─────────────────────────────
-
-const BG: Color32 = Color32::from_rgb(0x07, 0x06, 0x0d); // fundo profundo
-const SURFACE: Color32 = Color32::from_rgb(0x0e, 0x0c, 0x18); // barras
-const CARD: Color32 = Color32::from_rgb(0x15, 0x13, 0x22); // cards
-const CARD_HI: Color32 = Color32::from_rgb(0x1d, 0x19, 0x31); // card selecionado / hover
-const BORDER: Color32 = Color32::from_rgb(0x2b, 0x26, 0x44);
-const TEXT: Color32 = Color32::from_rgb(0xec, 0xea, 0xf8);
-const MUTED: Color32 = Color32::from_rgb(0x8d, 0x88, 0xa8);
-const PURPLE: Color32 = Color32::from_rgb(0xa8, 0x55, 0xf7);
-const CYAN: Color32 = Color32::from_rgb(0x22, 0xd3, 0xee);
-const GREEN: Color32 = Color32::from_rgb(0x4a, 0xde, 0x80);
-const AMBER: Color32 = Color32::from_rgb(0xfb, 0xbf, 0x24);
-const RED: Color32 = Color32::from_rgb(0xf8, 0x71, 0x71);
-
 const LOG_CAP: usize = 4000;
 const LOG_FILE: &str = "moonlua-launcher.log";
-/// Jogo completo (macroquad): comando do botão PLAY (e do modo `macroquad`). Abre Title, menu principal,
-/// opções, gameplay e resultados, sem passar pelo Select em wgpu.
+/// Jogo no macroquad: o modo `macroquad` e o que resta quando não há um alvo com `wgpu-backend`.
 const DEFAULT_COMMAND: &str = "cargo run --release";
-/// Backend wgpu no binário principal, **só** para o botão dedicado do Character Select:
-/// `moonlua-engine --features wgpu-backend` com `MOONLUA_SELECT=1` abre o Select em winit + wgpu e, ao escolher
-/// uma música, roda o jogo normal (o mesmo executável) e volta ao Select.
+/// Jogo em winit + wgpu: o que o JOGAR roda. A engine volta sozinha ao
+/// macroquad se a janela ou a GPU não abrirem.
 const WGPU_COMMAND: &str = "cargo run --release --features wgpu-backend";
 /// Comando antigo (exemplo separado), migrado para `WGPU_COMMAND`.
 const OLD_WGPU_EXAMPLE: &str = "--example moonlua_wgpu";
@@ -84,14 +67,14 @@ const OLD_WGPU_EXAMPLE: &str = "--example moonlua_wgpu";
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[serde(rename_all = "lowercase")]
 enum Mode {
-    /// Select em wgpu com fallback automático (padrão).
+    /// wgpu, com a API gráfica escolhida pela engine (padrão).
     #[default]
     Auto,
     /// `WGPU_BACKEND=vulkan`.
     Vulkan,
     /// `WGPU_BACKEND=vulkan,gl`.
     Fallback,
-    /// Sem Select em wgpu: só o jogo completo (macroquad).
+    /// Sem wgpu: OpenGL do macroquad.
     Macroquad,
 }
 
@@ -106,12 +89,20 @@ impl Mode {
             Mode::Macroquad => "macroquad",
         }
     }
+    fn name(self, l: Lang) -> &'static str {
+        match self {
+            Mode::Auto => ts!(l, "Automatic", "Automático", "Automático"),
+            Mode::Vulkan => ts!(l, "Vulkan only", "Só Vulkan", "Solo Vulkan"),
+            Mode::Fallback => ts!(l, "Vulkan or OpenGL", "Vulkan ou OpenGL", "Vulkan u OpenGL"),
+            Mode::Macroquad => ts!(l, "Compatibility", "Compatibilidade", "Compatibilidad"),
+        }
+    }
     fn desc(self, l: Lang) -> &'static str {
         match self {
-            Mode::Auto => ts!(l, "Character Select (wgpu): Vulkan, Metal, DX12 and GL, in that order. Only affects the dedicated Select button.", "Character Select (wgpu): Vulkan, Metal, DX12 e GL nessa ordem. Só afeta o botão dedicado do Select.", "Character Select (wgpu): Vulkan, Metal, DX12 y GL en ese orden. Solo afecta al botón dedicado del Select."),
-            Mode::Vulkan => ts!(l, "Select with WGPU_BACKEND=vulkan, no fallback. Only affects the dedicated Select button.", "Select com WGPU_BACKEND=vulkan, sem fallback. Só afeta o botão dedicado do Select.", "Select con WGPU_BACKEND=vulkan, sin fallback. Solo afecta al botón dedicado del Select."),
-            Mode::Fallback => ts!(l, "Select with WGPU_BACKEND=vulkan,gl (Vulkan, then OpenGL). Only affects the dedicated Select button.", "Select com WGPU_BACKEND=vulkan,gl (Vulkan, depois OpenGL). Só afeta o botão dedicado do Select.", "Select con WGPU_BACKEND=vulkan,gl (Vulkan, luego OpenGL). Solo afecta al botón dedicado del Select."),
-            Mode::Macroquad => ts!(l, "No wgpu Select (its button is disabled). PLAY always opens the full game; never sends WGPU_*; the safest for old GPUs.", "Sem Select em wgpu (o botão dele fica desativado). O JOGAR sempre abre o jogo completo; nunca envia WGPU_*; o mais seguro para GPUs antigas.", "Sin Select en wgpu (su botón queda desactivado). JUGAR siempre abre el juego completo; nunca envía WGPU_*; el más seguro para GPUs antiguas."),
+            Mode::Auto => ts!(l, "Tries Vulkan, Metal, DirectX 12 and OpenGL, in that order.", "Tenta Vulkan, Metal, DirectX 12 e OpenGL, nessa ordem.", "Prueba Vulkan, Metal, DirectX 12 y OpenGL, en ese orden."),
+            Mode::Vulkan => ts!(l, "Does not try any other graphics API.", "Não tenta nenhuma outra API gráfica.", "No prueba ninguna otra API gráfica."),
+            Mode::Fallback => ts!(l, "OpenGL only comes in if Vulkan fails.", "O OpenGL só entra se o Vulkan falhar.", "OpenGL solo entra si Vulkan falla."),
+            Mode::Macroquad => ts!(l, "Old macroquad window, for GPUs where the others do not open.", "Janela antiga do macroquad, para GPUs em que as outras não abrem.", "Ventana antigua de macroquad, para GPUs donde las otras no abren."),
         }
     }
     fn uses_wgpu(self) -> bool {
@@ -129,7 +120,7 @@ impl Mode {
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[serde(rename_all = "lowercase")]
 enum Present {
-    /// Não define `WGPU_PRESENT` (a engine usa fifo).
+    /// Não define `WGPU_PRESENT`: a engine usa mailbox em janela Wayland e fifo no resto.
     #[default]
     Default,
     Fifo,
@@ -142,10 +133,10 @@ impl Present {
 
     fn label(self, l: Lang) -> &'static str {
         match self {
-            Present::Default => ts!(l, "default (fifo)", "padrão (fifo)", "predeterminado (fifo)"),
-            Present::Fifo => "fifo",
-            Present::Mailbox => "mailbox",
-            Present::Immediate => "immediate",
+            Present::Default => ts!(l, "Automatic", "Automático", "Automático"),
+            Present::Fifo => "Fifo",
+            Present::Mailbox => "Mailbox",
+            Present::Immediate => "Immediate",
         }
     }
     fn env(self) -> Option<&'static str> {
@@ -171,9 +162,9 @@ struct Config {
     require_assets: bool,
     /// Raiz do projeto da engine (onde está o `Cargo.toml` dela). Relativo ao diretório atual.
     project_dir: String,
-    /// Comando do botão dedicado do Character Select em wgpu (modos auto / vulkan / fallback).
+    /// Comando do JOGAR nos modos auto / vulkan / fallback.
     wgpu_command: String,
-    /// Comando do PLAY: o jogo completo em macroquad (também o do modo macroquad).
+    /// Comando do JOGAR no modo macroquad, ou se o comando do wgpu não servir.
     macroquad_command: String,
     /// `MOONLUA_GAME_BIN`: jogo que o runner wgpu inicia (vazio = não define; relativo = dentro de `project_dir`).
     game_bin: String,
@@ -230,57 +221,45 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Comando de cada execução: `select = false` é o PLAY (jogo completo, macroquad); `select = true` é o
-    /// botão do Character Select em wgpu.
-    fn command_for(&self, select: bool) -> &str {
-        if select { &self.wgpu_command } else { &self.macroquad_command }
+    /// Comando que o JOGAR roda.
+    fn command(&self) -> &str {
+        if self.target_uses_wgpu() { &self.wgpu_command } else { &self.macroquad_command }
     }
 
-    /// O Select em wgpu está disponível: modo wgpu **e** alvo compilado com `wgpu-backend`
-    /// (o jogo padrão, `cargo run --release`, é macroquad e ignora `WGPU_*` / `MOONLUA_SELECT`).
+    /// O jogo abre em wgpu: modo wgpu **e** alvo compilado com `wgpu-backend`.
     fn target_uses_wgpu(&self) -> bool {
         if !self.mode.uses_wgpu() {
             return false;
         }
-        // `cargo run`: só se compilado com `wgpu-backend`. Executável instalado: o instalador já o compilou
-        // com o backend (ou caiu para macroquad, que ignora as variáveis), então elas sempre vão.
-        let cmd = self.command_for(true);
-        match split_args(cmd).first().map(|p| Path::new(p).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()) {
-            Some(prog) if prog.eq_ignore_ascii_case("cargo") => cmd.contains("wgpu-backend"),
-            Some(_) => true,
+        let is_cargo = |cmd: &str| {
+            let prog = split_args(cmd).first().and_then(|p| Path::new(p).file_stem().map(|s| s.to_string_lossy().into_owned()));
+            prog.map(|p| p.eq_ignore_ascii_case("cargo"))
+        };
+        match is_cargo(&self.wgpu_command) {
+            // Jogo instalado sem o alvo wgpu: o `cargo` do comando padrão não tem projeto para compilar ali.
+            Some(true) => self.wgpu_command.contains("wgpu-backend") && is_cargo(&self.macroquad_command) != Some(false),
+            // Executável instalado: o instalador já o compilou com o backend.
+            Some(false) => true,
             None => false,
         }
     }
 
-    /// Variáveis de ambiente do filho: `Some` define, `None` remove (herdaria do launcher).
-    ///
-    /// * PLAY (`select = false`): jogo completo. Nunca envia `WGPU_*`, `MOONLUA_FONT`, `MOONLUA_SELECT` etc. e
-    ///   fixa `MOONLUA_BACKEND=macroquad` (vale mesmo para um executável antigo que abria o Select sozinho);
-    /// * Select (`select = true`): só se o alvo usa `wgpu-backend`; envia `MOONLUA_SELECT=1` e as variáveis
-    ///   `WGPU_*` / `MOONLUA_FONT`, e nunca `MOONLUA_BACKEND=macroquad` (que vence o pedido de Select).
-    fn env(&self, select: bool) -> Vec<(&'static str, Option<String>)> {
-        let mut v: Vec<(&'static str, Option<String>)> = vec![("CARGO_TERM_COLOR", Some("never".to_owned()))];
-        if select && self.target_uses_wgpu() {
-            v.push(("WGPU_BACKEND", self.mode.backend_env().map(str::to_owned)));
-            v.push(("WGPU_PRESENT", self.present.env().map(str::to_owned)));
-            let font = self.font.trim();
-            v.push(("MOONLUA_FONT", (!font.is_empty()).then(|| font.to_owned())));
-            v.push(("MOONLUA_REQUIRE_ASSETS", self.require_assets.then(|| "1".to_owned())));
-            let game = self.game_bin.trim();
-            v.push(("MOONLUA_GAME_BIN", (!game.is_empty()).then(|| game.to_owned())));
-            v.push(("MOONLUA_SELECT", Some("1".to_owned())));
-            v.push(("MOONLUA_BACKEND", None));
-        } else {
-            v.push(("WGPU_BACKEND", None));
-            v.push(("WGPU_PRESENT", None));
-            v.push(("MOONLUA_FONT", None));
-            v.push(("MOONLUA_REQUIRE_ASSETS", None));
-            v.push(("MOONLUA_GAME_BIN", None));
-            v.push(("MOONLUA_SELECT", None));
-            // O mesmo executável (build com `wgpu-backend`) abre o jogo completo, nunca o host wgpu.
-            v.push(("MOONLUA_BACKEND", Some("macroquad".to_owned())));
-        }
-        v
+    /// Variáveis de ambiente do filho: `Some` define, `None` remove (herdaria do launcher). Com o alvo em wgpu vão as escolhas
+    /// de vídeo; sem ele, só `MOONLUA_BACKEND=macroquad`.
+    fn env(&self) -> Vec<(&'static str, Option<String>)> {
+        let wgpu = self.target_uses_wgpu();
+        let text = |s: &str| Some(s.trim().to_owned()).filter(|s| wgpu && !s.is_empty());
+        let flag = |on: bool| (wgpu && on).then(|| "1".to_owned());
+        vec![
+            ("CARGO_TERM_COLOR", Some("never".to_owned())),
+            ("WGPU_BACKEND", self.mode.backend_env().and_then(text)),
+            ("WGPU_PRESENT", self.present.env().and_then(text)),
+            ("MOONLUA_FONT", text(&self.font)),
+            ("MOONLUA_REQUIRE_ASSETS", flag(self.require_assets)),
+            ("MOONLUA_GAME_BIN", text(&self.game_bin)),
+            ("MOONLUA_SELECT", None),
+            ("MOONLUA_BACKEND", (!wgpu).then(|| "macroquad".to_owned())),
+        ]
     }
 
     /// Migra comandos de versões anteriores; devolve se mudou algo:
@@ -302,10 +281,10 @@ impl Config {
         changed
     }
 
-    /// Texto exibido no log/preview: `VAR=valor ... comando` (PLAY ou Select).
-    fn command_line(&self, select: bool) -> String {
+    /// Texto exibido no log/preview: `VAR=valor ... comando` do JOGAR.
+    fn command_line(&self) -> String {
         let mut s = String::new();
-        for (k, v) in self.env(select) {
+        for (k, v) in self.env() {
             if k == "CARGO_TERM_COLOR" {
                 continue;
             }
@@ -313,7 +292,7 @@ impl Config {
                 s.push_str(&format!("{k}={v} "));
             }
         }
-        s.push_str(self.command_for(select && self.target_uses_wgpu()).trim());
+        s.push_str(self.command().trim());
         s
     }
 }
@@ -348,7 +327,7 @@ fn load_config(path: &Path) -> (Config, Option<String>) {
 
 fn save_config(path: &Path, cfg: &Config) -> Result<(), String> {
     let text = toml::to_string_pretty(cfg).map_err(|e| tr!(cfg.language, "serialize: {e}", "serializar: {e}", "serializar: {e}"))?;
-    let head = ts!(cfg.language, "# MoonLua Launcher — generated by the launcher. PLAY opens the full game (macroquad_command). Modes auto | vulkan | fallback | macroquad choose the backend of the dedicated wgpu Select button (wgpu_command); macroquad disables it.", "# MoonLua Launcher — gerado pelo launcher. JOGAR abre o jogo completo (macroquad_command). Os modos auto | vulkan | fallback | macroquad escolhem o backend do botão dedicado do Select em wgpu (wgpu_command); macroquad o desativa.", "# MoonLua Launcher — generado por el launcher. JUGAR abre el juego completo (macroquad_command). Los modos auto | vulkan | fallback | macroquad eligen el backend del botón dedicado del Select en wgpu (wgpu_command); macroquad lo desactiva.");
+    let head = ts!(cfg.language, "# MoonLua Launcher: generated by the launcher. mode = auto | vulkan | fallback opens the game in wgpu (wgpu_command); macroquad uses macroquad_command.", "# MoonLua Launcher: gerado pelo launcher. mode = auto | vulkan | fallback abre o jogo em wgpu (wgpu_command); macroquad usa macroquad_command.", "# MoonLua Launcher: generado por el launcher. mode = auto | vulkan | fallback abre el juego en wgpu (wgpu_command); macroquad usa macroquad_command.");
     let body = format!("{head}\n{text}");
     std::fs::write(path, body).map_err(|e| tr!(cfg.language, "write {}: {e}", "gravar {}: {e}", "escribir {}: {e}", path.display()))
 }
@@ -386,7 +365,6 @@ struct Probe {
     vulkan_tool: bool,
     pci: Vec<String>,
     gl_renderer: Option<String>,
-    session: String,
 }
 
 fn run_capture(cmd: &str, args: &[&str]) -> Option<String> {
@@ -395,7 +373,7 @@ fn run_capture(cmd: &str, args: &[&str]) -> Option<String> {
 }
 
 fn probe_gpu() -> Probe {
-    let mut p = Probe { session: std::env::var("XDG_SESSION_TYPE").unwrap_or_default(), ..Probe::default() };
+    let mut p = Probe::default();
     if let Some(t) = run_capture("vulkaninfo", &["--summary"]) {
         p.vulkan_tool = true;
         for l in t.lines() {
@@ -613,11 +591,24 @@ fn opener(path: &Path) -> Command {
     }
 }
 
+impl Kind {
+    fn color(self) -> Color32 {
+        match self {
+            Kind::Cmd => MOON_HI,
+            Kind::Out => TEXT,
+            Kind::Warn => AMBER,
+            Kind::Err => RED,
+            Kind::Sys => MOON,
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct Runtime {
     backend: String,
     adapter: String,
-    note: String,
+    /// Modo de apresentação que valeu (`Mailbox`, `Fifo`, `vsync`…).
+    present: String,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -639,7 +630,7 @@ impl Level {
     fn color(self) -> Color32 {
         match self {
             Level::Ok => GREEN,
-            Level::Info => CYAN,
+            Level::Info => MOON_HI,
             Level::Warn => AMBER,
             Level::Bad => RED,
         }
@@ -671,8 +662,9 @@ struct App {
     /// Confirmação explícita (só vale para a próxima instalação) para instalar dentro da pasta do projeto.
     inst_allow_inside: bool,
     inst_last: Option<Outcome>,
-    logo: Option<(egui::TextureHandle, Vec2)>,
     icon: Option<(egui::TextureHandle, Vec2)>,
+    /// O console aparece inteiro; recolhido, o rodapé mostra só a última linha.
+    console_open: bool,
     /// O jogo em `ready_dir` está pronto para abrir. Conferido ao abrir, ao trocar de pasta e depois de instalar.
     ready: Ready,
     ready_dir: PathBuf,
@@ -680,7 +672,7 @@ struct App {
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, cfg_path: PathBuf) -> Self {
-        apply_theme(&cc.egui_ctx);
+        look::install(&cc.egui_ctx);
         let (tx, rx) = mpsc::channel();
         let (mut cfg, err) = load_config(&cfg_path);
         let migrated = cfg.migrate();
@@ -706,7 +698,7 @@ impl App {
             cfg_path,
             notice: err.map(|e| (Level::Warn, e)).or_else(|| {
                 migrated.then(|| {
-                    (Level::Info, ts!(lang0, "Select (wgpu) command updated to the main binary (cargo run --release --features wgpu-backend). PLAY keeps opening the full game with cargo run --release. Click Save Config to write it.", "Comando do Select (wgpu) atualizado para o binário principal (cargo run --release --features wgpu-backend). O JOGAR segue abrindo o jogo completo com cargo run --release. Clique em Salvar Config para gravar.", "Comando del Select (wgpu) actualizado al binario principal (cargo run --release --features wgpu-backend). JUGAR sigue abriendo el juego completo con cargo run --release. Haz clic en Guardar config para guardarlo.").to_owned())
+                    (Level::Info, ts!(lang0, "The game command was updated to the current one. Save to keep it.", "O comando do jogo foi atualizado para o atual. Salve para manter.", "El comando del juego se actualizó al actual. Guarda para conservarlo.").to_owned())
                 })
             }),
             page: Page::Home,
@@ -727,7 +719,7 @@ impl App {
             inst_confirm: false,
             inst_allow_inside: false,
             inst_last: None,
-            logo: load_tex(&cc.egui_ctx, "moonlua-logo", LOGO_PNG),
+            console_open: false,
             icon: load_tex(&cc.egui_ctx, "moonlua-icon", installer::ICON_PNG),
         };
         app.refresh_assets();
@@ -771,15 +763,26 @@ impl App {
         self.log.push_back((kind, text));
     }
 
-    /// Extrai backend/adaptador escolhidos pela engine e erros de superfície do log.
+    /// Extrai do log o vídeo que valeu e os erros de superfície.
     fn inspect_line(&mut self, text: &str) {
         if let Some(rest) = text.split("[wgpu] backend escolhido:").nth(1) {
             let mut it = rest.split(" | ").map(str::trim);
-            self.runtime = Some(Runtime {
-                backend: it.next().unwrap_or_default().to_owned(),
-                adapter: it.next().unwrap_or_default().to_owned(),
-                note: it.next().unwrap_or_default().to_owned(),
-            });
+            let backend = it.next().unwrap_or_default().to_owned();
+            // `NVIDIA GeForce GTX 970 (Vulkan, DiscreteGpu)`: o último parêntese repete o backend.
+            let adapter = it.next().map(|a| a.rsplit_once(" (").map_or(a, |(name, _)| name)).unwrap_or_default().to_owned();
+            self.runtime = Some(Runtime { backend, adapter, present: String::new() });
+            // Uma das tentativas pode ter falhado antes, mas a janela abriu.
+            self.surface_error = None;
+        }
+        if text.contains("[tela] backend:") {
+            let rt = self.runtime.get_or_insert_default();
+            if text.contains("backend: macroquad") {
+                *rt = Runtime { backend: "OpenGL (macroquad)".to_owned(), ..Runtime::default() };
+            }
+            if let Some(present) = text.split("apresentação:").nth(1) {
+                rt.present = present.split('(').next().unwrap_or_default().trim().to_owned();
+            }
+            return;
         }
         let l = text.to_lowercase();
         let surface_problem = l.contains("nenhum backend funcionou")
@@ -808,6 +811,10 @@ impl App {
                     ctx.request_repaint();
                 }
                 Ev::Exit(result) => {
+                    // Terminou mal sem ninguém pedir: o motivo está no console.
+                    if !exited_well(&result) && !self.stop_requested {
+                        self.console_open = true;
+                    }
                     self.push_log(Kind::Sys, tr!(self.cfg.language, "── process finished: {result}", "── processo terminou: {result}", "── el proceso terminó: {result}"));
                     self.child = None;
                     self.stop_requested = false;
@@ -863,17 +870,12 @@ impl App {
         }
     }
 
-    /// `select = false`: PLAY (jogo completo). `select = true`: Character Select em wgpu (botão dedicado).
-    fn play(&mut self, ctx: &egui::Context, select: bool) {
+    fn play(&mut self, ctx: &egui::Context) {
         if self.running() {
             return;
         }
         if self.installing() {
             self.notice = Some((Level::Warn, ts!(self.cfg.language, "Installation in progress: wait for it to finish (or cancel) before playing.", "Instalação em andamento: espere terminar (ou cancele) antes de jogar.", "Instalación en curso: espera a que termine (o cancela) antes de jugar.").to_owned()));
-            return;
-        }
-        if select && !self.cfg.target_uses_wgpu() {
-            self.notice = Some((Level::Warn, ts!(self.cfg.language, "The wgpu Select needs a wgpu mode (auto / vulkan / fallback) and a command with --features wgpu-backend (or the installed binary). PLAY opens the full game.", "O Select em wgpu precisa de um modo wgpu (auto / vulkan / fallback) e de um comando com --features wgpu-backend (ou do binário instalado). O JOGAR abre o jogo completo.", "El Select en wgpu necesita un modo wgpu (auto / vulkan / fallback) y un comando con --features wgpu-backend (o el binario instalado). JUGAR abre el juego completo.").to_owned()));
             return;
         }
         self.refresh_assets();
@@ -883,9 +885,9 @@ impl App {
             return;
         }
         let dir = self.project_path();
-        let line = self.cfg.command_line(select);
-        let args = split_args(self.cfg.command_for(select));
-        let run_mode = if select { self.cfg.mode } else { Mode::Macroquad };
+        let line = self.cfg.command_line();
+        let args = split_args(self.cfg.command());
+        let run_mode = if self.cfg.target_uses_wgpu() { self.cfg.mode } else { Mode::Macroquad };
         self.log.clear();
         self.runtime = None;
         self.surface_error = None;
@@ -902,7 +904,7 @@ impl App {
         cmd.args(rest).current_dir(&dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(unix)]
         cmd.process_group(0);
-        for (k, v) in self.cfg.env(select) {
+        for (k, v) in self.cfg.env() {
             match v {
                 Some(v) => {
                     let v = if k == "MOONLUA_GAME_BIN" { resolve_program(&dir, &v) } else { v };
@@ -1062,6 +1064,7 @@ impl App {
     }
 
     fn start_request(&mut self, req: Request, ctx: &egui::Context) {
+        self.console_open = true;
         // Acrescenta ao moonlua-launcher.log (o jogo, ao iniciar, recria o arquivo).
         self.log_file = OpenOptions::new().create(true).append(true).open(self.log_path()).ok();
         self.inst_steps = vec![StepState::Pending; installer::STEP_COUNT];
@@ -1161,32 +1164,36 @@ impl App {
         let mut allow = self.inst_allow_inside;
         let (mut go, mut cancel) = (false, false);
         egui::Window::new(ts!(l, "Confirm installation", "Confirmar instalação", "Confirmar instalación"))
-            .collapsible(false)
+            .title_bar(false)
             .resizable(false)
+            .frame(Frame::window(&ctx.style()).inner_margin(Margin::same(24)))
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.set_max_width(560.0);
-                ui.label(RichText::new(tr!(l, "{} in {}", "{} em {}", "{} en {}", req.target.label(), req.install_dir.display())).strong());
+                look::title(ui, ts!(l, "Confirm installation", "Confirmar instalação", "Confirmar instalación"));
+                ui.add_space(4.0);
+                ui.label(RichText::new(tr!(l, "{} in {}", "{} em {}", "{} en {}", req.target.label(), req.install_dir.display())).family(look::semi()));
                 ui.label(muted(tr!(l, "project: {}", "projeto: {}", "proyecto: {}", req.project.display())));
                 if req.prebuilt {
                     ui.label(muted(ts!(l, "Prebuilt release: copies the game and the launcher, installs the assets, creates scripts/shortcut and updates launcher.toml (copy in launcher.toml.bak). Rust is not needed.", "Release pré-compilada: copia o jogo e o launcher, instala os assets, cria scripts/atalho e atualiza o launcher.toml (cópia em launcher.toml.bak). Não precisa do Rust.", "Release precompilada: copia el juego y el launcher, instala los assets, crea scripts/acceso directo y actualiza launcher.toml (copia en launcher.toml.bak). No necesita Rust.")));
                 } else {
                     ui.label(muted(ts!(l, "Will run cargo build --release (game and, if checked, the wgpu target), copy binaries and assets, create scripts/shortcut and update launcher.toml (copy in launcher.toml.bak).", "Vai rodar cargo build --release (jogo e, se marcado, o alvo wgpu), copiar binários e assets, criar scripts/atalho e atualizar o launcher.toml (cópia em launcher.toml.bak).", "Ejecutará cargo build --release (juego y, si está marcado, el destino wgpu), copiará binarios y assets, creará scripts/acceso directo y actualizará launcher.toml (copia en launcher.toml.bak).")));
-                    ui.label(RichText::new(ts!(l, "Never writes to: src/audio.rs, src/select_adapter/vfs.rs, src/main.rs, Cargo.toml and moonz_select/ (hash checked before and after).", "Nunca grava em: src/audio.rs, src/select_adapter/vfs.rs, src/main.rs, Cargo.toml e moonz_select/ (hash conferido antes e depois).", "Nunca escribe en: src/audio.rs, src/select_adapter/vfs.rs, src/main.rs, Cargo.toml y moonz_select/ (hash comprobado antes y después).")).color(GREEN).size(13.0));
+                    ui.label(RichText::new(ts!(l, "Never writes to: src/audio.rs, src/select_adapter/vfs.rs, src/main.rs, Cargo.toml and moonz_select/ (hash checked before and after).", "Nunca grava em: src/audio.rs, src/select_adapter/vfs.rs, src/main.rs, Cargo.toml e moonz_select/ (hash conferido antes e depois).", "Nunca escribe en: src/audio.rs, src/select_adapter/vfs.rs, src/main.rs, Cargo.toml y moonz_select/ (hash comprobado antes y después).")).color(GREEN).size(14.0));
                 }
                 if req.target != req.host && !req.prebuilt {
-                    ui.label(RichText::new(ts!(l, "Other OS: cross build only if the rustup target + linker exist; otherwise it only prepares the folder, the assets and its launcher.toml.", "Outro SO: build cruzado só se rustup target + linker existirem; senão só prepara a pasta, os assets e o launcher.toml dela.", "Otro SO: compilación cruzada solo si existen el target de rustup y el linker; si no, solo prepara la carpeta, los assets y su launcher.toml.")).color(AMBER).size(13.0));
+                    ui.label(RichText::new(ts!(l, "Other OS: cross build only if the rustup target + linker exist; otherwise it only prepares the folder, the assets and its launcher.toml.", "Outro SO: build cruzado só se rustup target + linker existirem; senão só prepara a pasta, os assets e o launcher.toml dela.", "Otro SO: compilación cruzada solo si existen el target de rustup y el linker; si no, solo prepara la carpeta, los assets y su launcher.toml.")).color(AMBER).size(14.0));
                 }
                 if inside {
-                    ui.label(RichText::new(ts!(l, "The destination is inside the project folder. The protected files will be copied to backup-protegidos-<unix>/ first, and you must confirm below.", "O destino está dentro da pasta do projeto. Os arquivos protegidos serão copiados para backup-protegidos-<unix>/ antes, e você precisa confirmar abaixo.", "El destino está dentro de la carpeta del proyecto. Los archivos protegidos se copiarán antes a backup-protegidos-<unix>/ y debes confirmar abajo.")).color(AMBER).size(13.0));
+                    ui.label(RichText::new(ts!(l, "The destination is inside the project folder. The protected files will be copied to backup-protegidos-<unix>/ first, and you must confirm below.", "O destino está dentro da pasta do projeto. Os arquivos protegidos serão copiados para backup-protegidos-<unix>/ antes, e você precisa confirmar abaixo.", "El destino está dentro de la carpeta del proyecto. Los archivos protegidos se copiarán antes a backup-protegidos-<unix>/ y debes confirmar abajo.")).color(AMBER).size(14.0));
                     ui.checkbox(&mut allow, ts!(l, "Allow installing inside the project (backup of the protected files)", "Permitir instalar dentro do projeto (backup dos protegidos)", "Permitir instalar dentro del proyecto (copia de los protegidos)"));
                 }
+                ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     let ok = !inside || allow;
-                    if ui.add_enabled(ok, egui::Button::new(RichText::new(ts!(l, "Install", "Instalar", "Instalar")).strong())).clicked() {
+                    if ui.add_enabled_ui(ok, |ui| moon_button(ui, ts!(l, "Install", "Instalar", "Instalar"), MOON, vec2(170.0, 46.0))).inner.clicked() {
                         go = true;
                     }
-                    if ui.button(ts!(l, "Cancel", "Cancelar", "Cancelar")).clicked() {
+                    if ui.add(quiet_button(ts!(l, "Cancel", "Cancelar", "Cancelar"))).clicked() {
                         cancel = true;
                     }
                 });
@@ -1207,129 +1214,119 @@ impl App {
         let sel = self.cfg.install_target.unwrap_or(host);
         let busy = self.installing();
         let playing = self.running();
-        show_tex(&self.logo, ui, 84.0);
-        ui.label(RichText::new(ts!(l, "Install", "Instalar", "Instalar")).size(20.0).strong());
-        ui.label(muted(ts!(l, "Installs the engine on this PC (or prepares the other OS's folder): checks rustc/cargo and libraries, builds, copies binaries and assets and updates launcher.toml. Progress and the log appear in the console below and in moonlua-launcher.log.", "Instala a engine neste PC (ou prepara a pasta do outro SO): verifica rustc/cargo e bibliotecas, compila, copia binários e assets e atualiza o launcher.toml. O progresso e o log aparecem no console abaixo e em moonlua-launcher.log.", "Instala el motor en este PC (o prepara la carpeta del otro SO): comprueba rustc/cargo y bibliotecas, compila, copia binarios y assets y actualiza launcher.toml. El progreso y el log aparecen en la consola de abajo y en moonlua-launcher.log.")));
+        look::title(ui, ts!(l, "Install", "Instalar", "Instalar"));
+        ui.label(muted(ts!(l, "Checks the tools, builds, copies the game and its assets and creates the shortcut.", "Confere as ferramentas, compila, copia o jogo e os assets e cria o atalho.", "Comprueba las herramientas, compila, copia el juego y los assets y crea el acceso directo.")));
+        ui.add_space(6.0);
 
-        let cw = ((ui.available_width() - 20.0) / 2.0).max(260.0);
-        ui.horizontal_top(|ui| {
-            for t in Target::ALL {
+        ui.columns(2, |cols| {
+            for (ui, t) in cols.iter_mut().zip(Target::ALL) {
                 let is_sel = sel == t;
-                let resp = ui
-                    .allocate_ui_with_layout(Vec2::new(cw, 0.0), Layout::top_down(Align::LEFT), |ui| {
-                        card_frame(if is_sel { CARD_HI } else { CARD }, if is_sel { PURPLE } else { BORDER })
-                            .show(ui, |ui| {
-                                ui.set_width(cw - 34.0);
-                                ui.set_min_height(92.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(t.label()).size(18.0).strong().color(if is_sel { CYAN } else { TEXT }));
-                                    if t == host {
-                                        pill(ui, GREEN, ts!(l, "CURRENT OS", "SO ATUAL", "SO ACTUAL"));
-                                    } else {
-                                        pill(ui, AMBER, ts!(l, "PREPARE (CROSS BUILD)", "PREPARAR (BUILD CRUZADO)", "PREPARAR (COMPILACIÓN CRUZADA)"));
-                                    }
-                                });
-                                ui.label(muted(match t {
-                                    Target::Linux => ts!(l, "rustc/cargo, ALSA, Vulkan/GL; installs to ~/.local/share/moonlua-engine; .desktop shortcut (application menu).", "rustc/cargo, ALSA, Vulkan/GL; instala em ~/.local/share/moonlua-engine; atalho .desktop (menu de aplicativos).", "rustc/cargo, ALSA, Vulkan/GL; instala en ~/.local/share/moonlua-engine; acceso .desktop (menú de aplicaciones)."),
-                                    Target::Windows => ts!(l, "rustc/cargo, linker, Vulkan/DX12 driver; installs to %LOCALAPPDATA%\\MoonLua; .lnk shortcut (Desktop and Start Menu).", "rustc/cargo, linker, driver Vulkan/DX12; instala em %LOCALAPPDATA%\\MoonLua; atalho .lnk (Área de Trabalho e Menu Iniciar).", "rustc/cargo, linker, driver Vulkan/DX12; instala en %LOCALAPPDATA%\\MoonLua; acceso .lnk (Escritorio y menú Inicio)."),
-                                }));
-                            })
-                            .response
-                    })
-                    .inner
-                    .interact(Sense::click());
-                if resp.clicked() && !busy {
+                let clicked = look::choice(ui, t.label(), is_sel, 74.0, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(bold(t.label()).size(18.0));
+                        if t == host {
+                            pill(ui, GREEN, ts!(l, "This PC", "Este PC", "Este PC"));
+                        } else {
+                            pill(ui, AMBER, ts!(l, "Only prepares the folder", "Só prepara a pasta", "Solo prepara la carpeta"));
+                        }
+                    });
+                    ui.label(muted(match t {
+                        Target::Linux => ts!(l, "~/.local/share/moonlua-engine, with a shortcut in the application menu.", "~/.local/share/moonlua-engine, com atalho no menu de aplicativos.", "~/.local/share/moonlua-engine, con acceso en el menú de aplicaciones."),
+                        Target::Windows => ts!(l, "%LOCALAPPDATA%\\MoonLua, with shortcuts on the Desktop and Start Menu.", "%LOCALAPPDATA%\\MoonLua, com atalhos na Área de Trabalho e no Menu Iniciar.", "%LOCALAPPDATA%\\MoonLua, con accesos en el Escritorio y el menú Inicio."),
+                    }));
+                });
+                if clicked && !busy {
                     self.cfg.install_target = Some(t);
-                }
-                if resp.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
             }
         });
         ui.horizontal(|ui| {
-            ui.label(muted(tr!(l, "target: {} ({})", "alvo: {} ({})", "destino: {} ({})", sel.label(), if self.cfg.install_target.is_none() { ts!(l, "detected automatically", "detectado automaticamente", "detectado automáticamente") } else { ts!(l, "chosen by you", "escolhido por você", "elegido por ti") })));
+            ui.label(muted(tr!(l, "Target: {}, {}", "Alvo: {}, {}", "Destino: {}, {}", sel.label(), if self.cfg.install_target.is_none() { ts!(l, "detected automatically", "detectado automaticamente", "detectado automáticamente") } else { ts!(l, "chosen by you", "escolhido por você", "elegido por ti") })));
             if self.cfg.install_target.is_some() && ui.small_button(ts!(l, "detect automatically", "detectar automaticamente", "detectar automáticamente")).clicked() && !busy {
                 self.cfg.install_target = None;
             }
         });
 
         let default_dir = installer::default_install_dir(sel, host, &self.base_dir()).display().to_string();
-        card_frame(CARD, BORDER).show(ui, |ui| {
-            ui.set_width(ui.available_width() - 34.0);
-            caption(ui, PURPLE, ts!(l, "Destination and options", "Destino e opções", "Destino y opciones"));
+        card(ui, false, |ui| {
+            caption(ui, ts!(l, "Destination and options", "Destino e opções", "Destino y opciones"));
             ui.label(ts!(l, "Install folder", "Pasta de instalação", "Carpeta de instalación"));
             ui.horizontal(|ui| {
-                ui.add_enabled(!busy, egui::TextEdit::singleline(&mut self.cfg.install_dir).desired_width(ui.available_width() - 90.0).hint_text(default_dir.as_str()));
-                if ui.add_enabled(!busy, egui::Button::new(ts!(l, "Default", "Padrão", "Predeterminado"))).clicked() {
-                    self.cfg.install_dir.clear();
-                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add_enabled(!busy, egui::Button::new(ts!(l, "Default", "Padrão", "Predeterminado"))).clicked() {
+                        self.cfg.install_dir.clear();
+                    }
+                    ui.add_enabled(!busy, look::field(&mut self.cfg.install_dir).desired_width(f32::INFINITY).hint_text(default_dir.as_str()));
+                });
             });
             ui.add_enabled_ui(!busy, |ui| {
+                look::form(ui);
                 ui.checkbox(&mut self.cfg.install_wgpu, ts!(l, "Build with the wgpu backend (--features wgpu-backend); if it fails, it falls back to the macroquad build on its own", "Compilar com o backend wgpu (--features wgpu-backend); se falhar, cai sozinho para o build macroquad", "Compilar con el backend wgpu (--features wgpu-backend); si falla, vuelve solo al build macroquad"));
                 ui.checkbox(&mut self.cfg.install_shortcut, ts!(l, "Create a shortcut (.desktop on Linux, .lnk on Windows) in addition to the start script", "Criar atalho (.desktop no Linux, .lnk no Windows) além do script de início", "Crear acceso directo (.desktop en Linux, .lnk en Windows) además del script de inicio"));
                 ui.checkbox(&mut self.cfg.install_fetch_assets, ts!(l, "Download the official funkin.assets from GitHub to assets/ if it is incomplete (about 1.3 GB)", "Baixar o funkin.assets oficial do GitHub para assets/ se ela estiver incompleta (cerca de 1,3 GB)", "Descargar el funkin.assets oficial de GitHub a assets/ si está incompleta (cerca de 1,3 GB)"));
                 ui.checkbox(&mut self.cfg.install_full_pack, ts!(l, "Copy the full funkin.assets pack to dependencies/<name>/ (needed to play the FNF songs)", "Copiar o pacote funkin.assets completo para dependencies/<nome>/ (necessário para jogar as músicas do FNF)", "Copiar el paquete funkin.assets completo a dependencies/<nombre>/ (necesario para jugar las canciones de FNF)"));
                 ui.checkbox(&mut self.cfg.install_project_assets, ts!(l, "Also copy the project's assets/", "Copiar também o assets/ do projeto", "Copiar también el assets/ del proyecto"));
                 ui.label(ts!(l, "funkin.assets folder (empty = detect in dependencies/, assets/ and ~/funkin-assets-partial)", "Pasta do funkin.assets (vazio = detectar em dependencies/, assets/ e ~/funkin-assets-partial)", "Carpeta de funkin.assets (vacío = detectar en dependencies/, assets/ y ~/funkin-assets-partial)"));
-                ui.add(egui::TextEdit::singleline(&mut self.cfg.pack_src).desired_width(f32::INFINITY).hint_text("/caminho/para/funkin.assets"));
+                ui.add(look::field(&mut self.cfg.pack_src).desired_width(f32::INFINITY).hint_text("/caminho/para/funkin.assets"));
                 ui.horizontal(|ui| {
                     ui.label(ts!(l, "name in dependencies/", "nome em dependencies/", "nombre en dependencies/"));
-                    ui.add(egui::TextEdit::singleline(&mut self.cfg.pack_name).desired_width(200.0));
+                    ui.add(look::field(&mut self.cfg.pack_name).desired_width(200.0));
                 });
             });
         });
 
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
             if busy {
-                if ui.add(big_button(ts!(l, "CANCEL", "CANCELAR", "CANCELAR"), RED, Color32::BLACK)).clicked() {
+                if moon_button(ui, ts!(l, "Cancel", "Cancelar", "Cancelar"), RED, vec2(180.0, 46.0)).clicked() {
                     self.cancel_install();
                 }
             } else {
-                if ui.add_enabled(!playing, big_button(ts!(l, "INSTALL", "INSTALAR", "INSTALAR"), PURPLE, Color32::WHITE)).clicked() {
+                if ui.add_enabled_ui(!playing, |ui| moon_button(ui, ts!(l, "Install", "Instalar", "Instalar"), MOON, vec2(180.0, 46.0))).inner.clicked() {
                     self.inst_confirm = true;
                 }
-                if ui.add_enabled(!playing, big_button(ts!(l, "CHECK REQUIREMENTS", "VERIFICAR REQUISITOS", "VERIFICAR REQUISITOS"), CARD_HI, TEXT)).clicked() {
+                if ui.add_enabled(!playing, quiet_button(ts!(l, "Check requirements", "Verificar requisitos", "Verificar requisitos"))).clicked() {
                     self.start_install(true, ctx);
                 }
-                if ui.add_enabled(!playing, big_button(ts!(l, "REPAIR ASSETS", "REPARAR ASSETS", "REPARAR ASSETS"), CARD_HI, TEXT)).on_hover_text(ts!(l, "Downloads the official funkin.assets again (about 1.3 GB) and replaces the files in assets/", "Baixa de novo o funkin.assets oficial (cerca de 1,3 GB) e troca os arquivos em assets/", "Descarga de nuevo el funkin.assets oficial (cerca de 1,3 GB) y reemplaza los archivos en assets/")).clicked() {
+                if ui.add_enabled(!playing, quiet_button(ts!(l, "Repair assets", "Reparar assets", "Reparar assets"))).on_hover_text(ts!(l, "Downloads the official funkin.assets again (about 1.3 GB) and replaces the files in assets/", "Baixa de novo o funkin.assets oficial (cerca de 1,3 GB) e troca os arquivos em assets/", "Descarga de nuevo el funkin.assets oficial (cerca de 1,3 GB) y reemplaza los archivos en assets/")).clicked() {
                     self.repair_assets(ctx);
                 }
             }
         });
         if playing {
-            ui.label(RichText::new(ts!(l, "Close the game before installing (a running .exe cannot be replaced).", "Feche o jogo antes de instalar (o .exe em uso não pode ser substituído).", "Cierra el juego antes de instalar (un .exe en uso no se puede reemplazar).")).color(AMBER).size(13.0));
+            ui.label(RichText::new(ts!(l, "Close the game before installing (a running .exe cannot be replaced).", "Feche o jogo antes de instalar (o .exe em uso não pode ser substituído).", "Cierra el juego antes de instalar (un .exe en uso no se puede reemplazar).")).color(AMBER).size(14.0));
         }
 
+        ui.add_space(8.0);
         let done = self.inst_steps.iter().filter(|s| !matches!(s, StepState::Pending | StepState::Running)).count();
         let frac = done as f32 / installer::STEP_COUNT as f32;
-        card_frame(CARD, BORDER).show(ui, |ui| {
-            ui.set_width(ui.available_width() - 34.0);
+        card(ui, false, |ui| {
             ui.horizontal(|ui| {
-                caption(ui, CYAN, ts!(l, "Steps", "Etapas", "Etapas"));
+                caption(ui, ts!(l, "Steps", "Etapas", "Etapas"));
                 if !self.inst_detail.is_empty() {
                     ui.label(muted(&self.inst_detail));
                 }
             });
-            ui.add(egui::ProgressBar::new(frac).show_percentage().animate(busy));
+            ui.add(egui::ProgressBar::new(frac).fill(MOON.gamma_multiply(0.7)).desired_height(8.0).animate(busy));
             for i in 0..installer::STEP_COUNT {
                 let name = installer::step_name(l, i);
                 let st = self.inst_steps.get(i).copied().unwrap_or(StepState::Pending);
                 let (txt, col) = match st {
                     StepState::Pending => ("·", MUTED),
-                    StepState::Running => (ts!(l, "RUNNING", "EM CURSO", "EN CURSO"), CYAN),
+                    StepState::Running => (ts!(l, "Now", "Agora", "Ahora"), MOON_HI),
                     StepState::Ok => ("OK", GREEN),
-                    StepState::Warn => (ts!(l, "WARNING", "AVISO", "AVISO"), AMBER),
-                    StepState::Skipped => (ts!(l, "SKIPPED", "PULADO", "OMITIDO"), MUTED),
-                    StepState::Failed => (ts!(l, "FAILED", "FALHOU", "FALLÓ"), RED),
+                    StepState::Warn => (ts!(l, "Warning", "Aviso", "Aviso"), AMBER),
+                    StepState::Skipped => (ts!(l, "Skipped", "Pulado", "Omitido"), MUTED),
+                    StepState::Failed => (ts!(l, "Failed", "Falhou", "Falló"), RED),
                 };
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("{txt:<9}")).monospace().strong().color(col));
+                    ui.add_sized([72.0, 20.0], egui::Label::new(bold(txt).color(col).size(14.0)).halign(Align::LEFT));
                     ui.label(RichText::new(format!("{}. {name}", i + 1)).color(if st == StepState::Pending { MUTED } else { TEXT }));
                 });
             }
             if let Some(o) = &self.inst_last {
                 let c = if !o.ok { RED } else if o.wgpu_fallback || o.assets_fallback { AMBER } else { GREEN };
-                ui.label(RichText::new(&o.summary).color(c).strong());
+                ui.label(RichText::new(&o.summary).color(c).family(look::semi()));
             }
             if let (Some(t), Some(r)) = (self.cfg.last_install_unix, &self.cfg.last_install_result) {
                 ui.label(muted(tr!(l, "last installation {}: {r}", "última instalação {}: {r}", "última instalación {}: {r}", ago(t, l))));
@@ -1337,53 +1334,28 @@ impl App {
         });
     }
 
-    /// Estado do cartão de compatibilidade GL.
-    fn gl_status(&self) -> (Level, String, String) {
+    /// O que precisa de atenção no vídeo, em título e explicação.
+    fn video_warning(&self) -> Option<(String, String)> {
         let l = self.cfg.language;
         if let Some(err) = &self.surface_error {
-            return (
-                Level::Bad,
-                ts!(l, "GL/surface incompatible", "GL/superfície incompatível", "GL/superficie incompatible").to_owned(),
-                tr!(l, "The current driver rejected the surface on the last run. Try vulkan or macroquad mode. Log: {err}", "O driver atual recusou a superfície na última execução. Tente o modo vulkan ou macroquad. Log: {err}", "El driver actual rechazó la superficie en la última ejecución. Prueba el modo vulkan o macroquad. Log: {err}"),
-            );
+            return Some((
+                ts!(l, "The driver refused the window on the last run", "O driver recusou a janela na última partida", "El driver rechazó la ventana en la última partida").to_owned(),
+                tr!(l, "Try another video mode in Options. {err}", "Tente outro modo de vídeo em Opções. {err}", "Prueba otro modo de video en Opciones. {err}"),
+            ));
         }
         if self.cfg.mode.uses_wgpu() && !self.cfg.target_uses_wgpu() {
-            return (
-                Level::Warn,
-                ts!(l, "wgpu Select unavailable", "Select em wgpu indisponível", "Select en wgpu no disponible").to_owned(),
-                ts!(l, "The Select command does not use wgpu-backend and does not read WGPU_*, so the wgpu Select button is disabled; PLAY opens the full game with macroquad's OpenGL. To test the wgpu Select, add --features wgpu-backend to the Select command (Options).", "O comando do Select não usa wgpu-backend e não lê WGPU_*, então o botão do Select em wgpu fica desativado; o JOGAR abre o jogo completo com o OpenGL do macroquad. Para testar o Select em wgpu, ponha --features wgpu-backend no comando do Select (Opções).", "El comando del Select no usa wgpu-backend y no lee WGPU_*, así que el botón del Select en wgpu queda desactivado; JUGAR abre el juego completo con el OpenGL de macroquad. Para probar el Select en wgpu, añade --features wgpu-backend al comando del Select (Opciones).").to_owned(),
-            );
+            return Some((
+                ts!(l, "The game will open in Compatibility", "O jogo vai abrir em Compatibilidade", "El juego se abrirá en Compatibilidad").to_owned(),
+                ts!(l, "The wgpu command has no --features wgpu-backend. Restore the default commands in Options.", "O comando do wgpu não tem --features wgpu-backend. Restaure os comandos padrão em Opções.", "El comando de wgpu no tiene --features wgpu-backend. Restaura los comandos predeterminados en Opciones.").to_owned(),
+            ));
         }
-        let gl_in_use = self.runtime.as_ref().is_some_and(|r| {
-            let b = r.backend.to_lowercase();
-            b == "gl" || b.contains("opengl") || b.contains(" gl") || b.starts_with("gl")
-        });
-        if gl_in_use {
-            return (Level::Ok, ts!(l, "GL in use and working", "GL em uso e funcionando", "GL en uso y funcionando").to_owned(), ts!(l, "The engine opened the window with the GL backend on this run.", "A engine abriu a janela com o backend GL nesta execução.", "El motor abrió la ventana con el backend GL en esta ejecución.").to_owned());
+        if self.cfg.mode == Mode::Vulkan && self.probe.done && self.probe.vulkan_tool && self.probe.vulkan.is_empty() {
+            return Some((
+                ts!(l, "No Vulkan device found", "Nenhum dispositivo Vulkan encontrado", "Ningún dispositivo Vulkan encontrado").to_owned(),
+                ts!(l, "Use Automatic or Vulkan or OpenGL in Options.", "Use Automático ou Vulkan ou OpenGL em Opções.", "Usa Automático o Vulkan u OpenGL en Opciones.").to_owned(),
+            ));
         }
-        let wants_gl = matches!(self.cfg.mode, Mode::Fallback);
-        let vulkan_ok = !self.probe.vulkan.is_empty();
-        if wants_gl && self.probe.done && !vulkan_ok {
-            let mut msg = ts!(l, "Vulkan not detected: WGPU_BACKEND=vulkan,gl will fall back to GL, and surface compatibility is only confirmed when the window opens.", "Vulkan não detectado: WGPU_BACKEND=vulkan,gl vai cair no GL, e a compatibilidade com a superfície só é confirmada ao abrir a janela.", "Vulkan no detectado: WGPU_BACKEND=vulkan,gl caerá en GL, y la compatibilidad con la superficie solo se confirma al abrir la ventana.").to_owned();
-            if self.probe.gl_renderer.is_none() {
-                msg.push_str(ts!(l, " glxinfo missing/no GL: could not check the GL driver.", " glxinfo ausente/sem GL: não consegui verificar o driver GL.", " glxinfo ausente/sin GL: no pude comprobar el driver GL."));
-            }
-            if self.probe.session.eq_ignore_ascii_case("wayland") {
-                msg.push_str(ts!(l, " Wayland session: GL depends on the driver's EGL.", " Sessão Wayland: o GL depende do EGL do driver.", " Sesión Wayland: GL depende del EGL del driver."));
-            }
-            return (Level::Warn, ts!(l, "GL may not be compatible", "GL pode não ser compatível", "GL puede no ser compatible").to_owned(), msg);
-        }
-        if wants_gl {
-            return (
-                Level::Info,
-                ts!(l, "GL only as a reserve", "GL só como reserva", "GL solo como reserva").to_owned(),
-                ts!(l, "Vulkan detected; GL only kicks in if Vulkan fails. If GL is not compatible with the surface, the log will warn here.", "Vulkan detectado; o GL só entra se o Vulkan falhar. Se o GL não for compatível com a superfície, o log avisará aqui.", "Vulkan detectado; GL solo entra si Vulkan falla. Si GL no es compatible con la superficie, el log avisará aquí.").to_owned(),
-            );
-        }
-        if matches!(self.cfg.mode, Mode::Macroquad) {
-            return (Level::Info, ts!(l, "Not applicable", "Não se aplica", "No aplica").to_owned(), ts!(l, "The default game (macroquad) uses its own OpenGL and does not receive WGPU_BACKEND.", "O jogo padrão (macroquad) usa o próprio OpenGL e não recebe WGPU_BACKEND.", "El juego predeterminado (macroquad) usa su propio OpenGL y no recibe WGPU_BACKEND.").to_owned());
-        }
-        (Level::Info, ts!(l, "No warning", "Sem aviso", "Sin aviso").to_owned(), ts!(l, "This mode does not ask for GL; no surface conflict recorded.", "Este modo não pede GL; nenhum conflito de superfície registrado.", "Este modo no pide GL; ningún conflicto de superficie registrado.").to_owned())
+        None
     }
 }
 
@@ -1412,6 +1384,11 @@ fn kind_of(lv: Lv) -> Kind {
     }
 }
 
+/// `ExitStatus` de sucesso, no texto do Linux ou no do Windows.
+fn exited_well(result: &str) -> bool {
+    result.contains("exit status: 0") || result.contains("exit code: 0")
+}
+
 /// Atualiza a config do launcher depois de uma instalação no SO atual. Devolve o que mudou (para o log).
 fn apply_outcome(cfg: &mut Config, o: &Outcome) -> Vec<String> {
     let l = cfg.language;
@@ -1429,7 +1406,8 @@ fn apply_outcome(cfg: &mut Config, o: &Outcome) -> Vec<String> {
         cfg.wgpu_command = quote_path(&o.install_dir.join(w));
         notes.push(format!("wgpu_command = {}", cfg.wgpu_command));
     }
-    if o.wgpu_fallback && cfg.mode != Mode::Macroquad {
+    // Sem o alvo wgpu instalado (falhou ou não foi pedido), o JOGAR usa o executável do macroquad.
+    if o.wgpu_bin.is_none() && (o.wgpu_fallback || o.game_bin.is_some()) && cfg.mode != Mode::Macroquad {
         cfg.mode = Mode::Macroquad;
         notes.push(ts!(l, "mode = macroquad (fallback: the wgpu target did not get installed)", "mode = macroquad (fallback: o alvo wgpu não ficou instalado)", "mode = macroquad (fallback: el destino wgpu no quedó instalado)").to_owned());
     }
@@ -1457,72 +1435,6 @@ fn other_target_config(o: &Outcome) -> Config {
 
 // ───────────────────────────── UI ─────────────────────────────
 
-fn apply_theme(ctx: &egui::Context) {
-    let mut v = egui::Visuals::dark();
-    v.panel_fill = BG;
-    v.window_fill = CARD;
-    v.extreme_bg_color = Color32::from_rgb(0x05, 0x04, 0x0a);
-    v.faint_bg_color = SURFACE;
-    v.override_text_color = Some(TEXT);
-    v.hyperlink_color = CYAN;
-    v.selection.bg_fill = PURPLE.gamma_multiply(0.45);
-    v.selection.stroke = Stroke::new(1.0_f32, CYAN);
-    let r = CornerRadius::same(8);
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
-    for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
-        w.corner_radius = r;
-    }
-    v.widgets.inactive.bg_fill = CARD_HI;
-    v.widgets.inactive.weak_bg_fill = CARD_HI;
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
-    v.widgets.hovered.bg_fill = Color32::from_rgb(0x2a, 0x23, 0x4a);
-    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x2a, 0x23, 0x4a);
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, PURPLE);
-    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, CYAN);
-    ctx.set_visuals(v);
-    ctx.style_mut(|s| {
-        s.interaction.selectable_labels = false;
-        s.spacing.item_spacing = Vec2::new(10.0, 10.0);
-        s.spacing.button_padding = Vec2::new(12.0, 7.0);
-        s.text_styles.insert(TextStyle::Heading, FontId::proportional(22.0));
-        s.text_styles.insert(TextStyle::Body, FontId::proportional(15.0));
-        s.text_styles.insert(TextStyle::Button, FontId::proportional(15.0));
-        s.text_styles.insert(TextStyle::Small, FontId::proportional(12.5));
-        s.text_styles.insert(TextStyle::Monospace, FontId::monospace(13.0));
-    });
-}
-
-fn card_frame(fill: Color32, stroke: Color32) -> Frame {
-    Frame::new().fill(fill).stroke(Stroke::new(1.0_f32, stroke)).corner_radius(CornerRadius::same(12)).inner_margin(Margin::same(16))
-}
-
-fn muted(t: impl Into<String>) -> RichText {
-    RichText::new(t.into()).color(MUTED).size(13.0)
-}
-
-fn caption(ui: &mut egui::Ui, accent: Color32, t: &str) {
-    ui.label(RichText::new(t.to_uppercase()).color(accent).size(12.0).strong());
-}
-
-fn pill(ui: &mut egui::Ui, color: Color32, text: &str) {
-    Frame::new()
-        .fill(color.gamma_multiply(0.16))
-        .stroke(Stroke::new(1.0_f32, color.gamma_multiply(0.7)))
-        .corner_radius(CornerRadius::same(20))
-        .inner_margin(Margin::symmetric(10, 3))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).color(color).size(12.5).strong());
-        });
-}
-
-fn big_button(text: &str, fill: Color32, fg: Color32) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text).size(18.0).strong().color(fg))
-        .fill(fill)
-        .stroke(Stroke::new(1.0_f32, fill.gamma_multiply(1.3)))
-        .corner_radius(CornerRadius::same(12))
-        .min_size(Vec2::new(200.0, 54.0))
-}
-
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
@@ -1532,125 +1444,79 @@ impl eframe::App for App {
         let dirty = self.cfg != self.saved;
 
         // ── barra superior ──
-        egui::TopBottomPanel::top("top")
-            .exact_height(52.0)
-            .frame(Frame::new().fill(SURFACE).stroke(Stroke::new(1.0_f32, BORDER)).inner_margin(Margin::symmetric(18, 8)))
-            .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    show_tex(&self.icon, ui, 30.0);
-                    ui.label(RichText::new("MOONLUA").size(22.0).strong().color(PURPLE));
-                    ui.label(RichText::new("LAUNCHER").size(22.0).strong().color(CYAN));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        // Language selector (applies immediately, saved in launcher.toml).
-                        for lg in Lang::ALL.iter().rev() {
-                            let sel = self.cfg.language == *lg;
-                            if ui.selectable_label(sel, RichText::new(lg.short()).strong().color(if sel { CYAN } else { TEXT })).on_hover_text(lg.name()).clicked() {
-                                new_lang = Some(*lg);
-                            }
+        egui::TopBottomPanel::top("top").exact_height(60.0).show_separator_line(false).frame(Frame::new().fill(NIGHT).inner_margin(Margin::symmetric(28, 0))).show(ctx, |ui| {
+            ui.horizontal_centered(|ui| {
+                show_tex(&self.icon, ui, 32.0);
+                ui.add_space(18.0);
+                for (p, name) in [(Page::Home, ts!(l, "Home", "Início", "Inicio")), (Page::Install, ts!(l, "Install", "Instalar", "Instalar")), (Page::Options, ts!(l, "Options", "Opções", "Opciones"))] {
+                    if tab(ui, name, self.page == p, 16.0).clicked() {
+                        self.page = p;
+                    }
+                    ui.add_space(8.0);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    // Idioma: vale na hora e fica no launcher.toml.
+                    for lg in Lang::ALL.iter().rev() {
+                        if tab(ui, lg.short(), self.cfg.language == *lg, 14.0).on_hover_text(lg.name()).clicked() {
+                            new_lang = Some(*lg);
                         }
-                        ui.add_space(8.0);
-                        if self.installing() {
-                            pill(ui, CYAN, ts!(l, "INSTALLING", "INSTALANDO", "INSTALANDO"));
-                        } else if running {
-                            pill(ui, GREEN, ts!(l, "RUNNING", "EM EXECUÇÃO", "EN EJECUCIÓN"));
-                        } else {
-                            pill(ui, MUTED, ts!(l, "STOPPED", "PARADO", "DETENIDO"));
-                        }
-                        if dirty {
-                            pill(ui, AMBER, ts!(l, "UNSAVED CHANGES", "ALTERAÇÕES NÃO SALVAS", "CAMBIOS SIN GUARDAR"));
-                        }
-                    });
+                    }
+                    ui.add_space(10.0);
+                    if dirty && ui.add(egui::Button::new(bold(ts!(l, "Save changes", "Salvar alterações", "Guardar cambios")).color(look::INK)).fill(AMBER)).clicked() {
+                        self.save();
+                    }
                 });
             });
+        });
 
         if let Some(lg) = new_lang {
             self.set_language(lg);
         }
 
-        // ── barra lateral ──
-        egui::SidePanel::left("side")
-            .exact_width(170.0)
-            .resizable(false)
-            .frame(Frame::new().fill(SURFACE).stroke(Stroke::new(1.0_f32, BORDER)).inner_margin(Margin::same(14)))
-            .show(ctx, |ui| {
-                for (p, name) in [(Page::Home, ts!(l, "Home", "Início", "Inicio")), (Page::Install, ts!(l, "Install", "Instalar", "Instalar")), (Page::Options, ts!(l, "Options", "Opções", "Opciones"))] {
-                    let sel = self.page == p;
-                    let b = egui::Button::new(RichText::new(name).size(16.0).strong().color(if sel { CYAN } else { TEXT }))
-                        .fill(if sel { CARD_HI } else { Color32::TRANSPARENT })
-                        .stroke(Stroke::new(1.0_f32, if sel { PURPLE } else { Color32::TRANSPARENT }))
-                        .min_size(Vec2::new(ui.available_width(), 38.0));
-                    if ui.add(b).clicked() {
-                        self.page = p;
-                    }
-                }
-                ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-                    ui.label(muted("by moonzuw"));
-                    ui.label(muted(tr!(l, "current mode: {}", "modo atual: {}", "modo actual: {}", self.cfg.mode.id())));
-                });
-            });
-
-        // ── console (log em tempo real) ──
-        egui::TopBottomPanel::bottom("console")
-            .resizable(true)
-            .default_height(190.0)
-            .min_height(120.0)
-            .frame(Frame::new().fill(Color32::from_rgb(0x05, 0x04, 0x0a)).stroke(Stroke::new(1.0_f32, BORDER)).inner_margin(Margin::same(12)))
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    caption(ui, CYAN, "Console");
-                    ui.label(muted(tr!(l, "{} lines", "{} linhas", "{} líneas", self.log.len())));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button(ts!(l, "Clear", "Limpar", "Limpiar")).clicked() {
-                            self.log.clear();
-                        }
-                    });
-                });
-                egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
+        // ── rodapé: a última linha, ou o console inteiro ──
+        let footer = Frame::new().fill(DEEP).inner_margin(Margin::symmetric(28, 8));
+        if self.console_open {
+            egui::TopBottomPanel::bottom("console").resizable(true).default_height(230.0).min_height(130.0).frame(footer).show(ctx, |ui| {
+                self.console_bar(ui);
+                egui::ScrollArea::both().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     if self.log.is_empty() {
                         ui.label(muted(ts!(l, "Nothing has run yet. The command and its output appear here.", "Nada executado ainda. O comando e a saída aparecem aqui.", "Nada ejecutado todavía. El comando y su salida aparecen aquí.")));
                     }
                     for (k, t) in &self.log {
-                        let c = match k {
-                            Kind::Cmd => CYAN,
-                            Kind::Out => TEXT,
-                            Kind::Warn => AMBER,
-                            Kind::Err => RED,
-                            Kind::Sys => PURPLE,
-                        };
-                        ui.label(RichText::new(t).monospace().color(c));
+                        ui.add(egui::Label::new(RichText::new(t).monospace().color(k.color())).extend());
                     }
                 });
             });
+        } else {
+            egui::TopBottomPanel::bottom("footer").exact_height(46.0).show_separator_line(false).frame(footer).show(ctx, |ui| self.console_bar(ui));
+        }
 
         self.confirm_window(ctx);
 
         // ── conteúdo ──
-        egui::CentralPanel::default().frame(Frame::new().fill(BG).inner_margin(Margin::same(20))).show(ctx, |ui| {
-            if let Some((lvl, msg)) = self.notice.clone() {
-                Frame::new()
-                    .fill(lvl.color().gamma_multiply(0.12))
-                    .stroke(Stroke::new(1.0_f32, lvl.color().gamma_multiply(0.6)))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(12, 8))
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(&msg).color(lvl.color()));
-                            if ui.small_button(ts!(l, "close", "fechar", "cerrar")).clicked() {
-                                self.notice = None;
-                            }
-                        });
-                    });
+        egui::CentralPanel::default().frame(Frame::new().fill(NIGHT)).show(ctx, |ui| {
+            if self.page == Page::Home {
+                self.home(ui, ctx);
+                return;
             }
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.page {
-                Page::Home => self.home(ui, ctx),
-                Page::Install => self.install_page(ui, ctx),
-                Page::Options => self.options(ui),
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                Frame::new().inner_margin(Margin::symmetric(28, 20)).show(ui, |ui| {
+                    ui.set_width(ui.available_width().min(look::COLUMN));
+                    self.show_notice(ui);
+                    match self.page {
+                        Page::Install => self.install_page(ui, ctx),
+                        Page::Home | Page::Options => self.options(ui),
+                    }
+                });
             });
         });
 
         if running || self.installing() {
             ctx.request_repaint_after(Duration::from_millis(500));
+        } else if self.page == Page::Home && ctx.input(|i| i.viewport().focused.unwrap_or(false)) {
+            // O céu só se mexe com o launcher em primeiro plano e o jogo fechado, para não tirar GPU de ninguém.
+            ctx.request_repaint_after(Duration::from_millis(33));
         }
     }
 
@@ -1665,312 +1531,294 @@ impl eframe::App for App {
     }
 }
 
+/// Aba de texto; a atual fica sublinhada.
+fn tab(ui: &mut egui::Ui, name: &str, selected: bool, size: f32) -> egui::Response {
+    let font = FontId::new(size, look::semi());
+    let w = ui.painter().layout_no_wrap(name.to_owned(), font.clone(), TEXT).size().x;
+    let (rect, r) = ui.allocate_exact_size(vec2(w + 16.0, 40.0), Sense::click());
+    let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let color = if selected || r.hovered() || r.has_focus() { TEXT } else { MUTED };
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, name, font, color);
+    if selected || r.has_focus() {
+        let y = rect.bottom() - 5.0;
+        ui.painter().line_segment([pos2(rect.left() + 8.0, y), pos2(rect.right() - 8.0, y)], Stroke::new(2.0_f32, if selected { MOON } else { LINE }));
+    }
+    r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, name));
+    r
+}
+
 impl App {
-    fn home(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    /// Estado, última linha do log e os botões do console.
+    fn console_bar(&mut self, ui: &mut egui::Ui) {
         let l = self.cfg.language;
-        card_frame(CARD, BORDER).show(ui, |ui| {
-            ui.set_width(ui.available_width() - 34.0);
-            ui.horizontal(|ui| {
-                show_tex(&self.logo, ui, 110.0);
-                ui.vertical(|ui| {
-                    ui.label(RichText::new("MoonLua Launcher").size(26.0).strong().color(CYAN));
-                    ui.label(muted(ts!(l, "Friday Night Funkin' engine in Rust · by moonzuw", "Engine de Friday Night Funkin' em Rust · by moonzuw", "Motor de Friday Night Funkin' en Rust · by moonzuw")));
-                    ui.label(muted(ts!(l, "PLAY opens the full game (main menu, options, gameplay and results). The wgpu Character Select only opens from its own button. Open Install to set the engine up on this PC.", "JOGAR abre o jogo completo (menu principal, opções, gameplay e resultados). O Character Select em wgpu só abre pelo botão dele. Abra Instalar para configurar a engine neste PC.", "JUGAR abre el juego completo (menú principal, opciones, gameplay y resultados). El Character Select en wgpu solo se abre con su propio botón. Abre Instalar para configurar el motor en este PC.")));
-                });
-            });
-        });
-        ui.label(RichText::new(ts!(l, "Status", "Status", "Estado")).size(20.0).strong());
-        let (gl_lvl, gl_title, gl_msg) = self.gl_status();
-        let probe = self.probe.clone();
-        let runtime = self.runtime.clone();
-        let cfg = self.cfg.clone();
-        let w = ((ui.available_width() - 20.0) / 3.0).max(180.0);
-
-        ui.horizontal_top(|ui| {
-            // Card 1: GPU / backend
-            ui.allocate_ui_with_layout(Vec2::new(w, 0.0), Layout::top_down(Align::LEFT), |ui| {
-                card_frame(CARD, BORDER).show(ui, |ui| {
-                    ui.set_width(w - 34.0);
-                    ui.set_min_height(150.0);
-                    caption(ui, PURPLE, "GPU / backend");
-                    let name = runtime
-                        .as_ref()
-                        .filter(|r| !r.adapter.is_empty())
-                        .map(|r| r.adapter.clone())
-                        .or_else(|| probe.vulkan.first().cloned())
-                        .or_else(|| probe.pci.first().cloned());
-                    match name {
-                        Some(n) => ui.label(RichText::new(n).size(17.0).strong()),
-                        None if !probe.done => ui.label(muted(ts!(l, "detecting…", "detectando…", "detectando…"))),
-                        None => ui.label(RichText::new(ts!(l, "GPU not detected", "GPU não detectada", "GPU no detectada")).size(17.0).strong().color(AMBER)),
-                    };
-                    if let Some(r) = &runtime {
-                        ui.label(RichText::new(format!("backend: {}", r.backend)).color(CYAN));
-                        if !r.note.is_empty() {
-                            ui.label(muted(&r.note));
-                        }
-                    } else {
-                        if cfg.target_uses_wgpu() {
-                            ui.label(muted(ts!(l, "backend: set when the engine opens", "backend: definido ao abrir a engine", "backend: se define al abrir el motor")));
-                        } else {
-                            ui.label(RichText::new("backend: OpenGL (macroquad)").color(CYAN));
-                            ui.label(muted(ts!(l, "The default game ignores WGPU_*", "O jogo padrão ignora WGPU_*", "El juego predeterminado ignora WGPU_*")));
-                        }
-                    }
-                    if probe.done {
-                        if !probe.vulkan.is_empty() {
-                            ui.label(RichText::new(tr!(l, "Vulkan: OK ({} device(s))", "Vulkan: OK ({} dispositivo(s))", "Vulkan: OK ({} dispositivo(s))", probe.vulkan.len())).color(GREEN).size(13.0));
-                        } else if probe.vulkan_tool {
-                            ui.label(RichText::new(ts!(l, "Vulkan: no devices", "Vulkan: sem dispositivos", "Vulkan: sin dispositivos")).color(AMBER).size(13.0));
-                        } else {
-                            ui.label(RichText::new(ts!(l, "Vulkan: vulkaninfo missing", "Vulkan: vulkaninfo ausente", "Vulkan: vulkaninfo ausente")).color(AMBER).size(13.0));
-                        }
-                        match &probe.gl_renderer {
-                            Some(g) => ui.label(muted(format!("GL: {g}"))),
-                            None => ui.label(muted(ts!(l, "GL: not checked (glxinfo)", "GL: não verificado (glxinfo)", "GL: no comprobado (glxinfo)"))),
-                        };
-                    }
-                });
-            });
-
-            // Card 2: último modo
-            ui.allocate_ui_with_layout(Vec2::new(w, 0.0), Layout::top_down(Align::LEFT), |ui| {
-                card_frame(CARD, BORDER).show(ui, |ui| {
-                    ui.set_width(w - 34.0);
-                    ui.set_min_height(150.0);
-                    caption(ui, CYAN, ts!(l, "Last mode run", "Último modo executado", "Último modo ejecutado"));
-                    match cfg.last_mode {
-                        Some(m) => {
-                            ui.label(RichText::new(m.id().to_uppercase()).size(26.0).strong().color(CYAN));
-                            if let Some(t) = cfg.last_run_unix {
-                                ui.label(muted(ago(t, l)));
-                            }
-                            if let Some(r) = &cfg.last_result {
-                                let ok = r.contains("exit status: 0") || r.contains("exit code: 0");
-                                let c = if r == "running" || r == "em execução" { CYAN } else if ok { GREEN } else { AMBER };
-                                let shown = if r == "running" || r == "em execução" { ts!(l, "running", "em execução", "en ejecución").to_owned() } else { r.clone() };
-                                ui.label(RichText::new(tr!(l, "result: {shown}", "resultado: {shown}", "resultado: {shown}")).color(c).size(13.0));
-                            }
-                        }
-                        None => {
-                            ui.label(RichText::new("—").size(26.0).strong());
-                            ui.label(muted(ts!(l, "not run by this launcher yet", "ainda não executou por este launcher", "aún no se ejecutó con este launcher")));
-                        }
-                    }
-                });
-            });
-
-            // Card 3: compatibilidade GL
-            ui.allocate_ui_with_layout(Vec2::new(w, 0.0), Layout::top_down(Align::LEFT), |ui| {
-                card_frame(CARD, gl_lvl.color().gamma_multiply(0.55)).show(ui, |ui| {
-                    ui.set_width(w - 34.0);
-                    ui.set_min_height(150.0);
-                    caption(ui, gl_lvl.color(), "WGPU_BACKEND=gl");
-                    ui.label(RichText::new(gl_title).size(17.0).strong().color(gl_lvl.color()));
-                    ui.label(muted(gl_msg));
-                });
-            });
-        });
-
-        let assets = self.assets.clone();
-        let missing = assets.iter().filter(|a| !a.ok).count();
-        let acc = if missing == 0 { GREEN } else { AMBER };
-        card_frame(CARD, acc.gamma_multiply(0.5)).show(ui, |ui| {
-            ui.set_width(ui.available_width() - 34.0);
-            ui.horizontal(|ui| {
-                caption(ui, acc, ts!(l, "Select assets", "Assets do Select", "Assets del Select"));
-                if missing == 0 {
-                    pill(ui, GREEN, ts!(l, "NO FALLBACK", "SEM FALLBACK", "SIN FALLBACK"));
-                } else {
-                    pill(ui, AMBER, &tr!(l, "{missing} MISSING: FALLBACK ACTIVE", "{missing} FALTANDO: FALLBACK ATIVO", "{missing} FALTAN: FALLBACK ACTIVO"));
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.small_button(ts!(l, "Recheck", "Reverificar", "Reverificar")).clicked() {
-                        self.refresh_assets();
-                    }
-                });
-            });
-            for a in &assets {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(if a.ok { "OK" } else { ts!(l, "MISSING", "FALTA", "FALTA") }).strong().color(if a.ok { GREEN } else { AMBER }).monospace());
-                    ui.label(RichText::new(&a.label).strong());
-                    ui.label(muted(&a.detail));
-                });
-            }
-        });
-
-        ui.add_space(6.0);
-        ui.label(RichText::new(ts!(l, "Character Select backend (wgpu)", "Backend do Character Select (wgpu)", "Backend del Character Select (wgpu)")).size(20.0).strong());
-        let cw = ((ui.available_width() - 30.0) / 4.0).max(150.0);
-        ui.horizontal_top(|ui| {
-            for m in Mode::ALL {
-                let sel = self.cfg.mode == m;
-                let resp = ui
-                    .allocate_ui_with_layout(Vec2::new(cw, 0.0), Layout::top_down(Align::LEFT), |ui| {
-                        card_frame(if sel { CARD_HI } else { CARD }, if sel { PURPLE } else { BORDER })
-                            .show(ui, |ui| {
-                                ui.set_width(cw - 34.0);
-                                ui.set_min_height(104.0);
-                                ui.label(RichText::new(m.id()).size(18.0).strong().color(if sel { CYAN } else { TEXT }));
-                                ui.label(muted(m.desc(l)));
-                            })
-                            .response
-                    })
-                    .inner
-                    .interact(Sense::click());
-                if resp.clicked() {
-                    self.cfg.mode = m;
-                }
-                if resp.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-            }
-        });
-
-        ui.add_space(6.0);
-        if self.ready_dir != self.project_path() {
-            self.refresh_assets();
-        }
-        let start = ready::start_button(&self.ready, self.installing());
-        if start != ready::Start::Shown && !self.running() {
-            self.not_ready(ui, ctx, start);
-        }
         ui.horizontal(|ui| {
-            let running = self.running();
-            if running {
-                let label = if self.stop_requested { ts!(l, "FORCE", "FORÇAR", "FORZAR") } else { ts!(l, "STOP", "PARAR", "DETENER") };
-                if ui.add(big_button(label, RED, Color32::BLACK)).clicked() {
-                    self.stop();
+            let (color, state) = if self.installing() {
+                (AMBER, ts!(l, "Installing", "Instalando", "Instalando"))
+            } else if self.running() {
+                (GREEN, ts!(l, "Game open", "Jogo aberto", "Juego abierto"))
+            } else {
+                (MUTED, "Console")
+            };
+            let (dot, _) = ui.allocate_exact_size(vec2(10.0, 30.0), Sense::hover());
+            ui.painter().circle_filled(dot.center(), 4.0, color);
+            ui.label(bold(state).size(14.0));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let toggle = if self.console_open { ts!(l, "Hide", "Recolher", "Ocultar") } else { ts!(l, "Show console", "Ver console", "Ver consola") };
+                if ui.button(toggle).clicked() {
+                    self.console_open = !self.console_open;
                 }
-            } else if start == ready::Start::Shown {
-                if ui.add(big_button(ts!(l, "PLAY", "JOGAR", "JUGAR"), PURPLE, Color32::WHITE)).clicked() {
-                    self.play(ctx, false);
+                if ui.button(ts!(l, "Open log file", "Abrir arquivo de log", "Abrir archivo de log")).clicked() {
+                    self.open_logs();
                 }
-                // O Select em wgpu só abre por este botão (ou por `--select` / `MOONLUA_SELECT=1` na engine).
-                let select_ok = self.cfg.target_uses_wgpu();
-                let resp = ui.add_enabled(select_ok, big_button(ts!(l, "CHARACTER SELECT (WGPU)", "CHARACTER SELECT (WGPU)", "CHARACTER SELECT (WGPU)"), CARD_HI, CYAN));
-                let resp = if select_ok {
-                    resp
-                } else {
-                    resp.on_disabled_hover_text(ts!(l, "Needs a wgpu mode (auto / vulkan / fallback) and a command with --features wgpu-backend.", "Precisa de um modo wgpu (auto / vulkan / fallback) e de um comando com --features wgpu-backend.", "Necesita un modo wgpu (auto / vulkan / fallback) y un comando con --features wgpu-backend."))
-                };
-                if resp.clicked() {
-                    self.play(ctx, true);
+                if self.console_open {
+                    if !self.log.is_empty() && ui.button(ts!(l, "Clear", "Limpar", "Limpiar")).clicked() {
+                        self.log.clear();
+                    }
+                } else if let Some((k, t)) = self.log.back() {
+                    let text = RichText::new(t.trim()).monospace().color(k.color().gamma_multiply(0.85));
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.add(egui::Label::new(text).truncate()));
                 }
-            }
-            if ui.add(big_button(ts!(l, "SAVE CONFIG", "SALVAR CONFIG", "GUARDAR CONFIG"), CYAN, Color32::BLACK)).clicked() {
-                self.save();
-            }
-            if ui.add(big_button(ts!(l, "OPEN LOGS", "ABRIR LOGS", "ABRIR LOGS"), CARD_HI, TEXT)).clicked() {
-                self.open_logs();
-            }
-        });
-
-        card_frame(Color32::from_rgb(0x0a, 0x09, 0x14), BORDER).show(ui, |ui| {
-            ui.set_width(ui.available_width() - 34.0);
-            caption(ui, MUTED, ts!(l, "Command", "Comando", "Comando"));
-            ui.label(RichText::new(format!("{}: {}", ts!(l, "PLAY", "JOGAR", "JUGAR"), self.cfg.command_line(false))).monospace().color(CYAN));
-            if self.cfg.target_uses_wgpu() {
-                ui.label(RichText::new(format!("SELECT: {}", self.cfg.command_line(true))).monospace().color(CYAN));
-            }
-            ui.label(muted(tr!(l, "in {}", "em {}", "en {}", self.project_path().display())));
-            if self.cfg.mode.uses_wgpu() && !self.cfg.target_uses_wgpu() {
-                ui.label(
-                    RichText::new(ts!(l, "Target without wgpu-backend: the wgpu Select button is disabled and WGPU_BACKEND, WGPU_PRESENT and MOONLUA_FONT are not sent. PLAY still opens the full game.", "Alvo sem wgpu-backend: o botão do Select em wgpu fica desativado e WGPU_BACKEND, WGPU_PRESENT e MOONLUA_FONT não são enviados. O JOGAR continua abrindo o jogo completo.", "Destino sin wgpu-backend: el botón del Select en wgpu queda desactivado y WGPU_BACKEND, WGPU_PRESENT y MOONLUA_FONT no se envían. JUGAR sigue abriendo el juego completo."))
-                        .color(AMBER)
-                        .size(13.0),
-                );
-            }
-            let game = self.project_path();
-            if !game.join("Cargo.toml").exists() && !installer::is_prebuilt(&game, Target::host()) {
-                ui.label(RichText::new(ts!(l, "Cargo.toml not found in that folder: adjust project_dir in Options.", "Cargo.toml não encontrado nessa pasta: ajuste project_dir em Opções.", "Cargo.toml no encontrado en esa carpeta: ajusta project_dir en Opciones.")).color(AMBER).size(13.0));
-            }
+            });
         });
     }
 
-    /// No lugar do JOGAR enquanto o jogo não está pronto: o que falta e como resolver, ou o progresso.
-    fn not_ready(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, start: ready::Start) {
+    fn show_notice(&mut self, ui: &mut egui::Ui) {
+        let Some((lvl, msg)) = self.notice.clone() else { return };
         let l = self.cfg.language;
-        let working = start == ready::Start::Working;
-        card_frame(CARD, if working { CYAN } else { AMBER }).show(ui, |ui| {
-            ui.set_width(ui.available_width() - 34.0);
-            if working {
-                caption(ui, CYAN, ts!(l, "Installing", "Instalando", "Instalando"));
-                let done = self.inst_steps.iter().filter(|s| !matches!(s, StepState::Pending | StepState::Running)).count();
-                ui.add(egui::ProgressBar::new(done as f32 / installer::STEP_COUNT as f32).show_percentage().animate(true));
-                ui.label(muted(&self.inst_detail));
-                if ui.add(big_button(ts!(l, "CANCEL", "CANCELAR", "CANCELAR"), RED, Color32::BLACK)).clicked() {
+        Frame::new().fill(NIGHT.lerp_to_gamma(lvl.color(), 0.14)).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(16, 8)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button(ts!(l, "Close", "Fechar", "Cerrar")).clicked() {
+                        self.notice = None;
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.add(egui::Label::new(small(lvl.color(), msg)).wrap()));
+                });
+            });
+        });
+    }
+
+    fn home(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        const FACTS: f32 = 108.0;
+        const PAD: f32 = 28.0;
+        let l = self.cfg.language;
+        if self.ready_dir != self.project_path() {
+            self.refresh_assets();
+        }
+        let full = ui.max_rect();
+        let (scene, facts) = full.split_top_bottom_at_y((full.bottom() - FACTS).max(full.top() + full.height() * 0.6));
+        let t = ctx.input(|i| i.time) as f32;
+        night::paint(ui.painter(), scene, t);
+
+        // Título e botões, apoiados no chão da cena.
+        let area = scene.shrink2(vec2(PAD, 22.0));
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(area).layout(Layout::bottom_up(Align::LEFT)), |ui| {
+            ui.set_max_width((scene.width() * 0.62).max(520.0));
+            self.start_row(ui, ctx);
+            ui.add_space(16.0);
+            let word = (scene.width() * 0.066).clamp(54.0, 88.0);
+            let mut job = egui::text::LayoutJob::default();
+            job.append("ENGINE", 0.0, egui::TextFormat { font_id: FontId::new(word * 0.32, look::display()), color: MOON_HI, extra_letter_spacing: word * 0.18, ..Default::default() });
+            ui.label(job);
+            ui.add_space(-word * 0.2);
+            ui.add(egui::Label::new(RichText::new("MOONLUA").font(FontId::new(word, look::display())).color(Color32::WHITE)).extend());
+        });
+
+        // Avisos no alto do céu.
+        let mut top = scene.shrink2(vec2(PAD, 14.0));
+        top.set_width(top.width().min(look::COLUMN));
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(top), |ui| {
+            self.show_notice(ui);
+            if let Some((head, why)) = self.video_warning().filter(|_| self.notice.is_none()) {
+                Frame::new().fill(NIGHT.lerp_to_gamma(AMBER, 0.14)).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(16, 10)).show(ui, |ui| {
+                    ui.label(bold(head).color(AMBER));
+                    ui.add(egui::Label::new(muted(why)).wrap());
+                });
+            }
+        });
+
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(facts.shrink2(vec2(PAD, 14.0))), |ui| self.facts(ui, l));
+    }
+
+    /// JOGAR; ou parar, instalar e o progresso, conforme o estado.
+    fn start_row(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        const MAIN: Vec2 = Vec2::new(230.0, 62.0);
+        let l = self.cfg.language;
+        let start = ready::start_button(&self.ready, self.installing());
+        if self.running() {
+            let label = if self.stop_requested { ts!(l, "Force stop", "Forçar", "Forzar") } else { ts!(l, "Stop", "Parar", "Detener") };
+            if moon_button(ui, label, RED, MAIN).clicked() {
+                self.stop();
+            }
+            return;
+        }
+        match start {
+            ready::Start::Shown => {
+                if moon_button(ui, ts!(l, "Play", "Jogar", "Jugar"), MOON, MAIN).clicked() {
+                    self.play(ctx);
+                }
+            }
+            ready::Start::Working => {
+                if ui.add(quiet_button(ts!(l, "Cancel", "Cancelar", "Cancelar"))).clicked() {
                     self.cancel_install();
                 }
-                return;
+                let done = self.inst_steps.iter().filter(|s| !matches!(s, StepState::Pending | StepState::Running)).count();
+                ui.label(muted(&self.inst_detail));
+                ui.add(egui::ProgressBar::new(done as f32 / installer::STEP_COUNT as f32).fill(MOON).desired_width(440.0).desired_height(10.0).animate(true));
             }
-            caption(ui, AMBER, ts!(l, "Not ready to play", "Ainda não está pronto para jogar", "Aún no está listo para jugar"));
-            ui.label(RichText::new(self.ready.explain(l)).color(AMBER));
-            ui.horizontal(|ui| {
-                if ui.add(big_button(ts!(l, "INSTALL", "INSTALAR", "INSTALAR"), PURPLE, Color32::WHITE)).clicked() {
-                    self.page = Page::Install;
-                    self.inst_confirm = true;
+            ready::Start::Hidden => {
+                ui.allocate_ui_with_layout(vec2(ui.available_width(), MAIN.y), Layout::left_to_right(Align::Center), |ui| {
+                    if moon_button(ui, ts!(l, "Install", "Instalar", "Instalar"), MOON, MAIN).clicked() {
+                        self.page = Page::Install;
+                        self.inst_confirm = true;
+                    }
+                    ui.add_space(8.0);
+                    // Sem o jogo, os assets sozinhos não resolvem.
+                    if self.ready.game && ui.add(quiet_button(ts!(l, "Repair assets", "Reparar assets", "Reparar assets"))).clicked() {
+                        self.repair_assets(ctx);
+                    }
+                });
+                ui.label(small(AMBER, self.ready.explain(l)));
+            }
+        }
+    }
+
+    /// Três fatos sob a cena: placa e modo de vídeo, última partida e assets.
+    fn facts(&mut self, ui: &mut egui::Ui, l: Lang) {
+        let fact = |ui: &mut egui::Ui, what: &str, color: Color32, value: &str, detail: &str| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.label(muted(what));
+            ui.add(egui::Label::new(bold(value).size(18.0).color(color)).truncate()).on_hover_text(value);
+            ui.add(egui::Label::new(muted(detail)).truncate());
+        };
+        let missing = self.assets.iter().filter(|a| !a.ok).count();
+        ui.columns(3, |c| {
+            // O que valeu na última partida; antes dela, o que está escolhido.
+            let gpu = self.runtime.as_ref().map(|r| r.adapter.clone()).filter(|a| !a.is_empty()).or_else(|| self.probe.vulkan.first().cloned()).or_else(|| self.probe.pci.first().cloned()).or_else(|| self.probe.gl_renderer.clone());
+            let (color, gpu) = match gpu {
+                Some(g) => (TEXT, g),
+                None if !self.probe.done => (MUTED, ts!(l, "Detecting…", "Detectando…", "Detectando…").to_owned()),
+                None => (MUTED, ts!(l, "Not identified", "Não identificada", "No identificada").to_owned()),
+            };
+            let video = match (&self.runtime, self.cfg.target_uses_wgpu()) {
+                (Some(r), _) => tr!(l, "Opened with {} · {}", "Abriu com {} · {}", "Abrió con {} · {}", r.backend, r.present),
+                (None, true) if self.cfg.present != Present::Default => tr!(l, "Video: {} · {}", "Vídeo: {} · {}", "Video: {} · {}", self.cfg.mode.name(l), self.cfg.present.label(l)),
+                (None, true) => tr!(l, "Video: {}", "Vídeo: {}", "Video: {}", self.cfg.mode.name(l)),
+                (None, false) => tr!(l, "Video: {}", "Vídeo: {}", "Video: {}", Mode::Macroquad.name(l)),
+            };
+            fact(&mut c[0], ts!(l, "Graphics card", "Placa de vídeo", "Tarjeta gráfica"), color, &gpu, &video);
+
+            let last = ts!(l, "Last game", "Última partida", "Última partida");
+            match (self.cfg.last_run_unix, &self.cfg.last_result) {
+                (Some(at), result) => {
+                    let result = result.as_deref().unwrap_or_default();
+                    let (color, how) = if self.running() {
+                        (GREEN, ts!(l, "Open now", "Aberta agora", "Abierta ahora").to_owned())
+                    } else if exited_well(result) || result == "running" {
+                        (TEXT, ts!(l, "Closed normally", "Fechou normalmente", "Se cerró normalmente").to_owned())
+                    } else {
+                        (AMBER, tr!(l, "Ended with: {result}", "Terminou com: {result}", "Terminó con: {result}"))
+                    };
+                    fact(&mut c[1], last, color, &ago(at, l), &how);
                 }
-                // Sem o jogo, os assets sozinhos não resolvem.
-                if self.ready.game && ui.add(big_button(ts!(l, "REPAIR ASSETS", "REPARAR ASSETS", "REPARAR ASSETS"), CARD_HI, TEXT)).clicked() {
-                    self.repair_assets(ctx);
-                }
-            });
+                _ => fact(&mut c[1], last, MUTED, ts!(l, "None yet", "Nenhuma ainda", "Ninguna todavía"), ""),
+            }
+
+            let what = ts!(l, "Character Select assets", "Assets do Character Select", "Assets del Character Select");
+            let first = self.assets.iter().find(|a| !a.ok).map(|a| a.label.clone()).unwrap_or_default();
+            if missing == 0 {
+                fact(&mut c[2], what, TEXT, ts!(l, "Complete", "Completos", "Completos"), ts!(l, "Font and images found", "Fonte e imagens encontradas", "Fuente e imágenes encontradas"));
+            } else {
+                fact(&mut c[2], what, AMBER, &tr!(l, "{missing} missing", "{missing} faltando", "{missing} sin encontrar"), &first);
+            }
         });
     }
 
     fn options(&mut self, ui: &mut egui::Ui) {
         let l = self.cfg.language;
-        ui.label(RichText::new(ts!(l, "Options", "Opções", "Opciones")).size(20.0).strong());
+        look::title(ui, ts!(l, "Options", "Opções", "Opciones"));
+        ui.add_space(6.0);
 
-        card_frame(CARD, BORDER).show(ui, |ui| {
-            ui.set_width(ui.available_width() - 34.0);
-            caption(ui, PURPLE, "WGPU_PRESENT");
-            ui.label(muted(ts!(l, "wgpu presentation mode. Empty = default (fifo). Only sent if the command has --features wgpu-backend; the default game (cargo run --release) ignores it.", "Modo de apresentação do wgpu. Vazio = padrão (fifo). Só é enviado se o comando tiver --features wgpu-backend; o jogo padrão (cargo run --release) ignora.", "Modo de presentación de wgpu. Vacío = predeterminado (fifo). Solo se envía si el comando tiene --features wgpu-backend; el juego predeterminado (cargo run --release) lo ignora.")));
-            ui.horizontal_wrapped(|ui| {
-                for p in Present::ALL {
-                    ui.selectable_value(&mut self.cfg.present, p, p.label(l));
+        caption(ui, ts!(l, "Video", "Vídeo", "Video"));
+        for pair in Mode::ALL.chunks(2) {
+            ui.columns(2, |cols| {
+                for (ui, m) in cols.iter_mut().zip(pair) {
+                    let sel = self.cfg.mode == *m;
+                    if look::choice(ui, m.id(), sel, 62.0, |ui| {
+                        ui.label(bold(m.name(l)).size(17.0).color(if sel { MOON_HI } else { TEXT }));
+                        ui.label(muted(m.desc(l)));
+                    }) {
+                        self.cfg.mode = *m;
+                    }
                 }
+            });
+        }
+        let wgpu = self.cfg.target_uses_wgpu();
+        card(ui, false, |ui| {
+            ui.add_enabled_ui(wgpu, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(bold(ts!(l, "Presentation", "Apresentação", "Presentación")));
+                    ui.add_space(6.0);
+                    for p in Present::ALL {
+                        ui.selectable_value(&mut self.cfg.present, p, p.label(l));
+                    }
+                });
+                ui.label(muted(match self.cfg.present {
+                    Present::Default => ts!(l, "Mailbox on Wayland, Fifo elsewhere.", "Mailbox no Wayland, Fifo no resto.", "Mailbox en Wayland, Fifo en el resto."),
+                    Present::Fifo => ts!(l, "Waits for every monitor refresh (classic vsync).", "Espera cada atualização do monitor (vsync clássico).", "Espera cada actualización del monitor (vsync clásico)."),
+                    Present::Mailbox => ts!(l, "Always shows the newest frame, without tearing.", "Mostra sempre o quadro mais novo, sem rasgar a imagem.", "Muestra siempre el cuadro más nuevo, sin cortes en la imagen."),
+                    Present::Immediate => ts!(l, "Does not wait for the monitor; the image may tear.", "Não espera o monitor; a imagem pode rasgar.", "No espera al monitor; la imagen puede cortarse."),
+                }));
             });
         });
 
-        card_frame(CARD, BORDER).show(ui, |ui| {
-            ui.set_width(ui.available_width() - 34.0);
-            caption(ui, PURPLE, ts!(l, "MOONLUA_FONT (optional)", "MOONLUA_FONT (opcional)", "MOONLUA_FONT (opcional)"));
-            ui.label(muted(ts!(l, ".ttf/.otf file. Empty = the variable is not set. Only sent with wgpu-backend in the command.", "Arquivo .ttf/.otf. Vazio = não define a variável. Só é enviado com wgpu-backend no comando.", "Archivo .ttf/.otf. Vacío = no define la variable. Solo se envía con wgpu-backend en el comando.")));
-            ui.add(egui::TextEdit::singleline(&mut self.cfg.font).desired_width(f32::INFINITY).hint_text("/caminho/para/fonte.ttf"));
+        ui.add_space(10.0);
+        caption(ui, ts!(l, "Character Select assets", "Assets do Character Select", "Assets del Character Select"));
+        card(ui, false, |ui| {
+            for a in &self.assets {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(bold(if a.ok { "OK" } else { ts!(l, "Missing", "Falta", "Falta") }).color(if a.ok { GREEN } else { AMBER }));
+                    ui.label(&a.label);
+                    ui.label(muted(&a.detail));
+                });
+            }
+            if ui.button(ts!(l, "Check again", "Verificar de novo", "Verificar de nuevo")).clicked() {
+                self.refresh_assets();
+            }
+            ui.add_space(4.0);
+            ui.label(ts!(l, "Font file (.ttf or .otf, optional)", "Arquivo de fonte (.ttf ou .otf, opcional)", "Archivo de fuente (.ttf u .otf, opcional)"));
+            ui.add(look::field(&mut self.cfg.font).desired_width(f32::INFINITY));
             let f = self.cfg.font.trim();
             if !f.is_empty() && !Path::new(f).exists() {
-                ui.label(RichText::new(ts!(l, "file does not exist", "arquivo não existe", "el archivo no existe")).color(AMBER).size(13.0));
+                ui.label(small(AMBER, ts!(l, "This file does not exist.", "Esse arquivo não existe.", "Ese archivo no existe.")));
             }
-            ui.checkbox(&mut self.cfg.require_assets, ts!(l, "Require assets (MOONLUA_REQUIRE_ASSETS=1): the wgpu target aborts instead of using the fallback", "Exigir assets (MOONLUA_REQUIRE_ASSETS=1): o alvo wgpu aborta em vez de usar fallback", "Exigir assets (MOONLUA_REQUIRE_ASSETS=1): el destino wgpu aborta en lugar de usar el fallback"));
+            look::form(ui);
+            ui.checkbox(&mut self.cfg.require_assets, ts!(l, "Do not open the game if any of these is missing", "Não abrir o jogo se algum destes faltar", "No abrir el juego si falta alguno de estos"));
         });
 
-        card_frame(CARD, BORDER).show(ui, |ui| {
-            ui.set_width(ui.available_width() - 34.0);
-            caption(ui, PURPLE, ts!(l, "Project and commands", "Projeto e comandos", "Proyecto y comandos"));
-            ui.label(muted(ts!(l, "Engine folder (relative to launcher.toml) and the command of each run. PLAY: the full game (macroquad). Character Select (wgpu) button: wgpu backend in the main binary, started with MOONLUA_SELECT=1 (modes auto/vulkan/fallback; macroquad mode disables it). WGPU_*, MOONLUA_FONT and MOONLUA_REQUIRE_ASSETS are only sent to the Select, and only with --features wgpu-backend in its command.", "Pasta da engine (relativa ao launcher.toml) e o comando de cada execução. JOGAR: o jogo completo (macroquad). Botão do Character Select (wgpu): backend wgpu no binário principal, iniciado com MOONLUA_SELECT=1 (modos auto/vulkan/fallback; o modo macroquad o desativa). WGPU_*, MOONLUA_FONT e MOONLUA_REQUIRE_ASSETS só vão para o Select, e só com --features wgpu-backend no comando dele.", "Carpeta del motor (relativa a launcher.toml) y el comando de cada ejecución. JUGAR: el juego completo (macroquad). Botón del Character Select (wgpu): backend wgpu en el binario principal, iniciado con MOONLUA_SELECT=1 (modos auto/vulkan/fallback; el modo macroquad lo desactiva). WGPU_*, MOONLUA_FONT y MOONLUA_REQUIRE_ASSETS solo van al Select, y solo con --features wgpu-backend en su comando.")));
-            ui.label("project_dir");
-            ui.add(egui::TextEdit::singleline(&mut self.cfg.project_dir).desired_width(f32::INFINITY));
-            ui.label(ts!(l, "Command for the wgpu Select button (auto / vulkan / fallback modes)", "Comando do botão do Select em wgpu (modos auto / vulkan / fallback)", "Comando del botón del Select en wgpu (modos auto / vulkan / fallback)"));
-            ui.add(egui::TextEdit::singleline(&mut self.cfg.wgpu_command).desired_width(f32::INFINITY).font(TextStyle::Monospace));
-            ui.label(ts!(l, "Command for PLAY (full game, macroquad)", "Comando do JOGAR (jogo completo, macroquad)", "Comando de JUGAR (juego completo, macroquad)"));
-            ui.add(egui::TextEdit::singleline(&mut self.cfg.macroquad_command).desired_width(f32::INFINITY).font(TextStyle::Monospace));
-            ui.horizontal(|ui| {
-                if ui.button(ts!(l, "Restore default commands", "Restaurar comandos padrão", "Restaurar comandos predeterminados")).clicked() {
-                    let d = Config::default();
-                    self.cfg.wgpu_command = d.wgpu_command;
-                    self.cfg.macroquad_command = d.macroquad_command;
-                }
-            });
-        });
-
-        ui.horizontal(|ui| {
-            if ui.add(big_button(ts!(l, "SAVE CONFIG", "SALVAR CONFIG", "GUARDAR CONFIG"), CYAN, Color32::BLACK)).clicked() {
-                self.save();
+        ui.add_space(10.0);
+        caption(ui, ts!(l, "Folder and commands", "Pasta e comandos", "Carpeta y comandos"));
+        card(ui, false, |ui| {
+            let field = |ui: &mut egui::Ui, name: &str, value: &mut String| {
+                ui.label(name);
+                ui.add(look::field(value).desired_width(f32::INFINITY).font(TextStyle::Monospace));
+            };
+            field(ui, ts!(l, "Game folder (relative to launcher.toml)", "Pasta do jogo (relativa ao launcher.toml)", "Carpeta del juego (relativa a launcher.toml)"), &mut self.cfg.project_dir);
+            field(ui, ts!(l, "Command with wgpu", "Comando com wgpu", "Comando con wgpu"), &mut self.cfg.wgpu_command);
+            field(ui, ts!(l, "Command for Compatibility", "Comando da Compatibilidade", "Comando de Compatibilidad"), &mut self.cfg.macroquad_command);
+            let game = self.project_path();
+            if !game.join("Cargo.toml").exists() && !installer::is_prebuilt(&game, Target::host()) {
+                ui.label(small(AMBER, ts!(l, "The game is not in this folder.", "O jogo não está nessa pasta.", "El juego no está en esa carpeta.")));
             }
-            ui.label(muted(tr!(l, "file: {}", "arquivo: {}", "archivo: {}", self.cfg_path.display())));
+            if ui.button(ts!(l, "Restore default commands", "Restaurar comandos padrão", "Restaurar comandos predeterminados")).clicked() {
+                let d = Config::default();
+                self.cfg.wgpu_command = d.wgpu_command;
+                self.cfg.macroquad_command = d.macroquad_command;
+            }
+            ui.add_space(4.0);
+            ui.label(ts!(l, "Play runs:", "Jogar executa:", "Jugar ejecuta:"));
+            ui.add(egui::Label::new(RichText::new(self.cfg.command_line()).monospace().color(MOON_HI)).wrap().selectable(true));
         });
+        ui.label(muted(tr!(l, "Settings file: {}", "Arquivo de configuração: {}", "Archivo de configuración: {}", self.cfg_path.display())));
     }
 }
 
@@ -1987,7 +1835,7 @@ fn main() -> eframe::Result {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("MOONLUA_LAUNCHER_CONFIG").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("launcher.toml"));
-    let mut viewport = egui::ViewportBuilder::default().with_title("MoonLua Launcher").with_inner_size([1120.0, 780.0]).with_min_inner_size([900.0, 620.0]);
+    let mut viewport = egui::ViewportBuilder::default().with_title("MoonLua Launcher").with_inner_size([1160.0, 780.0]).with_min_inner_size([900.0, 620.0]);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(installer::ICON_PNG) {
         viewport = viewport.with_icon(Arc::new(icon));
     }
@@ -2006,69 +1854,44 @@ mod tests {
         assert!(split_args("   ").is_empty());
     }
 
-    fn get(c: &Config, select: bool, k: &str) -> Option<String> {
-        c.env(select).into_iter().find(|(n, _)| *n == k).and_then(|(_, v)| v)
+    fn get(c: &Config, k: &str) -> Option<String> {
+        c.env().into_iter().find(|(n, _)| *n == k).and_then(|(_, v)| v)
     }
 
     const WGPU_VARS: [&str; 6] = ["WGPU_BACKEND", "WGPU_PRESENT", "MOONLUA_FONT", "MOONLUA_REQUIRE_ASSETS", "MOONLUA_GAME_BIN", "MOONLUA_SELECT"];
 
     #[test]
-    fn play_always_opens_the_full_game_in_every_mode() {
-        // O padrão novo: o PLAY nunca recebe WGPU_* nem MOONLUA_SELECT e fixa MOONLUA_BACKEND=macroquad,
-        // seja qual for o modo e mesmo com tudo configurado.
-        for mode in Mode::ALL {
-            let c = Config { mode, present: Present::Mailbox, font: "/tmp/f.ttf".into(), require_assets: true, game_bin: "x".into(), ..Config::default() };
-            for k in WGPU_VARS {
-                assert_eq!(get(&c, false, k), None, "{mode:?} {k}");
-            }
-            assert_eq!(get(&c, false, "MOONLUA_BACKEND").as_deref(), Some("macroquad"), "{mode:?}");
-            assert_eq!(c.command_for(false), "cargo run --release", "{mode:?}");
-            let line = c.command_line(false);
-            assert!(line.starts_with("MOONLUA_BACKEND=macroquad cargo run --release"), "{line}");
-            assert!(!line.contains("MOONLUA_SELECT") && !line.contains("WGPU_") && !line.contains("--features"), "{line}");
-        }
-    }
-
-    #[test]
-    fn select_button_sends_the_wgpu_env_and_asks_for_the_select_explicitly() {
+    fn play_opens_the_full_game_in_wgpu() {
         let mut c = Config::default();
-        assert_eq!(c.command_for(true), "cargo run --release --features wgpu-backend");
         assert!(c.target_uses_wgpu());
-        // Auto: pede o Select, sem forçar backend; nunca MOONLUA_BACKEND=macroquad (ele venceria o pedido).
-        assert_eq!(get(&c, true, "MOONLUA_SELECT").as_deref(), Some("1"));
-        assert_eq!(get(&c, true, "MOONLUA_BACKEND"), None);
-        assert_eq!(get(&c, true, "WGPU_BACKEND"), None);
-        c.mode = Mode::Vulkan;
-        assert_eq!(get(&c, true, "WGPU_BACKEND").as_deref(), Some("vulkan"));
+        assert_eq!(c.command_line(), WGPU_COMMAND, "sem escolhas, a engine decide backend e apresentação");
         c.mode = Mode::Fallback;
         c.present = Present::Mailbox;
         c.font = " /tmp/f.ttf ".into();
         c.require_assets = true;
-        assert_eq!(get(&c, true, "WGPU_BACKEND").as_deref(), Some("vulkan,gl"));
-        assert_eq!(get(&c, true, "WGPU_PRESENT").as_deref(), Some("mailbox"));
-        assert_eq!(get(&c, true, "MOONLUA_FONT").as_deref(), Some("/tmp/f.ttf"));
-        assert_eq!(get(&c, true, "MOONLUA_REQUIRE_ASSETS").as_deref(), Some("1"));
-        assert!(c.command_line(true).starts_with("WGPU_BACKEND=vulkan,gl WGPU_PRESENT=mailbox "), "{}", c.command_line(true));
-        assert!(c.command_line(true).contains("MOONLUA_SELECT=1") && c.command_line(true).ends_with("cargo run --release --features wgpu-backend"));
-        // O PLAY da mesma configuração continua sem nada disso.
-        assert_eq!(get(&c, false, "MOONLUA_SELECT"), None);
-        assert_eq!(get(&c, false, "WGPU_BACKEND"), None);
+        assert_eq!(get(&c, "WGPU_BACKEND").as_deref(), Some("vulkan,gl"));
+        assert_eq!(get(&c, "WGPU_PRESENT").as_deref(), Some("mailbox"));
+        assert_eq!(get(&c, "MOONLUA_FONT").as_deref(), Some("/tmp/f.ttf"));
+        assert_eq!(get(&c, "MOONLUA_REQUIRE_ASSETS").as_deref(), Some("1"));
+        assert_eq!(get(&c, "MOONLUA_BACKEND"), None);
+        assert_eq!(get(&c, "MOONLUA_SELECT"), None);
     }
 
     #[test]
-    fn select_is_unavailable_in_macroquad_mode_or_without_the_wgpu_feature() {
-        let mut c = Config { mode: Mode::Macroquad, ..Config::default() };
-        assert!(!c.target_uses_wgpu());
-        // Mesmo pedindo o Select, o ambiente enviado é o do jogo completo.
-        assert_eq!(get(&c, true, "MOONLUA_SELECT"), None);
-        assert_eq!(get(&c, true, "MOONLUA_BACKEND").as_deref(), Some("macroquad"));
-        assert_eq!(c.command_line(true), c.command_line(false));
-        // Modo wgpu, mas com um comando sem `wgpu-backend` (cargo run --release): também sem Select.
-        c.mode = Mode::Vulkan;
-        c.wgpu_command = "cargo run --release".into();
-        assert!(!c.target_uses_wgpu());
-        assert_eq!(get(&c, true, "WGPU_BACKEND"), None);
-        assert_eq!(get(&c, true, "MOONLUA_SELECT"), None);
+    fn without_wgpu_play_runs_macroquad() {
+        let compat = Config { mode: Mode::Macroquad, ..Config::default() };
+        let no_feature = Config { mode: Mode::Vulkan, wgpu_command: DEFAULT_COMMAND.into(), ..Config::default() };
+        // Instalado sem o alvo wgpu por uma versão anterior: o comando padrão do wgpu não vale naquela pasta.
+        let installed = Config { macroquad_command: "\"/opt/m/moonlua-engine\"".into(), ..Config::default() };
+        for mut c in [compat, no_feature, installed] {
+            (c.present, c.font, c.require_assets, c.game_bin) = (Present::Mailbox, "/tmp/f.ttf".into(), true, "x".into());
+            assert!(!c.target_uses_wgpu());
+            assert_eq!(c.command(), c.macroquad_command);
+            assert_eq!(get(&c, "MOONLUA_BACKEND").as_deref(), Some("macroquad"));
+            for k in WGPU_VARS {
+                assert_eq!(get(&c, k), None, "{k}");
+            }
+        }
     }
 
     #[test]
@@ -2155,20 +1978,13 @@ mod tests {
         assert_eq!(c.project_dir, "/opt/moon lua");
         assert_eq!(split_args(&c.wgpu_command), ["/opt/moon lua/moonlua-engine"]);
         assert_eq!(split_args(&c.macroquad_command), ["/opt/moon lua/moonlua-engine"]);
-        assert!(c.target_uses_wgpu(), "o runner instalado precisa receber WGPU_* no botão do Select");
-        // Botão do Select: pede o Select de forma explícita e não força o backend macroquad.
-        assert_eq!(get(&c, true, "WGPU_BACKEND").as_deref(), Some("vulkan"));
-        assert_eq!(get(&c, true, "MOONLUA_SELECT").as_deref(), Some("1"));
-        assert_eq!(get(&c, true, "MOONLUA_BACKEND"), None, "o Select não força o backend macroquad");
-        // PLAY com o mesmo executável instalado: jogo completo, sem variáveis do wgpu.
-        assert_eq!(get(&c, false, "MOONLUA_BACKEND").as_deref(), Some("macroquad"));
-        for k in WGPU_VARS {
-            assert_eq!(get(&c, false, k), None, "PLAY {k}");
-        }
+        assert!(c.target_uses_wgpu(), "o runner instalado precisa receber WGPU_*");
+        assert_eq!(get(&c, "WGPU_BACKEND").as_deref(), Some("vulkan"));
+        assert_eq!(get(&c, "MOONLUA_BACKEND"), None);
         assert!(c.require_assets && c.mode == Mode::Vulkan);
         c.mode = Mode::Macroquad;
-        assert_eq!(get(&c, true, "MOONLUA_GAME_BIN"), None, "macroquad nunca envia variáveis do wgpu");
-        assert_eq!(get(&c, true, "WGPU_BACKEND"), None);
+        assert_eq!(get(&c, "MOONLUA_GAME_BIN"), None, "macroquad nunca envia variáveis do wgpu");
+        assert_eq!(get(&c, "WGPU_BACKEND"), None);
     }
 
     #[test]
@@ -2257,9 +2073,15 @@ mod tests {
     }
 
     #[test]
-    fn embedded_logo_and_icon_decode() {
-        let logo = eframe::icon_data::from_png_bytes(LOGO_PNG).map(|d| (d.width, d.height)).ok();
-        assert_eq!(logo, Some((383, 328)));
+    fn install_without_wgpu_switches_to_macroquad() {
+        let o = Outcome { ok: true, install_dir: PathBuf::from("/opt/m"), game_bin: Some("moonlua-engine".into()), ..Outcome::default() };
+        let mut c = Config::default();
+        apply_outcome(&mut c, &o);
+        assert_eq!((c.mode, split_args(c.command())), (Mode::Macroquad, vec!["/opt/m/moonlua-engine".to_owned()]));
+    }
+
+    #[test]
+    fn embedded_icon_decodes() {
         let icon = eframe::icon_data::from_png_bytes(installer::ICON_PNG).map(|d| (d.width, d.height)).ok();
         assert_eq!(icon, Some((256, 256)));
     }

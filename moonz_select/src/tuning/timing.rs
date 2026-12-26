@@ -65,8 +65,9 @@ pub mod anim {
     pub const BEAT_DECAY: f32 = 6.0;
 
     // ---------- Score / números ----------
-    /// Score exibido sobe com lerp até o valor real. \[est\] (V-Slice: `Math.floor(lerp(...,0.2))`)
-    pub const SCORE_LERP_DURATION: f32 = 0.35;
+    /// Recorde e porcentagem sobem até o valor. \[src\] `lerpScoreDisplays`
+    pub const SCORE_LERP_DURATION: f32 = 0.2;
+    pub const CLEAR_LERP_DURATION: f32 = 0.5;
     /// Setas do seletor de dificuldade: deslocamento em tween ao trocar. \[src\] 0.2 s.
     pub const DIFF_SWITCH: f32 = 0.2;
 
@@ -114,6 +115,16 @@ pub mod anim {
     /// Tweens de saída (backIn). \[src\]
     pub const CS_OUT: f32 = 0.8;
     /// FPS dos preview/portrait. \[est\]
+    /// Um quadro do Animate: quem entra no lugar do outro espera isto. \[src\] `set_curChar`
+    pub const CS_SWAP_FRAME: f32 = 1.0 / 24.0;
+    /// Descida da câmera na entrada. \[src\]
+    pub const CS_CAMERA_IN: f32 = 1.5;
+    /// Depois de desistir, a pose volta ao `idle` neste tempo. \[src\]
+    pub const CS_DESELECT: f32 = 1.0;
+    /// `stayFunky-metadata.json`.
+    pub const CS_MUSIC_BPM: f32 = 90.0;
+    /// `PixelatedIcon`.
+    pub const CS_ICON_FPS: f32 = 10.0;
     pub const CS_PORTRAIT_FPS: f32 = 24.0;
     /// Shake de "negado" no cursor ao tentar escolher personagem trancado. \[est\]
     pub const CS_DENY: f32 = 0.35;

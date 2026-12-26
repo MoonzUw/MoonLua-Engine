@@ -8,7 +8,7 @@
 
 use std::fmt::{self, Write};
 
-use crate::engine::{Rect, SpriteFrame};
+use crate::engine::{mat_mul, Rect, Rig, RigAnim, SpriteFrame};
 use crate::ids::{FontId, TextureId};
 use crate::tuning::layout::ScreenMetrics;
 
@@ -36,6 +36,8 @@ pub enum DrawCmd {
     /// `rotated`: o recorte está guardado girado 90° horário (Sparrow `rotated="true"`);
     /// o backend desenha `src` com `dst.h × dst.w` e gira -90° para caber em `dst`.
     Sprite { tex: TextureId, src: Rect, dst: Rect, rot: f32, color: u32, blend: Blend, rotated: bool },
+    /// Quad livre: `p` são os cantos na tela e `uv` os mesmos cantos na textura (px). Atlas do Animate e recortes tortos.
+    Quad { tex: TextureId, p: [[f32; 2]; 4], uv: [[f32; 2]; 4], color: u32, blend: Blend },
     /// `clip_w > 0`: o texto não passa da faixa horizontal de largura `clip_w` ancorada em `x`
     /// conforme `align` (Left: `[x, x+clip_w]`, Center: centrada, Right: termina em `x`).
     /// O backend corta na última letra inteira que cabe e usa scissor com
@@ -73,6 +75,28 @@ pub fn lerp_color(a: u32, b: u32, t: f32) -> u32 {
         (x + (y - x) * t).round() as u32
     };
     (l(24) << 24) | (l(16) << 16) | (l(8) << 8) | l(0)
+}
+
+/// O que fazer com os pedaços marcados de um [`Rig`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mark {
+    Keep,
+    Tint(u32),
+    /// Outra imagem inteira, com o tamanho dela.
+    Swap(TextureId, [f32; 2]),
+}
+
+/// Matriz de um [`Rig`] posto em `(x, y)` pelo Flixel com a matriz do palco (`applyStageMatrix`), em escala `(sx, sy)` em
+/// torno do meio do quadro.
+pub fn stage_place(rig: &Rig, a: &RigAnim, x: f32, y: f32, sx: f32, sy: f32) -> [f32; 6] {
+    let (ox, oy) = ((a.bounds[2] - a.bounds[0]) * 0.5, (a.bounds[3] - a.bounds[1]) * 0.5);
+    mat_mul([sx, 0.0, 0.0, sy, x + ox - ox * sx, y + oy - oy * sy], rig.stage)
+}
+
+/// Sem a matriz do palco: o canto da linha do tempo inteira fica em `(x, y)`, com escala `s` em torno do meio.
+pub fn corner_place(a: &RigAnim, x: f32, y: f32, s: f32) -> [f32; 6] {
+    let (ox, oy) = ((a.bounds[2] - a.bounds[0]) * 0.5, (a.bounds[3] - a.bounds[1]) * 0.5);
+    [s, 0.0, 0.0, s, x + ox - (ox + a.bounds[0]) * s, y + oy - (oy + a.bounds[1]) * s]
 }
 
 // ---------------------------------------------------------------------------
@@ -173,6 +197,56 @@ impl DrawList {
         let [w, h] = f.display_size();
         let dst = Rect::new(cx + dx * sx, cy + dy * sy, w * sx, h * sy);
         self.sprite_dst_ex(f.tex, f.src, dst, rot, color, blend, f.rotated);
+    }
+
+    /// Como [`frame`](Self::frame), com `(x, y)` no canto do quadro **já escalado** (`updateHitbox` do Flixel).
+    pub fn frame_tl(&mut self, f: &SpriteFrame, x: f32, y: f32, s: f32, color: u32, blend: Blend) {
+        let k = (1.0 - s) * 0.5;
+        self.frame(f, x - f.full[0] * k, y - f.full[1] * k, s, s, 0.0, color, blend);
+    }
+
+    pub fn quad(&mut self, tex: TextureId, p: [[f32; 2]; 4], uv: [[f32; 2]; 4], color: u32, blend: Blend) {
+        if color & 0xFF == 0 {
+            return;
+        }
+        let (mut a, mut b) = (p[0], p[0]);
+        for c in &p[1..] {
+            a = [a[0].min(c[0]), a[1].min(c[1])];
+            b = [b[0].max(c[0]), b[1].max(c[1])];
+        }
+        if !Rect::new(a[0], a[1], b[0] - a[0], b[1] - a[1]).intersects(&self.cull) {
+            self.culled += 1;
+            return;
+        }
+        self.cmds.push(DrawCmd::Quad { tex, p, uv, color, blend });
+    }
+
+    /// Quadro `frame` da animação `a` com a matriz `m`. `color` multiplica tudo; `mark` diz o que fazer com os pedaços
+    /// marcados.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rig(&mut self, rig: &Rig, a: &RigAnim, frame: u32, m: [f32; 6], color: u32, blend: Blend, mark: Mark) {
+        for p in rig.pieces_of(a, frame) {
+            let (mut tex, mut uv, mut size, mut tint) = (p.tex, p.uv, p.size, mul_color(p.color, color));
+            let mut mx = p.mx;
+            if p.marked {
+                match mark {
+                    Mark::Keep => {}
+                    Mark::Tint(c) => tint = mul_color(tint, c),
+                    Mark::Swap(t, [w, h]) => {
+                        // A imagem nova ocupa o mesmo espaço da antiga.
+                        let (kx, ky) = (size[0] / w.max(1.0), size[1] / h.max(1.0));
+                        mx = mat_mul(mx, [kx, 0.0, 0.0, ky, 0.0, 0.0]);
+                        size = [w, h];
+                        tex = t;
+                        uv = [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]];
+                    }
+                }
+            }
+            let t = mat_mul(m, mx);
+            let at = |x: f32, y: f32| [t[0] * x + t[2] * y + t[4], t[1] * x + t[3] * y + t[5]];
+            let c = [at(0.0, 0.0), at(size[0], 0.0), at(size[0], size[1]), at(0.0, size[1])];
+            self.quad(tex, c, uv, tint, p.blend.unwrap_or(blend));
+        }
     }
 
     /// Frame esticado para caber em `dst` (ignora trim) — usado em fundos.

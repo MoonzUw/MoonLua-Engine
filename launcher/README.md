@@ -81,21 +81,27 @@ Etapas (progresso na página, log ao vivo no console e em `moonlua-launcher.log`
    só com o backend wgpu) + atalho (`.desktop` / `.lnk`) · 10. revalidação.
 
 Layout instalado: `moonlua-engine[.exe]` (um único executável), `assets/…`, `dependencies/<nome>/…`, script de início.
-**Abertura padrão = jogo completo.** `moonlua-engine` sem argumentos abre o jogo inteiro em macroquad (Title, menu
-principal, opções, gameplay e resultados), com ou sem `--features wgpu-backend`. O Character Select/Freeplay em
-winit + wgpu só abre quando é pedido de forma explícita:
+**Jogar** abre o jogo completo em winit + wgpu: `wgpu_command`, por padrão `cargo run --release --features wgpu-backend`.
+Se a janela ou a GPU não abrirem, a própria engine segue no macroquad. O vídeo se escolhe em Opções:
 
-* `moonlua-engine --select` ou `MOONLUA_SELECT=1`;
-* `moonlua-select.sh` / `MoonLua-Select.cmd` (e a ação "Character Select (wgpu)" do atalho `.desktop`);
-* o botão **CHARACTER SELECT (WGPU)** do launcher (os modos auto / vulkan / fallback só escolhem o backend dele; o modo
-  `macroquad` o desativa e o **JOGAR** continua abrindo o jogo completo).
+| Modo (`mode`) | O que envia |
+|---|---|
+| Automático (`auto`) | nada: a engine escolhe |
+| Só Vulkan (`vulkan`) | `WGPU_BACKEND=vulkan` |
+| Vulkan ou OpenGL (`fallback`) | `WGPU_BACKEND=vulkan,gl` |
+| Compatibilidade (`macroquad`) | `MOONLUA_BACKEND=macroquad` com `macroquad_command` |
 
-Ao escolher uma música no Select, ele roda o jogo macroquad normal como processo filho (`MOONLUA_WGPU_HOST=1`) e volta
-ao Select sem recarregar o catálogo. `MOONLUA_BACKEND=macroquad` sempre vence: jogo completo, e o pedido de Select é
-ignorado (com aviso no log). Uma pasta de música na linha de comando (`moonlua-engine <pasta> [dificuldade]`) vai
-direto ao gameplay. `MOONLUA_FPS_CAP` limita o ritmo (0 = sem limite); `MOONLUA_WGPU_RELOAD=1` restaura o
-fecha-e-reabre antigo. Comando do Select no launcher: `cargo run --release --features wgpu-backend` (comandos antigos
-com `--example` migram sozinhos); comando do JOGAR: `cargo run --release`.
+A apresentação (`present`) vira `WGPU_PRESENT`; em Automático a engine usa Mailbox no Wayland e Fifo no resto. Um comando do
+wgpu sem `--features wgpu-backend` também cai em Compatibilidade, com aviso no Início. Comandos antigos migram sozinhos.
+
+Fora do launcher: `moonlua-engine --select`, `moonlua-select.sh` / `MoonLua-Select.cmd` ou `MOONLUA_SELECT=1` começam no
+Select; `moonlua-engine <pasta> [dificuldade]` vai direto à música; `MOONLUA_BACKEND=macroquad` vence tudo.
+`MOONLUA_FPS_CAP` limita o ritmo (0 = sem limite).
+
+### Aparência
+
+`src/look.rs` tem as cores, as fontes e as peças; `src/night.rs` pinta a cena do Início. O céu só se anima com o launcher em
+primeiro plano e o jogo fechado. Fontes embutidas em `assets/fonts/` (Unbounded e Figtree, licença OFL ao lado).
 
 ### Fallbacks automáticos
 
@@ -125,7 +131,7 @@ El idioma predeterminado es **inglés**; el selector PT / EN / ES está en la ba
 
 ## Logo e ícones
 
-* `assets/logo.png` (logo oficial, embutida com `include_bytes!`) aparece no banner do Início e no topo da página Instalar.
+* `assets/logo.png` (logo oficial): não é mais embutida; o Início desenha a lua e o nome dela em `src/night.rs`.
 * `assets/icon.png` (256x256) é o ícone da janela (`ViewportBuilder::with_icon`) e fica na barra superior.
 * `assets/icon.ico` (16 a 256 px) é usado no atalho do Windows.
 * A etapa 9 copia `moonlua.png` e `moonlua.ico` para a pasta instalada; o `.desktop` usa `Icon=…/moonlua.png` e o `.lnk`

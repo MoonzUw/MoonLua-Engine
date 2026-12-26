@@ -499,6 +499,10 @@ pub enum GfxError {
 pub trait TextureStore {
     fn load_image(&mut self, path: &Path, filter: Filter) -> Result<Tex, GfxError>;
     fn upload_rgba(&mut self, w: u32, h: u32, rgba: &[u8], filter: Filter) -> Result<Tex, GfxError>;
+    /// Troca a imagem de uma textura do mesmo tamanho (vídeo). `false` = o backend não sabe: suba outra.
+    fn update_rgba(&mut self, _id: TexId, _w: u32, _h: u32, _rgba: &[u8]) -> bool {
+        false
+    }
     /// Libera a textura (substitui o `drop` do `Texture2D`). Ids inválidos ou repetidos são ignorados.
     fn release(&mut self, id: TexId);
 }

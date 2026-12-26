@@ -20,12 +20,13 @@ pub mod alias_vfs;
 #[cfg(feature = "alt-backend")]
 pub mod alt_painter;
 pub mod audio;
+pub mod backcard;
 pub mod catalog;
 #[cfg(feature = "wgpu-backend")]
 pub mod cpu_vfs;
-pub mod freeplay_layout;
 pub mod input;
 pub mod painter;
+pub mod rig;
 pub mod scores;
 pub mod vfs;
 #[cfg(feature = "wgpu-backend")]
@@ -36,10 +37,10 @@ use std::path::PathBuf;
 use macroquad::prelude::*;
 use moonz_select::assets::AssetBank;
 use moonz_select::engine::Vfs;
-use moonz_select::ids::{CharId, DiffId};
+use moonz_select::ids::{CharId, DiffId, SongId, VariationId};
 use moonz_select::module::SelectModule;
 use moonz_select::state::char_select::CsConfig;
-use moonz_select::state::data::{Catalog, Favorites, StyleDef};
+use moonz_select::state::data::{Catalog, Favorites};
 use moonz_select::state::event::{Event, Sfx};
 use moonz_select::state::input::InputFrame;
 use moonz_select::state::machine::{FlowOutcome, Screen};
@@ -47,10 +48,8 @@ use moonz_select::state::preview::PreviewWorker;
 use moonz_select::view::painter::Painter;
 use moonz_select::view::UiAssets;
 
-use self::alias_vfs::AliasVfs;
 use self::audio::{EngineClock, KiraPreview, SharedVolume};
 use self::catalog::BuildReport;
-use self::freeplay_layout::{FreeplayLayout, LayoutPainter};
 use self::input::InputPoller;
 use self::painter::{make_additive_material, make_multiply_material, MqPainter};
 use self::scores::{custom_difficulty, resolve_play, song_pick, SaveScores};
@@ -75,6 +74,7 @@ pub enum SelectStep {
 /// Onde retomar ao voltar do gameplay (V-Slice volta ao Freeplay do mesmo personagem).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Resume {
+    /// `CharId::NONE` = o Boyfriend.
     pub ch: CharId,
     pub skin: u8,
 }
@@ -109,7 +109,6 @@ impl ScreenVfs for cpu_vfs::CpuVfs {
 pub struct SelectScreen<V: ScreenVfs = EngineVfs> {
     vfs: V,
     module: SelectModule,
-    layout: FreeplayLayout,
     favs: Favorites,
     favs_dirty: bool,
     scores: SaveScores,
@@ -124,6 +123,8 @@ pub struct SelectScreen<V: ScreenVfs = EngineVfs> {
     /// Quantos assets caíram em fallback (placeholder/retângulo/texto) na carga.
     pub fallbacks: u32,
     last_choice: Option<Resume>,
+    /// A música confirmada já começou a carregar.
+    prepared: bool,
     sfx: CsSounds,
 }
 
@@ -158,16 +159,6 @@ impl CsSounds {
 /// no lugar de todas as pastas de `mods/`.
 pub fn select_roots() -> Roots {
     Roots { mods: crate::assets::mods().mod_roots(), ..Roots::from_cwd() }
-}
-
-/// Estilo em uso no Freeplay (`None` no Character Select): é por ele que o layout reconhece o fundo e as cápsulas.
-fn freeplay_style(m: &SelectModule) -> Option<StyleDef> {
-    if m.flow.screen != Screen::Freeplay {
-        return None;
-    }
-    let fp = &m.flow.fp;
-    let c = m.cat.character(fp.character)?;
-    m.cat.style(c.skin(fp.skin).style).cloned()
 }
 
 fn favorites_path() -> PathBuf {
@@ -250,8 +241,7 @@ impl SelectScreen<EngineVfs> {
                 set_camera(&cam);
                 clear_background(Color::from_rgba(18, 12, 30, 255));
                 let mut p = MqPainter { gfx: &self.vfs.gfx, additive: self.additive.as_ref(), multiply: self.multiply.as_ref(), camera: Some(&cam) };
-                let style = freeplay_style(&self.module);
-                self.module.draw(&mut LayoutPainter { inner: &mut p, layout: &mut self.layout, style });
+                self.module.draw(&mut p);
                 self.resolve(outcome)
             }
         }
@@ -286,15 +276,17 @@ impl SelectScreen<cpu_vfs::CpuVfs> {
 
 impl<V: ScreenVfs> SelectScreen<V> {
     fn open_core(mut vfs: V, roots: Roots, save: &SaveData, master_volume: f32, resume: Option<Resume>) -> Self {
+        crate::preload::begin("select", &[]);
+        let scope = crate::preload::scope("select");
         let (sfx, sfx_missing) = CsSounds::load(&roots);
         let songs_dir = crate::assets::songs_dir();
         let mut bank = AssetBank::new(&mut vfs);
-        // A linha do tempo principal desse atlas é a fileira de 15 estrelas; o módulo repete um quadro por estrela, então
-        // precisa do símbolo de uma só.
-        let mut stars = AliasVfs { inner: &mut vfs, atlas: "freeplay/freeplayStars", from: "", to: "difficulty star" };
-        let ui = UiAssets::load(&mut bank, &mut stars);
-        let (cat, report) = catalog::build(&mut bank, &mut vfs, &roots, &songs_dir);
+        let ui = UiAssets::load(&mut bank, &mut vfs);
+        let (mut cat, report) = catalog::build(&mut bank, &mut vfs, &roots, &songs_dir);
+        catalog::dress(&mut cat, &roots, &mut bank, &mut vfs, &ui);
         let fallbacks = bank.fallbacks_used();
+        drop(scope);
+        crate::preload::end();
 
         // ---- diagnóstico mínimo de primeira subida ----
         eprintln!(
@@ -304,7 +296,7 @@ impl<V: ScreenVfs> SelectScreen<V> {
         if ui.font_fallback {
             eprintln!("[select] fonts/vcr.ttf ausente em todas as raízes: usando a fonte embutida");
         }
-        let gf_count = cat.chars.iter().filter(|c| c.gf.is_some()).count();
+        let gf_count = cat.chars.iter().filter(|c| c.gf.is_some() || c.gf_rig.is_some()).count();
         if gf_count < cat.chars.len() {
             eprintln!("[select] {} de {} personagem(ns) sem GF no Character Select (charSelect.gf ausente ou atlas não encontrado)", cat.chars.len() - gf_count, cat.chars.len());
         }
@@ -355,14 +347,17 @@ impl<V: ScreenVfs> SelectScreen<V> {
         let clock = EngineClock::new();
         let volume = SharedVolume::new(master_volume);
         let worker = PreviewWorker::spawn(KiraPreview::new(vfs.sound_table(), volume.clone(), clock));
+        // Sem personagem (a música veio da linha de comando): o Freeplay do Boyfriend, onde quer que os mods o ponham na lista.
+        let resume = resume.map(|r| match r.ch == CharId::NONE {
+            true => Resume { ch: CharId(cat.chars.iter().position(|c| &*c.key == "bf").unwrap_or(0) as _), ..r },
+            false => r,
+        });
         let remembered = resume.map_or(CharId::NONE, |r| r.ch);
-        let layout = FreeplayLayout::new(vfs.load_texture("freeplay/pinkBack").map(|t| (t, vfs.texture_size(t).into())));
         let module = SelectModule::new(bank, ui, cat, remembered, pref_diff, CsConfig::default(), seed);
 
         let mut s = Self {
             vfs,
             module,
-            layout,
             favs,
             favs_dirty: false,
             scores,
@@ -376,6 +371,7 @@ impl<V: ScreenVfs> SelectScreen<V> {
             report,
             fallbacks,
             last_choice: resume,
+            prepared: false,
             sfx,
         };
         if let Some(r) = resume {
@@ -395,6 +391,9 @@ impl<V: ScreenVfs> SelectScreen<V> {
     /// Suspende a tela enquanto outro processo (o jogo) usa o áudio e a janela: para o preview.
     /// Catálogo, texturas e fonte continuam carregados (nada é reconstruído).
     pub fn suspend(&mut self) {
+        if std::mem::take(&mut self.favs_dirty) {
+            save_favorites(&self.module.cat, &self.favs);
+        }
         moonz_select::engine::AudioPreview::stop(&mut self.worker, 0.0);
     }
 
@@ -411,8 +410,7 @@ impl<V: ScreenVfs> SelectScreen<V> {
     /// a `painter`. Não lê input do macroquad nem desenha nele.
     pub fn step_frame(&mut self, dt: f32, ctx: &mut MenuContext, master_volume: f32, inp: &InputFrame, painter: &mut dyn Painter) -> SelectStep {
         let outcome = self.advance(dt, ctx, master_volume, inp);
-        let style = freeplay_style(&self.module);
-        self.module.draw(&mut LayoutPainter { inner: painter, layout: &mut self.layout, style });
+        self.module.draw(painter);
         self.resolve(outcome)
     }
 
@@ -421,7 +419,31 @@ impl<V: ScreenVfs> SelectScreen<V> {
         let screen_before = self.module.flow.screen;
         let outcome = self.module.update(dt, inp, &self.scores, &mut self.favs, &mut self.worker, &self.clock);
         self.dispatch_events(ctx, screen_before);
+        self.prepare_choice();
         outcome
+    }
+
+    /// Na confirmação, adianta a carga da música: a animação (1 s ou mais) esconde a espera.
+    fn prepare_choice(&mut self) {
+        let chosen = self.module.flow.fp.confirming().filter(|_| self.module.flow.screen == Screen::Freeplay);
+        let Some((song, variation, diff)) = chosen else {
+            self.prepared = false;
+            return;
+        };
+        if !std::mem::replace(&mut self.prepared, true)
+            && let Some((dir, difficulty, pick)) = self.play_choice(song, variation, diff, self.module.flow.fp.character)
+        {
+            crate::play::prepare(&dir, Some(difficulty.as_str()), &pick);
+        }
+    }
+
+    /// Pasta, dificuldade e escolha para o gameplay.
+    fn play_choice(&self, song: SongId, variation: VariationId, diff: DiffId, ch: CharId) -> Option<(PathBuf, Difficulty, SongPick)> {
+        let cat = &self.module.cat;
+        let (key, difficulty) = resolve_play(cat, song, variation, diff)?;
+        let mut pick = song_pick(cat, &self.report.players, variation, ch);
+        pick.difficulty = custom_difficulty(cat, diff);
+        Some((crate::assets::find_song_dir(&self.songs_dir, &key), difficulty, pick))
     }
 
     fn resolve(&mut self, outcome: Option<FlowOutcome>) -> SelectStep {
@@ -430,12 +452,8 @@ impl<V: ScreenVfs> SelectScreen<V> {
             Some(FlowOutcome::Exit) => SelectStep::Exit,
             Some(FlowOutcome::Play { song, variation, diff, ch, skin }) => {
                 self.last_choice = Some(Resume { ch, skin });
-                match resolve_play(&self.module.cat, song, variation, diff) {
-                    Some((key, difficulty)) => {
-                        let mut pick = song_pick(&self.module.cat, &self.report.players, variation, ch);
-                        pick.difficulty = custom_difficulty(&self.module.cat, diff);
-                        SelectStep::Play { dir: crate::assets::find_song_dir(&self.songs_dir, &key), difficulty, pick }
-                    }
+                match self.play_choice(song, variation, diff, ch) {
+                    Some((dir, difficulty, pick)) => SelectStep::Play { dir, difficulty, pick },
                     None => {
                         eprintln!("[select] música/dificuldade inválida no resultado ({song:?}, {diff:?}); voltando");
                         SelectStep::Exit
@@ -482,9 +500,6 @@ impl<V: ScreenVfs> SelectScreen<V> {
     /// Fecha a tela: para o preview, devolve todas as texturas ao VFS e grava os favoritos.
     pub fn close(mut self, ctx: &mut MenuContext) {
         self.module.unload(&mut self.vfs, &self.scores, &mut self.favs, &mut self.worker, &self.clock);
-        if let Some((panel, _)) = self.layout.panel.take() {
-            self.vfs.release_texture(panel);
-        }
         if self.favs_dirty {
             save_favorites(&self.module.cat, &self.favs);
         }

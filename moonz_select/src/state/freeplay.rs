@@ -4,8 +4,8 @@
 //! Comportamento replicado do V-Slice `FreeplayState`:
 //! * capsule 0 = **Random**; seleção dá wrap nas pontas;
 //! * Up/Down: 1 passo ao apertar; após 0.9 s segurando, 1 passo a cada 0.07 s;
-//! * Left/Right: dificuldade (preferência do jogador, mantida entre músicas;
-//!   cada cápsula mostra a entrada *mais próxima* da preferência);
+//! * Left/Right: dificuldade. Passa por todas as que o personagem tem em alguma música (Erect e Nightmare inclusive); a
+//!   lista mostra só as músicas que têm a escolhida e, se a atual não tiver, a seleção vai para a mais próxima;
 //! * Q/E: filtro (FAV, ALL, A-B, ...); F: favoritar; Tab: volta ao Character Select;
 //! * Accept: confirma (Random sorteia entre as músicas visíveis); após o delay do estilo
 //!   a música começa; Back sai.
@@ -106,6 +106,11 @@ pub struct FreeplayState {
     pub from_char_select: bool,
     /// Incrementa a cada reconstrução da lista (a view reinicia o jump-in).
     pub list_gen: u32,
+    /// A última lista entra já no lugar, sem o salto das cápsulas (troca de dificuldade).
+    pub no_jump: bool,
+    /// Sentido da última troca de dificuldade e quantas já houve (a view desliza o nome para esse lado).
+    pub diff_dir: i8,
+    pub diff_seq: u32,
     pub beat: BeatInfo,
     pub preview: PreviewScheduler,
     /// Preview da cápsula Random (música `freeplayRandom` do V-Slice).
@@ -136,6 +141,9 @@ impl FreeplayState {
             pref_diff: DiffId(1),
             from_char_select: false,
             list_gen: 0,
+            no_jump: false,
+            diff_dir: 0,
+            diff_seq: 0,
             beat: BeatInfo::default(),
             preview: PreviewScheduler::new(PreviewConfig::default()),
             random_preview: PreviewSpec::NONE,
@@ -194,7 +202,10 @@ impl FreeplayState {
         self.current_entry(cat).map_or(100.0, |e| e.bpm.max(1.0))
     }
 
-    /// Máscara de dificuldades disponíveis para a cápsula atual.
+    /// Dificuldades que o personagem tem em alguma música (as bolinhas e as setas do V-Slice).
+    pub fn all_diffs(&self) -> u32 { self.diff_union }
+
+    /// Máscara de dificuldades da cápsula atual.
     pub fn available_diffs(&self, cat: &Catalog) -> u32 {
         match self.current() {
             Some(c) if c.is_random() => self.diff_union,
@@ -222,22 +233,10 @@ impl FreeplayState {
     // Lista
     // ------------------------------------------------------------------
 
-    /// Entrada jogável pelo personagem mais próxima de `pref` (empate → menor `DiffId`).
-    fn pick_entry(&self, cat: &Catalog, song: &SongDef, pref: DiffId) -> u16 {
+    /// Entrada jogável pelo personagem na dificuldade `diff` (a primeira variação que a tiver).
+    fn pick_entry(&self, cat: &Catalog, song: &SongDef, diff: DiffId) -> u16 {
         let Some(ch) = cat.character(self.character) else { return NO_ENTRY };
-        let mut best = NO_ENTRY;
-        let mut best_d = u32::MAX;
-        for (i, e) in song.entries.iter().enumerate() {
-            if !ch.can_play(e.players_mask) {
-                continue;
-            }
-            let d = e.diff.0.abs_diff(pref.0);
-            if d < best_d {
-                best_d = d;
-                best = i as u16;
-            }
-        }
-        best
+        song.entries.iter().position(|e| e.diff == diff && ch.can_play(e.players_mask)).map_or(NO_ENTRY, |i| i as u16)
     }
 
     fn fill_slot(&self, cx: &FpCtx, song: &SongDef) -> CapsuleSlot {
@@ -274,37 +273,31 @@ impl FreeplayState {
             completion: 0.0,
             fav: false,
         });
-        self.diff_union = 0;
         let cat = cx.cat;
+        // Sobre todas as músicas, não só as do filtro.
+        self.diff_union = cat.songs.iter().fold(0, |m, s| m | self.song_diff_mask(cat, s.id));
+        if (self.diff_union >> self.pref_diff.0.min(31)) & 1 == 0 && self.diff_union != 0 {
+            // Personagem sem nenhuma música nesta dificuldade: vai para a mais próxima (empate: a menor).
+            let near = (0..32u32).filter(|d| (self.diff_union >> d) & 1 == 1).min_by_key(|d| d.abs_diff(self.pref_diff.0));
+            self.pref_diff = near.map_or(self.pref_diff, DiffId);
+        }
         for song in &cat.songs {
             if !filter_matches(self.filter, song, cx.favs) {
                 continue;
             }
             let slot = self.fill_slot(cx, song);
             if slot.entry == NO_ENTRY {
-                continue; // personagem não joga esta música
+                continue; // personagem não joga esta música, ou ela não tem esta dificuldade
             }
-            self.diff_union |= self.song_diff_mask(cat, song.id);
             self.list.push(slot);
         }
+        self.no_jump = false;
         self.cur = if keep.is_none() { 1.min(self.list.len() - 1) } else {
             self.list.iter().position(|c| c.song == keep).unwrap_or(1.min(self.list.len() - 1))
         };
         self.scroll = self.cur as f32;
         self.list_gen = self.list_gen.wrapping_add(1);
         self.selection_changed(cx);
-    }
-
-    /// Reavalia entrada/score de todas as cápsulas (após mudar a dificuldade preferida).
-    fn refresh_entries(&mut self, cx: &FpCtx) {
-        let cat = cx.cat;
-        for i in 1..self.list.len() {
-            let Some(song) = cat.song(self.list[i].song) else { continue };
-            let fav = self.list[i].fav;
-            let mut s = self.fill_slot(cx, song);
-            s.fav = fav;
-            self.list[i] = s;
-        }
     }
 
     fn selection_changed(&mut self, cx: &mut FpCtx) {
@@ -335,14 +328,12 @@ impl FreeplayState {
     }
 
     pub fn change_diff(&mut self, delta: i32, cx: &mut FpCtx, ev: &mut EventQueue) {
-        let mask = self.available_diffs(cx.cat);
-        let only_current = mask.count_ones() < 2 && (mask >> self.pref_diff.0.min(31)) & 1 == 1;
-        if mask == 0 || delta == 0 || only_current {
+        let mask = self.diff_union;
+        if delta == 0 || mask.count_ones() < 2 {
             return;
         }
-        let cur = self.pref_diff.0.min(31) as i32;
         let step = delta.signum();
-        let mut d = cur;
+        let mut d = self.pref_diff.0.min(31) as i32;
         for _ in 0..32 {
             d = (d + step).rem_euclid(32);
             if (mask >> d) & 1 == 1 {
@@ -350,9 +341,36 @@ impl FreeplayState {
             }
         }
         self.pref_diff = DiffId(d as u32);
-        self.refresh_entries(cx);
+        self.diff_dir = step as i8;
+        self.diff_seq = self.diff_seq.wrapping_add(1);
+        // A música atual ou, se ela não tiver esta dificuldade, a mais próxima na lista que tenha.
+        let at = self.current().map_or(SongId::NONE, |c| c.song);
+        let keep = self.closest_with_diff(cx, at);
+        let random = at.is_none();
+        self.rebuild(cx, keep);
+        self.no_jump = true;
+        if random {
+            self.cur = 0;
+            self.scroll = 0.0;
+            self.selection_changed(cx);
+        }
         ev.push(Event::Sfx(Sfx::Scroll));
-        self.selection_changed(cx); // variação pode mudar o instrumental do preview
+    }
+
+    fn closest_with_diff(&self, cx: &FpCtx, from: SongId) -> SongId {
+        if from.is_none() {
+            return from;
+        }
+        let mut best = (u32::MAX, from);
+        for s in cx.cat.songs.iter().filter(|s| filter_matches(self.filter, s, cx.favs)) {
+            if self.pick_entry(cx.cat, s, self.pref_diff) != NO_ENTRY {
+                let d = s.id.0.abs_diff(from.0);
+                if d < best.0 {
+                    best = (d, s.id);
+                }
+            }
+        }
+        best.1
     }
 
     pub fn change_filter(&mut self, delta: i32, cx: &mut FpCtx, ev: &mut EventQueue) {
@@ -421,6 +439,11 @@ impl FreeplayState {
         self.phase = FpPhase::Confirming(0.0);
         ev.push(Event::Sfx(Sfx::Confirm));
         ev.push(Event::Haptic(0.6));
+    }
+
+    /// Música confirmada, enquanto a animação roda.
+    pub fn confirming(&self) -> Option<(SongId, VariationId, DiffId)> {
+        self.chosen.filter(|_| matches!(self.phase, FpPhase::Confirming(_)))
     }
 
     pub fn request_exit(&mut self, to: FpExit, cx: &mut FpCtx, ev: &mut EventQueue) {

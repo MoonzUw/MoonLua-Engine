@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use moonz_select::engine::Rect;
-use moonz_select::ids::TextureId;
+use moonz_select::ids::{FontId, TextureId};
 use moonz_select::view::painter::{Align, Blend, DrawCmd, DrawList, Painter};
 use winit::window::Window;
 
@@ -46,6 +46,8 @@ const CLEAR: wgpu::Color = wgpu::Color { r: 18.0 / 255.0, g: 12.0 / 255.0, b: 30
 /// Tamanho de rasterização do atlas da fonte (o texto é escalado a partir daqui).
 const FONT_BASE_PX: f32 = 32.0;
 const ATLAS_W: u32 = 512;
+/// As fontes extras aparecem maiores (textos do fundo do Freeplay).
+const EXTRA_BASE_PX: f32 = 48.0;
 
 const SHADER: &str = r#"
 struct U { screen: vec2<f32>, pad: vec2<f32> };
@@ -227,18 +229,31 @@ pub enum PresentChoice {
 }
 
 impl PresentChoice {
-    /// Lê `name` do ambiente; ausente ou inválido = `Fifo` (com aviso se inválido).
-    pub fn from_env(name: &str) -> Self {
-        match std::env::var(name).map(|v| v.trim().to_ascii_lowercase()) {
-            Ok(v) if v == "mailbox" => Self::Mailbox,
-            Ok(v) if v == "immediate" => Self::Immediate,
-            Ok(v) if v == "fifo" || v.is_empty() => Self::Fifo,
-            Ok(v) => {
-                eprintln!("[wgpu] {name}='{v}' inválido (fifo|mailbox|immediate): usando fifo");
-                Self::Fifo
-            }
-            Err(_) => Self::Fifo,
+    /// `fifo`, `mailbox` ou `immediate`, sem diferenciar maiúsculas.
+    pub fn parse(v: &str) -> Option<Self> {
+        let modes = [("fifo", Self::Fifo), ("mailbox", Self::Mailbox), ("immediate", Self::Immediate)];
+        modes.into_iter().find(|(n, _)| v.trim().eq_ignore_ascii_case(n)).map(|(_, m)| m)
+    }
+
+    /// O pedido em `name`. `None` = ausente, vazio ou inválido (com aviso): vale o padrão ([`default_for`](Self::default_for)).
+    pub fn requested(name: &str) -> Option<Self> {
+        let v = std::env::var(name).ok().filter(|v| !v.trim().is_empty())?;
+        let choice = Self::parse(&v);
+        if choice.is_none() {
+            eprintln!("[wgpu] {name}='{v}' inválido (fifo|mailbox|immediate): usando o padrão");
         }
+        choice
+    }
+
+    /// Sem pedido: Mailbox numa janela Wayland, onde o FIFO prende o jogo quando o compositor perde uma atualização; FIFO no
+    /// resto. A superfície que não aceita Mailbox cai em FIFO ([`WgpuPainter::new`]).
+    pub fn default_for(wayland: bool) -> Self {
+        if wayland { Self::Mailbox } else { Self::Fifo }
+    }
+
+    /// [`requested`](Self::requested), ou `Fifo`.
+    pub fn from_env(name: &str) -> Self {
+        Self::requested(name).unwrap_or(Self::Fifo)
     }
 
     fn mode(self) -> wgpu::PresentMode {
@@ -257,6 +272,8 @@ pub struct PresentTimes {
     pub acquire: Duration,
     /// Upload de vértices + render pass + `queue.submit`.
     pub encode_submit: Duration,
+    /// Espera pela GPU, só com `MOONLUA_FRAME_SYNC=1`.
+    pub gpu: Duration,
     /// `SurfaceTexture::present()`.
     pub present: Duration,
     /// `false` = swapchain indisponível (ocluso/timeout/outdated): nada foi desenhado.
@@ -265,7 +282,7 @@ pub struct PresentTimes {
 
 impl PresentTimes {
     pub fn total(&self) -> Duration {
-        self.acquire + self.encode_submit + self.present
+        self.acquire + self.encode_submit + self.gpu + self.present
     }
 }
 
@@ -336,6 +353,8 @@ enum TexRef {
     Font,
     /// Atlas da fonte `Ui` do contrato (ProggyClean).
     UiFont,
+    /// Fontes extras do Select ([`CpuGfx::fonts`]).
+    ExtraFont(u32),
     Slot(u32),
     /// Textura do contrato (`TextureStore`).
     G2d(u32),
@@ -429,6 +448,8 @@ pub struct WgpuPainter {
     used: Vec<u32>,
     /// Fonte do Select (`vcr.ttf` ou embutida), `base_px` = tamanho de rasterização.
     font: GlyphTable,
+    /// Uma por entrada de [`CpuGfx::fonts`]; `None` = arquivo ruim (vale a do Select).
+    extra_fonts: Vec<Option<(GlyphTable, wgpu::BindGroup, wgpu::Texture)>>,
     /// Fonte `Ui` do contrato (ProggyClean embutida).
     ui_font: GlyphTable,
     /// Cor de limpeza do frame (o `submit` do contrato pode trocar; o do Select volta ao fundo do Select).
@@ -478,6 +499,8 @@ pub struct WgpuPainter {
     /// Fonte que foi para o atlas (`vcr.ttf`, embutida ou blocos).
     pub font_origin: FontOrigin,
     pub present_mode: wgpu::PresentMode,
+    /// Diagnóstico: espera a GPU a cada quadro (`MOONLUA_FRAME_SYNC`).
+    gpu_sync: bool,
     pub format: wgpu::TextureFormat,
     pub uploads: u32,
     pub upload_time: Duration,
@@ -564,6 +587,14 @@ pub fn find_select_font(roots: &super::vfs::Roots) -> Option<std::path::PathBuf>
         hits.sort(); // determinístico: `vcr.ttf` antes de `vcr osd mono.ttf`
         hits.into_iter().next()
     })
+}
+
+fn pipe_of(blend: Blend) -> Pipe {
+    match blend {
+        Blend::Alpha => Pipe::Alpha,
+        Blend::Additive => Pipe::Additive,
+        Blend::Multiply => Pipe::Multiply,
+    }
 }
 
 fn parse_font(bytes: Vec<u8>, what: &str) -> Option<fontdue::Font> {
@@ -883,7 +914,7 @@ impl WgpuPainter {
         let present_mode = if caps.present_modes.contains(&want) {
             want
         } else {
-            eprintln!("[wgpu] present mode {want:?} não suportado ({:?}); usando Fifo", caps.present_modes);
+            eprintln!("[wgpu] {want:?} não suportado aqui (há {:?}); usando Fifo", caps.present_modes);
             wgpu::PresentMode::Fifo
         };
         let size = window.inner_size();
@@ -1057,6 +1088,7 @@ impl WgpuPainter {
             batches: Vec::with_capacity(256),
             used: Vec::with_capacity(64),
             font: GlyphTable { glyphs, base_px: font_line },
+            extra_fonts: Vec::new(),
             ui_font: GlyphTable { glyphs: ui_glyphs, base_px: ui_line },
             clear: CLEAR,
             reconfigure: false,
@@ -1096,6 +1128,7 @@ impl WgpuPainter {
             backend_note,
             font_origin,
             present_mode,
+            gpu_sync: crate::frame_log::wants_gpu_sync(),
             format,
             uploads: 0,
             upload_time: Duration::ZERO,
@@ -1167,7 +1200,7 @@ impl WgpuPainter {
             if w == 0 || h == 0 || img.bytes.len() < (w * h * 4) as usize {
                 continue;
             }
-            self.put_slot(id, ident, w, h, &img.bytes);
+            self.put_slot(id, ident, w, h, &img.bytes, false);
             self.upload_time += t0.elapsed();
             sent += 1;
         }
@@ -1179,6 +1212,15 @@ impl WgpuPainter {
     /// Depois do aquecimento: só compara gerações (sem alocar).
     pub fn sync_cpu_textures(&mut self, gfx: &mut CpuGfx) -> u32 {
         let mut sent = 0;
+        while let Some(path) = gfx.fonts.get(self.extra_fonts.len()) {
+            let loaded = std::fs::read(path).ok().and_then(|b| parse_font(b, &path.display().to_string())).map(|f| {
+                let (px, h, glyphs) = raster_atlas(&f, EXTRA_BASE_PX);
+                let (tex, bind) =
+                    upload_texture(&self.device, &self.queue, &self.tex_layout, &self.sampler, "font-extra", ATLAS_W, h, wgpu::TextureFormat::R8Unorm, 1, &px);
+                (GlyphTable { glyphs, base_px: EXTRA_BASE_PX }, bind, tex)
+            });
+            self.extra_fonts.push(loaded);
+        }
         for i in 0..self.used.len() {
             let id = self.used[i];
             let Some(t) = gfx.texture(TextureId(id)) else { continue };
@@ -1186,7 +1228,7 @@ impl WgpuPainter {
             if matches!(self.slots.get(id as usize), Some(Some(g)) if g.ident == ident) {
                 continue;
             }
-            let (w, h) = (t.w, t.h);
+            let (w, h, nearest) = (t.w, t.h, t.nearest);
             let t0 = Instant::now();
             let Some(px) = gfx.take_pixels(TextureId(id)) else {
                 // Já subiu antes numa geração que a GPU perdeu (não deveria acontecer): fica branco.
@@ -1195,20 +1237,21 @@ impl WgpuPainter {
             if w == 0 || h == 0 || px.len() < (w as usize) * (h as usize) * 4 {
                 continue;
             }
-            self.put_slot(id, ident, w, h, &px);
+            self.put_slot(id, ident, w, h, &px, nearest);
             self.upload_time += t0.elapsed();
             sent += 1;
         }
         sent
     }
 
-    fn put_slot(&mut self, id: u32, ident: TexIdent, w: u32, h: u32, rgba: &[u8]) {
+    fn put_slot(&mut self, id: u32, ident: TexIdent, w: u32, h: u32, rgba: &[u8], nearest: bool) {
+        let sampler = if nearest { &self.sampler_nearest } else { &self.sampler };
         let max = self.device.limits().max_texture_dimension_2d;
         if w > max || h > max {
             eprintln!("[wgpu] textura {id} ({w}×{h}) maior que o limite da GPU ({max}): fica branca");
             return;
         }
-        let (tex, bind) = upload_texture(&self.device, &self.queue, &self.tex_layout, &self.sampler, "vfs", w, h, wgpu::TextureFormat::Rgba8Unorm, 4, rgba);
+        let (tex, bind) = upload_texture(&self.device, &self.queue, &self.tex_layout, sampler, "vfs", w, h, wgpu::TextureFormat::Rgba8Unorm, 4, rgba);
         if self.slots.len() <= id as usize {
             self.slots.resize_with(id as usize + 1, || None);
         }
@@ -1334,6 +1377,10 @@ impl WgpuPainter {
                     TexRef::White => &self.white_bind,
                     TexRef::Font => &self.font_bind,
                     TexRef::UiFont => &self.ui_font_bind,
+                    TexRef::ExtraFont(i) => match self.extra_fonts.get(i as usize) {
+                        Some(Some((_, bind, _))) => bind,
+                        _ => &self.white_bind,
+                    },
                     TexRef::Slot(id) => match self.slots.get(id as usize) {
                         Some(Some(g)) => &g.bind,
                         _ => &self.white_bind,
@@ -1362,13 +1409,19 @@ impl WgpuPainter {
             pass.draw(0..3, 0..1);
         }
         self.queue.submit(std::iter::once(enc.finish()));
+        let submitted = Instant::now();
+        if self.gpu_sync && let Err(e) = self.device.poll(wgpu::PollType::wait_indefinitely()) {
+            eprintln!("[wgpu] espera da GPU falhou: {e}");
+            self.gpu_sync = false;
+        }
         let t2 = Instant::now();
         self.window.pre_present_notify();
         self.queue.present(frame);
         let t3 = Instant::now();
 
         times.acquire = t1 - t0;
-        times.encode_submit = t2 - t1;
+        times.encode_submit = submitted - t1;
+        times.gpu = t2 - submitted;
         times.present = t3 - t2;
         times.presented = true;
         times
@@ -1419,33 +1472,27 @@ impl WgpuPainter {
                 *q = [cx + dx * cs - dy * sn, cy + dx * sn + dy * cs];
             }
         }
-        let pipe = match blend {
-            Blend::Alpha => Pipe::Alpha,
-            Blend::Additive => Pipe::Additive,
-            Blend::Multiply => Pipe::Multiply,
-        };
+        let pipe = pipe_of(blend);
         if !self.used.contains(&tex.0) {
             self.used.push(tex.0);
         }
         self.quad(pipe, TexRef::Slot(tex.0), p, uv, color);
     }
 
-    #[inline]
-    fn glyph(&self, c: char) -> Glyph {
-        self.font.glyph(c)
-    }
-
-    fn measure(&self, s: &str, scale: f32) -> f32 {
-        self.font.measure(s, scale)
+    /// Tabela e atlas da fonte `id`; a que falta cai na do Select.
+    fn font_of(&self, id: FontId) -> (&GlyphTable, TexRef) {
+        let extra = id.0.checked_sub(2).and_then(|i| Some((self.extra_fonts.get(i as usize)?.as_ref()?, i)));
+        extra.map_or((&self.font, TexRef::Font), |((t, _, _), i)| (t, TexRef::ExtraFont(i)))
     }
 
     fn text(&mut self, cmd: &DrawCmd, list: &DrawList) {
-        let DrawCmd::Text { size, x, y, color, clip_w, align, start, len, .. } = *cmd else { return };
+        let DrawCmd::Text { font, size, x, y, color, clip_w, align, start, len } = *cmd else { return };
         let s = list.text_of(start, len);
-        let scale = size / self.font.base_px;
-        let w = self.measure(s, scale);
+        let (table, tex) = self.font_of(font);
+        let scale = size / table.base_px;
+        let w = table.measure(s, scale);
         let clipped = clip_w > 0.0 && w > clip_w;
-        let s = if clipped { fit_prefix(s, clip_w, |t| self.measure(t, scale)) } else { s };
+        let s = if clipped { fit_prefix(s, clip_w, |t| table.measure(t, scale)) } else { s };
         let left = if clipped {
             clip_span(x, clip_w, align).0
         } else {
@@ -1459,14 +1506,14 @@ impl WgpuPainter {
         let base = y + size * 0.8;
         let mut pen = left;
         for c in s.chars() {
-            let g = self.glyph(c);
+            let g = self.font_of(font).0.glyph(c);
             if g.dw > 0.0 && g.dh > 0.0 {
                 let gx = pen + g.xmin * scale;
                 let gy = base - (g.ymin + g.dh) * scale;
                 let (gw, gh) = (g.dw * scale, g.dh * scale);
                 let p = [[gx, gy], [gx + gw, gy], [gx + gw, gy + gh], [gx, gy + gh]];
                 let uv = [[g.u, g.v], [g.u + g.w, g.v], [g.u + g.w, g.v + g.h], [g.u, g.v + g.h]];
-                self.quad(Pipe::Text, TexRef::Font, p, uv, color);
+                self.quad(Pipe::Text, tex, p, uv, color);
             }
             pen += g.adv * scale;
         }
@@ -1516,6 +1563,16 @@ impl Painter for WgpuPainter {
                         continue;
                     }
                     self.sprite(tex, src, dst, rot, color, blend, rotated);
+                }
+                DrawCmd::Quad { tex, p, uv, color, blend } => {
+                    if tex.0 == 0 || !p.iter().flatten().all(|v| v.is_finite()) {
+                        self.pending.skipped += 1;
+                        continue;
+                    }
+                    if !self.used.contains(&tex.0) {
+                        self.used.push(tex.0);
+                    }
+                    self.quad(pipe_of(blend), TexRef::Slot(tex.0), p, uv, color);
                 }
                 DrawCmd::Text { size, x, y, len, .. } => {
                     if !(size > 0.0 && x.is_finite() && y.is_finite()) || len == 0 {
@@ -1624,14 +1681,27 @@ impl WgpuPainter {
 impl TextureStore for WgpuPainter {
     /// Decodifica na CPU (`macroquad::texture::Image`, sem contexto do macroquad) e sobe na hora.
     fn load_image(&mut self, path: &Path, filter: crate::gfx::Filter) -> Result<Tex, GfxError> {
-        let bytes = std::fs::read(path).map_err(|source| GfxError::Io { path: path.display().to_string(), source })?;
-        let img = macroquad::texture::Image::from_file_with_format(&bytes, None)
-            .map_err(|e| GfxError::Decode { path: path.display().to_string(), reason: e.to_string() })?;
+        let img = crate::preload::image(path).map_err(|reason| GfxError::Decode { path: path.display().to_string(), reason })?;
         self.insert_g2d(u32::from(img.width), u32::from(img.height), &img.bytes, filter)
     }
 
     fn upload_rgba(&mut self, w: u32, h: u32, rgba: &[u8], filter: crate::gfx::Filter) -> Result<Tex, GfxError> {
         self.insert_g2d(w, h, rgba, filter)
+    }
+
+    fn update_rgba(&mut self, id: TexId, w: u32, h: u32, rgba: &[u8]) -> bool {
+        let Some(Some(t)) = self.g2d.get(id.0 as usize) else { return false };
+        let size = t._tex.size();
+        let same = (size.width, size.height) == (w, h) && rgba.len() == (w as usize) * (h as usize) * 4;
+        if same {
+            self.queue.write_texture(
+                t._tex.as_image_copy(),
+                rgba,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
+                size,
+            );
+        }
+        same
     }
 
     fn release(&mut self, id: TexId) {
@@ -1807,6 +1877,13 @@ mod tests {
         assert_ne!((g[b'A' as usize].u, g[b'A' as usize].v), (g[b'B' as usize].u, g[b'B' as usize].v));
         // Controle sem glifo cai no '?'.
         assert_eq!(g[7].u, g[b'?' as usize].u);
+    }
+
+    #[test]
+    fn present_mode_names_and_defaults() {
+        use PresentChoice::{Fifo, Immediate, Mailbox};
+        assert_eq!(["fifo", " MailBox ", "IMMEDIATE", "vsync", ""].map(PresentChoice::parse), [Some(Fifo), Some(Mailbox), Some(Immediate), None, None]);
+        assert_eq!([PresentChoice::default_for(true), PresentChoice::default_for(false)], [Mailbox, Fifo]);
     }
 
     #[test]

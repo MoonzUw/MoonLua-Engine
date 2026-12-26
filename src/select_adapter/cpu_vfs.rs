@@ -20,10 +20,11 @@ use std::sync::Arc;
 
 use macroquad::math::Vec2;
 use moonz_select::engine::Rect as SRect;
-use moonz_select::engine::{SpriteFrame, Vfs};
+use moonz_select::engine::{Rig, RigMark, SpriteFrame, Vfs};
 use moonz_select::ids::{FontId, SoundId, TextureId};
 
-use super::vfs::{animate_source, sparrow_frames, AtlasSource, BakePlan, Roots, SoundTable};
+use super::rig::RigHost;
+use super::vfs::{animate_source, is_pixel_art, sparrow_frames, white_key, whiten, AtlasSource, BakePlan, Roots, SoundTable};
 use super::wgpu_painter::find_select_font;
 use crate::animate::{AnimSource, AnimateAtlas, PieceRole};
 use crate::sparrow::SparrowAtlas;
@@ -47,7 +48,10 @@ impl Rgba {
 
     /// Decodifica um PNG (ou outro formato que o `image` do macroquad entenda).
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
-        let img = macroquad::texture::Image::from_file_with_format(bytes, None).map_err(|e| e.to_string())?;
+        Self::from_image(macroquad::texture::Image::from_file_with_format(bytes, None).map_err(|e| e.to_string())?)
+    }
+
+    fn from_image(img: macroquad::texture::Image) -> Result<Self, String> {
         let (w, h) = (u32::from(img.width), u32::from(img.height));
         if w == 0 || h == 0 || img.bytes.len() < (w as usize) * (h as usize) * 4 {
             return Err(format!("imagem vazia ou truncada ({w}×{h})"));
@@ -56,8 +60,7 @@ impl Rgba {
     }
 
     pub fn load(path: &Path) -> Result<Self, String> {
-        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        Self::decode(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+        crate::preload::image(path).and_then(Self::from_image).map_err(|e| format!("{}: {e}", path.display()))
     }
 
     #[inline]
@@ -223,6 +226,8 @@ pub struct CpuTex {
     pixels: Option<Vec<u8>>,
     /// Identidade única por carga: slots são reaproveitados após o unload.
     pub generation: u64,
+    /// Sem suavização (ícones pixelados).
+    pub nearest: bool,
 }
 
 impl CpuTex {
@@ -242,6 +247,8 @@ pub struct CpuGfx {
     free: Vec<u32>,
     by_key: HashMap<Box<str>, u32>,
     next_gen: u64,
+    /// Fontes além da VCR, na ordem do `FontId` (a primeira é `FontId(2)`): o `WgpuPainter` monta um atlas para cada.
+    pub fonts: Vec<PathBuf>,
 }
 
 impl Default for CpuGfx {
@@ -261,10 +268,11 @@ impl CpuGfx {
             }
         }
         Self {
-            slots: vec![Slot { tex: Some(CpuTex { w: 8, h: 8, pixels: Some(px), generation: 0 }), key: None, refs: 1 }],
+            slots: vec![Slot { tex: Some(CpuTex { w: 8, h: 8, pixels: Some(px), generation: 0, nearest: true }), key: None, refs: 1 }],
             free: Vec::new(),
             by_key: HashMap::new(),
             next_gen: 1,
+            fonts: Vec::new(),
         }
     }
 
@@ -292,7 +300,7 @@ impl CpuGfx {
     fn insert(&mut self, key: Box<str>, img: Rgba) -> TextureId {
         let generation = self.next_gen;
         self.next_gen += 1;
-        let slot = Slot { tex: Some(CpuTex { w: img.w, h: img.h, pixels: Some(img.px), generation }), key: Some(key.clone()), refs: 1 };
+        let slot = Slot { tex: Some(CpuTex { w: img.w, h: img.h, pixels: Some(img.px), generation, nearest: is_pixel_art(Path::new(key.trim_end_matches("#branco"))) }), key: Some(key.clone()), refs: 1 };
         let i = match self.free.pop() {
             Some(i) if (i as usize) < self.slots.len() => {
                 self.slots[i as usize] = slot;
@@ -319,6 +327,21 @@ impl CpuGfx {
                 None
             }
         }
+    }
+
+    /// Como [`acquire`](Self::acquire), com todos os pixels brancos (o alfa fica).
+    fn acquire_white(&mut self, path: &Path) -> Option<TextureId> {
+        let key: Box<str> = white_key(path).into();
+        if let Some(id) = self.retain_key(&key) {
+            return Some(id);
+        }
+        let mut img = Rgba::load(path).ok()?;
+        whiten(&mut img.px);
+        Some(self.insert(key, img))
+    }
+
+    fn path_of(&self, id: TextureId) -> Option<PathBuf> {
+        self.slots.get(id.0 as usize)?.key.as_deref().map(PathBuf::from).filter(|p| p.is_file())
     }
 
     fn release(&mut self, id: TextureId) {
@@ -442,6 +465,22 @@ impl CpuVfs {
     }
 }
 
+impl RigHost for CpuVfs {
+    fn retain(&mut self, key: &str) -> Option<TextureId> {
+        self.gfx.retain_key(key)
+    }
+    fn map(&mut self, path: &Path, white: bool) -> Option<TextureId> {
+        if white { self.gfx.acquire_white(path) } else { self.gfx.acquire(path) }
+    }
+    fn bake(&mut self, atlas: &AnimateAtlas, images: &[PathBuf], source: &AnimSource, pages: &[(String, BakePlan)]) -> Option<Vec<TextureId>> {
+        let maps = images.iter().map(|p| Rgba::load(p).map_err(|e| eprintln!("[select/cpu] {e}"))).collect::<Result<Vec<_>, _>>().ok()?;
+        Some(pages.iter().map(|(key, plan)| self.gfx.insert(key.as_str().into(), bake_animate(atlas, source, plan, &maps))).collect())
+    }
+    fn drop_texture(&mut self, id: TextureId) {
+        self.gfx.release(id);
+    }
+}
+
 impl Vfs for CpuVfs {
     fn load_texture(&mut self, logical: &str) -> Option<TextureId> {
         let Some(path) = self.roots.image(logical) else {
@@ -462,7 +501,7 @@ impl Vfs for CpuVfs {
         })
     }
 
-    /// O backend wgpu tem um atlas de fonte só: aqui só se registra o arquivo (e se ele abre
+    /// Os atlas de fonte são do `WgpuPainter`: aqui só se registra o arquivo (e se ele abre
     /// como TTF/OTF), para o `UiAssets` saber se caiu no fallback.
     fn load_font(&mut self, logical: &str) -> Option<FontId> {
         let path = if logical == "fonts/vcr" { find_select_font(&self.roots) } else { self.roots.font_file(logical) }?;
@@ -471,8 +510,34 @@ impl Vfs for CpuVfs {
             eprintln!("[select/cpu] fonte inválida {}: {e}", path.display());
             return None;
         }
+        if logical != "fonts/vcr" {
+            let i = self.gfx.fonts.iter().position(|p| *p == path).unwrap_or_else(|| {
+                self.gfx.fonts.push(path);
+                self.gfx.fonts.len() - 1
+            });
+            return Some(FontId(i as u32 + 2));
+        }
         self.font_path = Some(path);
         Some(FontId(1))
+    }
+
+    fn load_rig(&mut self, atlas: &str, labels: &[&str], mark: RigMark) -> Option<Rig> {
+        let dirs = self.roots.animate_dirs(atlas);
+        super::rig::load(self, dirs, labels, mark)
+    }
+
+    fn text_width(&self, font: FontId, size: f32, s: &str) -> f32 {
+        let extra = font.0.checked_sub(2).and_then(|i| self.gfx.fonts.get(i as usize));
+        let bytes = extra.or(self.font_path.as_ref()).and_then(|p| std::fs::read(p).ok());
+        match bytes.and_then(|b| fontdue::Font::from_bytes(b, fontdue::FontSettings::default()).ok()) {
+            Some(f) => s.chars().map(|c| f.metrics(c, size).advance_width).sum(),
+            None => s.chars().count() as f32 * size * 0.6,
+        }
+    }
+
+    fn load_white(&mut self, tex: TextureId) -> Option<TextureId> {
+        let path = self.gfx.path_of(tex)?;
+        self.gfx.acquire_white(&path)
     }
 
     fn resolve_sound(&mut self, logical: &str) -> Option<SoundId> {

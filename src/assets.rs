@@ -26,7 +26,7 @@ pub const ASSET_ROOTS: [&str; 3] = ["assets", "assets/preload", "assets/shared"]
 
 /// Semanas do pacote em `dependencies/` que o jogo expõe (Story, Freeplay e músicas). As outras semanas do pacote
 /// ficam invisíveis; personagens, cenários e imagens dele valem para qualquer música que os peça.
-pub const DEPENDENCY_WEEKS: [&str; 6] = ["tutorial", "week4", "week5", "week6", "week7", "weekend1"];
+pub const DEPENDENCY_WEEKS: [&str; 9] = ["tutorial", "week1", "week2", "week3", "week4", "week5", "week6", "week7", "weekend1"];
 
 /// Se `./assets` não existir, muda o diretório de trabalho para a pasta do
 /// jogo achada a partir do executável (a própria pasta ou até 3 acima, para

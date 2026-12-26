@@ -3,8 +3,10 @@
 
 use std::collections::HashMap;
 
-use crate::engine::SpriteFrame;
+use crate::assets::DigitSet;
+use crate::engine::{Rig, SpriteFrame};
 use crate::ids::*;
+use crate::view::painter::Blend;
 
 pub const MAX_CHARS: usize = 64;
 pub const GRID_SLOTS: usize = 9;
@@ -39,6 +41,82 @@ pub struct GfAnims {
     pub deselect: AnimId,
 }
 
+/// Uma animação do DJ do Freeplay: índice em `Rig::anims` e `offsets` do JSON do personagem.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DjAnim {
+    pub anim: usize,
+    pub offset: [f32; 2],
+}
+
+/// DJ do Freeplay (`freeplayDJ` do `data/players/<k>.json`) como atlas do Animate.
+#[derive(Clone, Debug)]
+pub struct DjDef {
+    pub rig: Rig,
+    /// `useAnimatePosition`/`applyStageMatrix`: vale a posição do Animate; sem isso, os `offsets` são a posição na tela.
+    pub on_stage: bool,
+    pub idle: DjAnim,
+    pub intro: Option<DjAnim>,
+    pub confirm: Option<DjAnim>,
+    pub char_select: Option<DjAnim>,
+}
+
+#[derive(Clone, Debug)]
+pub enum CardKind {
+    /// `BGScrollingText`: `step` = distância entre as repetições, `speed` = px por quadro de 1/60 s (positivo anda para a
+    /// esquerda).
+    Text { font: FontId, size: f32, text: Box<str>, step: f32, speed: f32, width: f32 },
+    /// Imagem; com `gap` ela se repete no eixo que anda (`FlxBackdrop`).
+    Image { frame: SpriteFrame, scale: [f32; 2], velocity: [f32; 2], gap: Option<[f32; 2]>, flip_x: bool },
+    /// Brilho da batida: acende e apaga (`dark`: apaga e acende).
+    Beat { frame: SpriteFrame, dark: bool },
+}
+
+/// Camada do cartão atrás do DJ. `(x, y)` do Flixel.
+#[derive(Clone, Debug)]
+pub struct CardLayer {
+    pub kind: CardKind,
+    pub x: f32,
+    pub y: f32,
+    /// 0xRRGGBBAA.
+    pub color: u32,
+    pub blend: Blend,
+}
+
+/// O que cobre o cartão quando a música é confirmada.
+#[derive(Clone, Debug)]
+pub enum CardConfirm {
+    Rig { rig: Rig, x: f32, y: f32 },
+    Frames { anim: AnimId, x: f32, y: f32, scale: f32, fps: f32 },
+}
+
+/// Cartão do Freeplay (`BackingCard`): cor, camadas de trás para a frente e o efeito da confirmação.
+#[derive(Clone, Debug)]
+pub struct CardDef {
+    pub color: u32,
+    /// Faixa laranja do cartão padrão.
+    pub bar: bool,
+    pub layers: Vec<CardLayer>,
+    pub confirm: Option<CardConfirm>,
+}
+
+impl Default for CardDef {
+    /// O `BackingCard` do jogo, sem script.
+    fn default() -> Self { Self { color: crate::tuning::layout::colors::PINK_BACK, bar: true, layers: Vec::new(), confirm: None } }
+}
+
+/// Disco à direita do Freeplay (`data/ui/freeplay/albums/<id>.json`).
+#[derive(Clone, Debug)]
+pub struct AlbumDef {
+    pub art: Option<SpriteFrame>,
+    pub title_idle: Option<AnimId>,
+    pub title_switch: Option<AnimId>,
+    pub title_offset: [f32; 2],
+    /// Texto do canto direito.
+    pub ost: Box<str>,
+}
+
+pub const NO_ALBUM: u16 = u16::MAX;
+
 #[derive(Clone, Debug)]
 pub struct CharacterDef {
     pub id: CharId,
@@ -58,6 +136,13 @@ pub struct CharacterDef {
     /// `None` = o pacote/JSON não traz GF para este personagem: nada é desenhado.
     pub gf: Option<GfAnims>,
     pub dj_idle: AnimId,
+    /// Retrato e GF por pedaços; com eles, `portrait_*` e `gf` ficam vazios.
+    pub portrait_rig: Option<Rig>,
+    pub gf_rig: Option<Rig>,
+    pub dj: Option<DjDef>,
+    pub card: CardDef,
+    /// Silhueta branca de `icon_idle`/`icon_confirm` (contorno do ícone escolhido).
+    pub icon_white: Option<TextureId>,
     /// Bitmask de `CharId` cujas músicas este personagem pode jogar (inclui ele mesmo).
     pub owned_mask: u64,
     /// `showUnownedChars` do V-Slice: mostra músicas de outros personagens também.
@@ -87,6 +172,9 @@ pub struct StyleDef {
     /// RGBA do texto do capsule (`capsuleTextColors[0]`).
     pub text_color: u32,
     pub start_delay: f32,
+    /// `numbersAsset` (recorde) e `selectorAsset` (setas da dificuldade).
+    pub numbers: Option<DigitSet>,
+    pub selector: Option<AnimId>,
 }
 
 // ---------------------------------------------------------------------------
@@ -116,6 +204,8 @@ pub struct DiffEntry {
     /// Quais personagens jogam esta variação (bitmask de `CharId`).
     pub players_mask: u64,
     pub preview: PreviewSpec,
+    /// Índice em [`Catalog::albums`] ou [`NO_ALBUM`].
+    pub album: u16,
 }
 
 #[derive(Clone, Debug)]
@@ -141,6 +231,7 @@ pub struct Catalog {
     pub chars: Vec<CharacterDef>,
     pub songs: Vec<SongDef>,
     pub styles: Vec<StyleDef>,
+    pub albums: Vec<AlbumDef>,
     pub diff_names: Vec<Box<str>>,
     /// Sprite do rótulo da dificuldade (EASY/NORMAL/HARD...) — pode ser placeholder.
     pub diff_sprites: Vec<AnimId>,
@@ -156,6 +247,7 @@ impl Catalog {
             chars: Vec::new(),
             songs: Vec::new(),
             styles: Vec::new(),
+            albums: Vec::new(),
             diff_names: Vec::new(),
             diff_sprites: Vec::new(),
             variation_names: Vec::new(),
@@ -265,14 +357,14 @@ impl Favorites {
 // Filtros (LetterSort)
 // ---------------------------------------------------------------------------
 
-/// Índices de filtro: 0 = FAV, 1 = ALL, 2.. = grupos de letras, último = `#`.
-/// \[est\] Os grupos exatos do V-Slice vêm do atlas `FreeplayLetter`; ajuste aqui.
-pub const FILTER_LABELS: [&str; 11] = ["FAV", "ALL", "A-B", "C-D", "E-H", "I-L", "M-N", "O-R", "S-T", "U-Z", "#"];
+/// Índices de filtro: 0 = FAV, 1 = ALL, 2.. = grupos de letras, último = `#` (a volta é a mesma do V-Slice: `#`, FAV, ALL...).
+/// Grupos do `FreeplayLetter` do V-Slice (`A-B_C-D_E-H_I-L_M-N_O-R_S_T_U-Z`).
+pub const FILTER_LABELS: [&str; 12] = ["FAV", "ALL", "A-B", "C-D", "E-H", "I-L", "M-N", "O-R", "S", "T", "U-Z", "#"];
 pub const FILTER_FAV: u8 = 0;
 pub const FILTER_ALL: u8 = 1;
-const GROUPS: [(u8, u8); 8] = [
+const GROUPS: [(u8, u8); 9] = [
     (b'A', b'B'), (b'C', b'D'), (b'E', b'H'), (b'I', b'L'),
-    (b'M', b'N'), (b'O', b'R'), (b'S', b'T'), (b'U', b'Z'),
+    (b'M', b'N'), (b'O', b'R'), (b'S', b'S'), (b'T', b'T'), (b'U', b'Z'),
 ];
 
 pub fn filter_matches(filter: u8, song: &SongDef, favs: &Favorites) -> bool {

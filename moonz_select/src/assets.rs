@@ -3,7 +3,7 @@
 //! Nenhuma função aqui entra em panic: se nada resolver, o resultado é a textura
 //! placeholder do VFS (com tamanho natural fornecido pelo chamador).
 
-use crate::engine::{Rect, SpriteFrame, Vfs};
+use crate::engine::{Rig, RigMark, Rect, SpriteFrame, Vfs};
 use crate::ids::{AnimId, FontId, TextureId};
 
 /// Referência a um sprite que pode estar ausente. Se `missing`, a view desenha
@@ -12,6 +12,14 @@ use crate::ids::{AnimId, FontId, TextureId};
 pub struct SpriteRef {
     pub frame: SpriteFrame,
     pub missing: bool,
+}
+
+impl SpriteRef {
+    /// Sem sprite nenhum (há outra arte no lugar).
+    pub const NONE: Self = Self {
+        frame: SpriteFrame { tex: TextureId::NONE, src: Rect::new(0.0, 0.0, 0.0, 0.0), off: [0.0; 2], full: [1.0; 2], rotated: false },
+        missing: true,
+    };
 }
 
 /// Conjunto de dígitos 0-9 (atlas) com fallback para texto.
@@ -104,6 +112,32 @@ impl AssetBank {
         id
     }
 
+    /// Atlas do Animate por pedaços ([`Vfs::load_rig`]); o banco guarda as texturas para o `release_all`.
+    pub fn rig(&mut self, vfs: &mut dyn Vfs, atlas: &str, labels: &[&str], mark: RigMark) -> Option<Rig> {
+        let r = vfs.load_rig(atlas, labels, mark).filter(|r| !r.anims.is_empty())?;
+        self.textures.extend_from_slice(&r.textures);
+        Some(r)
+    }
+
+    /// Silhueta branca de `tex` ([`Vfs::load_white`]).
+    pub fn white(&mut self, vfs: &mut dyn Vfs, tex: TextureId) -> Option<TextureId> {
+        let w = vfs.load_white(tex).filter(|_| tex != self.placeholder)?;
+        self.textures.push(w);
+        Some(w)
+    }
+
+    /// Imagem simples opcional: sem placeholder nem contagem de fallback.
+    pub fn image(&mut self, vfs: &mut dyn Vfs, path: &str) -> Option<SpriteFrame> {
+        self.try_whole_texture(vfs, &[(path, "")])
+    }
+
+    /// Fonte opcional.
+    pub fn try_font(&mut self, vfs: &mut dyn Vfs, path: &str) -> Option<FontId> {
+        let id = vfs.load_font(path)?;
+        self.fonts.push(id);
+        Some(id)
+    }
+
     /// Animação **só se o atlas existir** (Sparrow ou Animate). Sem placeholder e sem aceitar
     /// a textura inteira: um PNG de spritesheet sem XML não vira "animação" de 1 quadro.
     /// Para camadas opcionais (GF, backing animado, slide-in) que simplesmente não aparecem.
@@ -174,7 +208,8 @@ impl AssetBank {
         let mut ok = true;
         for (slot, prefix) in frames.iter_mut().zip(NAMES) {
             match self.try_frames(vfs, &[(atlas, prefix)]) {
-                Some(f) => *slot = f[0],
+                // Os algarismos do recorde acendem numa animação curta: vale o último quadro.
+                Some(f) => *slot = f[f.len() - 1],
                 None => { ok = false; break; }
             }
         }

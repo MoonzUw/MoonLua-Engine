@@ -19,6 +19,40 @@ pub const DEFAULT_WINDOW: usize = 16_384;
 /// Intervalos iniciais ignorados nos percentis (o mesmo número de frames de aquecimento do `FrameClock`).
 pub const WARMUP: u32 = 2;
 
+/// Nos últimos instantes gira a CPU em vez de dormir: o `sleep` do sistema erra ~1 ms.
+const SPIN: Duration = Duration::from_micros(1500);
+
+/// Segura o laço num ritmo fixo, sem acumular atraso: quadro que estourou o prazo recomeça a contagem dali.
+#[derive(Debug)]
+pub struct Pacer {
+    period: Duration,
+    next: Option<Instant>,
+}
+
+impl Pacer {
+    pub fn new(hz: f32) -> Self {
+        Self { period: Duration::from_secs_f32(1.0 / hz.clamp(10.0, 5000.0)), next: None }
+    }
+
+    /// Prazo do próximo quadro, dado que um terminou em `now`.
+    fn deadline(&mut self, now: Instant) -> Instant {
+        let at = self.next.map_or(now, |n| if n < now { now } else { n });
+        self.next = Some(at + self.period);
+        at
+    }
+
+    pub fn wait(&mut self) {
+        let end = self.deadline(Instant::now());
+        let left = end.saturating_duration_since(Instant::now());
+        if left > SPIN {
+            std::thread::sleep(left - SPIN);
+        }
+        while Instant::now() < end {
+            std::hint::spin_loop();
+        }
+    }
+}
+
 /// Coletor de uma sessão.
 #[derive(Debug)]
 pub struct FramePacing {
@@ -225,6 +259,19 @@ mod tests {
         for v in values {
             p.push_interval(v);
         }
+    }
+
+    #[test]
+    fn pacer_keeps_the_beat_and_forgives_a_late_frame() {
+        let mut p = Pacer::new(100.0);
+        let t = Instant::now();
+        let ms = |n| Duration::from_millis(n);
+        assert_eq!(p.deadline(t), t);
+        assert_eq!(p.deadline(t + ms(3)), t + ms(10));
+        assert_eq!(p.deadline(t + ms(12)), t + ms(20));
+        // Atrasou 25 ms: segue já, sem correr atrás dos perdidos.
+        assert_eq!(p.deadline(t + ms(55)), t + ms(55));
+        assert_eq!(p.deadline(t + ms(56)), t + ms(65));
     }
 
     #[test]

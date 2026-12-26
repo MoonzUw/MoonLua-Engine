@@ -59,7 +59,7 @@ mod app {
     static GLOBAL: CountingAlloc = CountingAlloc;
 
     pub fn main() {
-        let code = run(&RunOptions { allocs: Some(allocs_now), self_is_game: false });
+        let code = run(&RunOptions { allocs: Some(allocs_now), self_is_game: false, ..Default::default() });
         std::process::exit(code);
     }
 }

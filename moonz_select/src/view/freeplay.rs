@@ -6,13 +6,14 @@
 
 use crate::assets::AssetBank;
 use crate::engine::Rect;
-use crate::state::data::{Catalog, FILTER_LABELS, Rank};
-use crate::state::freeplay::{FpPhase, FpTouch, FreeplayState, NO_ENTRY};
+use crate::ids::DiffId;
+use crate::state::data::{AlbumDef, CardConfirm, CardDef, CardKind, Catalog, CharacterDef, DjAnim, DjDef, FILTER_LABELS, NO_ALBUM, Rank, StyleDef};
+use crate::state::freeplay::{FpExit, FpPhase, FpTouch, FreeplayState, NO_ENTRY};
 use crate::state::input::TouchFrame;
-use crate::tuning::layout::{ScreenMetrics, char_select::ICON_BASE, colors, freeplay as L};
+use crate::tuning::layout::{ScreenMetrics, colors, freeplay as L};
 use crate::tuning::timing::anim as A;
 use crate::view::anim::{Ease, progress, smooth_lerp};
-use crate::view::painter::{Align, Blend, DrawList, mul_color, with_alpha};
+use crate::view::painter::{Align, Blend, DrawList, Mark, corner_place, lerp_color, stage_place, with_alpha};
 use crate::view::ui_assets::UiAssets;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -44,7 +45,23 @@ pub struct FreeplayView {
     exit_t: f32,
     exiting: bool,
     score_shown: f32,
+    clear_shown: f32,
     bump: f32,
+    /// Quanto dura a entrada do DJ: o resto da tela só aparece no fim dela.
+    intro: f32,
+    /// Disco mostrado agora e há quanto tempo.
+    album: u16,
+    album_t: f32,
+    album_first: bool,
+    /// Última troca de dificuldade: de qual, para que lado e há quanto tempo.
+    diff_seq: u32,
+    diff: DiffId,
+    diff_from: DiffId,
+    diff_dir: i8,
+    diff_t: f32,
+    /// Tempo com a cápsula atual escolhida (o título comprido corre).
+    sel: usize,
+    sel_t: f32,
     // touch
     press_in_list: bool,
     press_capsule: Option<usize>,
@@ -66,6 +83,18 @@ impl FreeplayView {
             exit_t: 0.0,
             exiting: false,
             score_shown: 0.0,
+            clear_shown: 0.0,
+            intro: 0.0,
+            album: NO_ALBUM,
+            album_t: 0.0,
+            album_first: true,
+            diff_seq: 0,
+            diff: DiffId::NONE,
+            diff_from: DiffId::NONE,
+            diff_dir: 0,
+            diff_t: f32::MAX / 4.0,
+            sel: usize::MAX,
+            sel_t: 0.0,
             bump: 0.0,
             press_in_list: false,
             press_capsule: None,
@@ -103,15 +132,37 @@ impl FreeplayView {
     // Update
     // ------------------------------------------------------------------
 
-    pub fn update(&mut self, dt: f32, st: &FreeplayState, m: &ScreenMetrics) {
+    pub fn update(&mut self, dt: f32, st: &FreeplayState, cat: &Catalog, m: &ScreenMetrics) {
         self.t += dt;
+        self.intro = cat.character(st.character).and_then(|c| c.dj.as_ref()).and_then(|d| Some(d.rig.anims.get(d.intro?.anim)?.duration(A::CS_PORTRAIT_FPS))).unwrap_or(0.0);
+        self.album_t += dt;
+        let album = st.current_entry(cat).map_or(NO_ALBUM, |e| e.album);
+        if album != self.album && self.t >= self.intro {
+            self.album_first = self.album == NO_ALBUM && !st.from_char_select && self.t < self.intro + 1.0;
+            self.album = album;
+            self.album_t = 0.0;
+        }
+        self.diff_t += dt;
+        if st.pref_diff != self.diff {
+            let changed = st.diff_seq != self.diff_seq;
+            self.diff_from = self.diff;
+            self.diff = st.pref_diff;
+            self.diff_dir = if changed { st.diff_dir } else { 0 };
+            self.diff_t = if changed { 0.0 } else { f32::MAX / 4.0 };
+        }
+        self.diff_seq = st.diff_seq;
+        self.sel_t += dt;
+        if st.cur != self.sel {
+            self.sel = st.cur;
+            self.sel_t = 0.0;
+        }
         let n = st.list.len();
 
         if st.list_gen != self.list_gen {
             self.list_gen = st.list_gen;
             self.caps.clear();
             self.caps.resize(n, CapAnim::default());
-            let quick = st.from_char_select;
+            let quick = st.from_char_select || st.no_jump;
             for (k, c) in self.caps.iter_mut().enumerate() {
                 let (tx, ty) = Self::target(k as f32 + 1.0 - st.scroll, m);
                 *c = CapAnim { x: tx, y: ty, sx: 1.0, sy: 1.0, ..CapAnim::default() };
@@ -202,6 +253,12 @@ impl FreeplayView {
             self.score_shown = target;
         }
 
+        let target = st.current().map_or(0.0, |c| c.completion);
+        self.clear_shown = smooth_lerp(self.clear_shown, target, dt, A::CLEAR_LERP_DURATION, 0.01);
+        if (self.clear_shown - target).abs() < 0.01 {
+            self.clear_shown = target;
+        }
+
         // Beat do preview (sincronizado ao relógio de áudio no `state`).
         self.bump = (-st.beat.phase * A::BEAT_DECAY).exp();
     }
@@ -279,7 +336,7 @@ impl FreeplayView {
         }
         let (lx, ly) = (m.fp_cutout() * L::SONGS_POS_MULTI + L::LETTER_SORT.0, L::LETTER_SORT.1);
         for i in 0..5usize {
-            if Rect::new(lx + i as f32 * L::LETTER_W - 20.0, ly - 20.0, L::LETTER_W, 50.0).contains(t.x, t.y) {
+            if Rect::new(lx + i as f32 * L::LETTER_W, ly, 50.0, 50.0).contains(t.x, t.y) {
                 // As 5 letras visíveis centradas no filtro atual (como `LetterSort`).
                 out.tapped_filter = Some(Self::resolve_filter(st, i as u8));
             }
@@ -300,54 +357,236 @@ impl FreeplayView {
     // Draw
     // ------------------------------------------------------------------
 
+    /// Segundos desde que o DJ terminou de entrar (negativo = ainda entrando).
+    #[inline]
+    fn on(&self) -> f32 { self.t - self.intro }
+
+    /// Quanto uma peça anda para cima ao ir para a seleção de personagem (`exitMoversCharSel`).
+    fn lift(&self, st: &FreeplayState, amount: f32) -> f32 {
+        if matches!(st.phase, FpPhase::Exiting { to: FpExit::CharSelect, .. }) { amount * progress(Ease::BackIn, self.exit_t - 0.1, 0.8) } else { 0.0 }
+    }
+
+    /// Quanto uma peça anda para o lado ao voltar ao menu (`exitMovers`).
+    fn leave(&self, st: &FreeplayState, amount: f32, secs: f32) -> f32 {
+        if matches!(st.phase, FpPhase::Exiting { to: FpExit::Back, .. }) { amount * progress(Ease::ExpoIn, self.exit_t, secs) } else { 0.0 }
+    }
+
     pub fn draw(&self, st: &FreeplayState, cat: &Catalog, bank: &AssetBank, ui: &UiAssets, out: &mut DrawList) {
         let m = out.screen();
-        let style = cat
-            .character(st.character)
-            .and_then(|c| cat.style(c.skin(st.skin).style));
+        let def = cat.character(st.character);
+        let style = def.and_then(|c| cat.style(c.skin(st.skin).style));
+        let confirm = if let FpPhase::Confirming(t) = st.phase { Some(t) } else { None };
 
-        self.draw_background(st, cat, bank, style, out, &m);
+        out.rect(Rect::new(0.0, 0.0, m.width, m.height), colors::BLACK);
+        if let Some(def) = def {
+            self.draw_card(st, cat, def, bank, ui, out, confirm);
+            self.draw_dj(st, def, bank, out, confirm);
+        }
+        self.draw_difficulty(st, cat, bank, ui, out, &m);
+        self.draw_backing(st, style, ui, out, &m, confirm);
 
         // Cápsulas: de trás para frente; a selecionada por último.
         let n = st.list.len();
         for k in 0..n {
             if k != st.cur {
-                self.draw_capsule(k, st, cat, bank, ui, style, out);
+                self.draw_capsule(k, st, cat, bank, ui, style, out, None);
             }
         }
         if st.cur < n {
-            self.draw_capsule(st.cur, st, cat, bank, ui, style, out);
+            self.draw_capsule(st.cur, st, cat, bank, ui, style, out, confirm);
         }
 
-        self.draw_overhang_and_panels(st, cat, bank, ui, out, &m);
+        if self.on() >= 0.0 {
+            self.draw_album(st, cat, bank, ui, out, &m);
+            self.draw_score(st, style, ui, out, &m);
+            self.draw_letters(st, ui, out, &m);
+            self.draw_arrows(st, style, bank, ui, out, &m);
+        }
+        self.draw_overhang(st, cat, ui, out, &m);
 
         if self.exiting {
             let a = progress(Ease::QuadInOut, self.exit_t, crate::tuning::timing::logic::FP_EXIT);
             out.rect(Rect::new(0.0, 0.0, m.width, m.height), with_alpha(colors::BLACK, a));
         }
-        let enter = 1.0 - progress(Ease::QuartOut, self.t, 0.5);
-        if enter > 0.001 {
-            out.rect(Rect::new(0.0, 0.0, m.width, m.height), with_alpha(colors::BLACK, enter));
+    }
+
+    /// Cartão atrás do DJ (`BackingCard`): fundo, camadas do personagem e o clarão da confirmação.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_card(&self, st: &FreeplayState, cat: &Catalog, def: &CharacterDef, bank: &AssetBank, ui: &UiAssets, out: &mut DrawList, confirm: Option<f32>) {
+        let card: &CardDef = &def.card;
+        let on = self.on();
+        let width = ui.pink_back.map_or(L::BACKING_W, |f| f.full[0]);
+        let enter = if st.from_char_select { 0.0 } else { 1.0 - progress(Ease::QuartOut, self.t, A::FP_PANEL_SLIDE) };
+        let (x, y) = (-width * enter + self.leave(st, -width, 0.4), self.lift(st, -100.0));
+        // Os scripts que trocam o efeito inteiro (o do Pico) não escurecem o cartão.
+        let own_confirm = matches!(card.confirm, Some(CardConfirm::Rig { .. }));
+        let color = match confirm {
+            // O efeito próprio cobre o cartão inteiro; a sobra da borda fica preta.
+            Some(_) if own_confirm => 0,
+            Some(t) => lerp_color(0xFFD0D5FF, 0x171831FF, progress(Ease::QuadOut, t, 0.33)),
+            _ if on < 0.0 => 0xFFD4E9FF,
+            _ => card.color,
+        };
+        if color & 0xFF != 0 {
+            match &ui.pink_back {
+                Some(f) => out.frame(f, x, y, 1.0, 1.0, 0.0, color, Blend::Alpha),
+                None => out.rect(Rect::new(x, y, L::BACKING_W, 760.0), color),
+            }
+        }
+        if on < 0.0 {
+            return;
+        }
+        if card.bar && confirm.is_none() {
+            let y = L::CARD_BAR_Y + self.lift(st, -40.0);
+            if let Some(f) = &ui.pink_back {
+                let (w, h) = (f.full[0], L::CARD_BAR_H);
+                out.sprite_dst(f.tex, Rect::new(0.0, 0.0, w, h), Rect::new(x + 84.0, y, w, h), 0.0, 0xFEDA00FF, Blend::Alpha);
+            }
+            out.rect(Rect::new(x, y, 100.0, L::CARD_BAR_H), 0xFFD400FF);
+        }
+        let dy = self.lift(st, -60.0);
+        for l in &card.layers {
+            let (x, y) = (l.x + x, l.y + dy);
+            match &l.kind {
+                CardKind::Text { font, size, text, step, speed, width } if confirm.is_none() => {
+                    let from = -(speed * 60.0 * self.t).rem_euclid(step.max(1.0));
+                    let n = (width / step.max(1.0)).ceil() as i32 + 2;
+                    for k in 0..n.min(64) {
+                        out.text(*font, *size, x + from + k as f32 * step, pixel_font_y(ui, y, *size), l.color, 0.0, Align::Left, text);
+                    }
+                }
+                CardKind::Image { frame, scale, velocity, gap, flip_x } if !own_confirm || confirm.is_none() => {
+                    let sx = if *flip_x { -scale[0] } else { scale[0] };
+                    let mut put = |x: f32, y: f32| out.frame(frame, x, y, sx, scale[1], 0.0, l.color, l.blend);
+                    let Some(gap) = gap else {
+                        put(x, y);
+                        continue;
+                    };
+                    let vertical = velocity[0] == 0.0 && velocity[1] != 0.0;
+                    let i = usize::from(vertical);
+                    let period = (frame.full[i] * scale[i].abs() + gap[0]).max(8.0);
+                    let (first, span) = if vertical { (y, 720.0) } else { (x, width) };
+                    // Primeira repetição que ainda encosta na borda de cima/da esquerda.
+                    let start = (first + velocity[i] * self.t).rem_euclid(period) - period;
+                    for k in 0..((span / period) as i32 + 3).min(64) {
+                        let at = start + k as f32 * period;
+                        if vertical { put(x, at) } else { put(at, y) }
+                    }
+                }
+                CardKind::Beat { frame, dark } if confirm.is_none() => {
+                    let bpm = st.current_bpm(cat);
+                    let every = [1u32, 2, 4, 8][((bpm / 140.0) as usize).min(3)];
+                    let secs = ((st.beat.index % every) as f32 + st.beat.phase) * 60.0 / bpm;
+                    let a = if *dark { 0.6 * progress(Ease::QuartOut, secs, 18.0 / 24.0) } else { 0.8 * (1.0 - progress(Ease::QuartOut, secs, 16.0 / 24.0)) };
+                    out.frame(frame, x, y, 1.0, 1.0, 0.0, with_alpha(l.color, a), l.blend);
+                }
+                _ => {}
+            }
+        }
+        if let Some(t) = confirm {
+            self.draw_confirm(card, bank, ui, out, t, own_confirm);
+        }
+        // Clarão ao terminar a entrada.
+        if let Some(f) = ui.card_glow.as_ref().filter(|_| on < 0.45) {
+            let k = progress(Ease::SineOut, on, 0.45);
+            let s = 1.0 + 0.2 * k;
+            out.frame(f, -30.0, -30.0, s, s, 0.0, with_alpha(colors::WHITE, 1.0 - k), Blend::Additive);
         }
     }
 
-    fn draw_background(&self, st: &FreeplayState, cat: &Catalog, bank: &AssetBank, style: Option<&crate::state::data::StyleDef>, out: &mut DrawList, m: &ScreenMetrics) {
-        out.rect(Rect::new(0.0, 0.0, m.width, m.height), colors::PANEL_DARK);
-        out.rect(Rect::new(L::BACKING_START_X, 0.0, L::BACKING_W, m.height), colors::PINK_BACK);
-        if let Some(s) = style {
-            let f = &s.bg;
-            let h = m.height + 1.0;
-            let w = h * (f.full[0] / f.full[1].max(1.0));
-            out.frame_fit(f, Rect::new(L::BACKING_W * 0.74, 0.0, w, h), colors::WHITE);
+    fn draw_confirm(&self, card: &CardDef, bank: &AssetBank, ui: &UiAssets, out: &mut DrawList, t: f32, own: bool) {
+        if !own {
+            let late = t - 0.33;
+            if let Some(f) = &ui.confirm_glow2 {
+                let a = if late < 0.0 { 0.5 * progress(Ease::QuadOut, t, 0.33) } else { 0.6 };
+                out.frame(f, L::CONFIRM_GLOW.0, L::CONFIRM_GLOW.1, 1.0, 1.0, 0.0, with_alpha(colors::WHITE, a), Blend::Alpha);
+            }
+            if late >= 0.0 {
+                let k = (late / 0.5).min(1.0);
+                if let Some(f) = &ui.confirm_glow {
+                    out.frame(f, L::CONFIRM_GLOW.0, L::CONFIRM_GLOW.1, 1.0, 1.0, 0.0, with_alpha(colors::WHITE, 1.0 - k), Blend::Additive);
+                }
+                if let Some(f) = &ui.glowing_text {
+                    out.frame(f, L::GLOWING_TEXT.0, L::GLOWING_TEXT.1, 1.0, 1.0, 0.0, with_alpha(colors::WHITE, 1.0 - 0.6 * k), Blend::Additive);
+                }
+            }
+            if let Some((rig, a)) = ui.backing_text.as_ref().and_then(|r| Some((r, r.anims.first()?))) {
+                let f = (t * A::CS_PORTRAIT_FPS) as u32;
+                out.rig(rig, a, f, corner_place(a, L::BACKING_TEXT.0, L::BACKING_TEXT.1, 1.0), colors::WHITE, Blend::Alpha, Mark::Keep);
+            }
         }
-        // DJ (idle em loop), ancorado no centro-base; pulsa no beat do preview.
-        let dj = cat.character(st.character).and_then(|d| bank.frame_at(d.dj_idle, self.t, A::CS_PORTRAIT_FPS, true));
-        if let Some(f) = dj {
-            let s = (L::DJ_MAX_H / f.full[1].max(1.0)).min(1.0);
-            let pulse = 1.0 + A::BEAT_BUMP * self.bump;
+        match &card.confirm {
+            Some(CardConfirm::Rig { rig, x, y }) => {
+                if let Some(a) = rig.anims.first() {
+                    out.rig(rig, a, (t * A::CS_PORTRAIT_FPS) as u32, corner_place(a, *x, *y, 1.0), colors::WHITE, Blend::Alpha, Mark::Keep);
+                }
+            }
+            Some(CardConfirm::Frames { anim, x, y, scale, fps }) => {
+                if let Some(f) = bank.frame_at(*anim, t, *fps, true) {
+                    out.frame(&f, *x, *y, *scale, *scale, 0.0, colors::WHITE, Blend::Alpha);
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn draw_dj(&self, st: &FreeplayState, def: &CharacterDef, bank: &AssetBank, out: &mut DrawList, confirm: Option<f32>) {
+        let (dx, dy) = (self.leave(st, -700.0, 0.5), self.lift(st, -175.0));
+        if let Some(dj) = &def.dj {
+            let leaving = matches!(st.phase, FpPhase::Exiting { to: FpExit::CharSelect, .. });
+            // `(animação, tempo, repete)`.
+            let (a, t, looped) = match (confirm, leaving) {
+                (Some(t), _) if dj.confirm.is_some() => (dj.confirm, t, false),
+                (_, true) if dj.char_select.is_some() => (dj.char_select, self.exit_t, false),
+                _ if self.on() < 0.0 => (dj.intro, self.t, false),
+                _ => (Some(dj.idle), self.on(), true),
+            };
+            Self::put_dj(dj, a.unwrap_or(dj.idle), t, looped, dx, dy, out);
+            return;
+        }
+        // DJ por quadros (Sparrow): ancorado no centro-base; pulsa no beat do preview.
+        if let Some(f) = bank.frame_at(def.dj_idle, self.t, A::CS_PORTRAIT_FPS, true) {
+            let s = (L::DJ_MAX_H / f.full[1].max(1.0)).min(1.0) * (1.0 + A::BEAT_BUMP * self.bump);
             let (bx, by) = L::DJ_BOTTOM_CENTER;
-            out.frame(&f, bx - f.full[0] * 0.5, by - f.full[1], s * pulse, s * pulse, 0.0, colors::WHITE, Blend::Alpha);
+            out.frame(&f, bx - f.full[0] * 0.5 + dx, by - f.full[1] + dy, s, s, 0.0, colors::WHITE, Blend::Alpha);
         }
+    }
+
+    fn put_dj(dj: &DjDef, d: DjAnim, t: f32, looped: bool, dx: f32, dy: f32, out: &mut DrawList) {
+        let Some(a) = dj.rig.anims.get(d.anim) else { return };
+        let f = (t.max(0.0) * A::CS_PORTRAIT_FPS) as u32;
+        let f = if looped { f % a.len.max(1) } else { f };
+        let m = if dj.on_stage {
+            stage_place(&dj.rig, a, dx - d.offset[0], dy - d.offset[1], 1.0, 1.0)
+        } else {
+            corner_place(a, dx + d.offset[0], dy + d.offset[1], 1.0)
+        };
+        out.rig(&dj.rig, a, f, m, colors::WHITE, Blend::Alpha, Mark::Keep);
+    }
+
+    /// Arte de fundo do estilo com a borda esquerda inclinada (`AngleMask`); antes dela, a mesma forma em preto.
+    fn draw_backing(&self, st: &FreeplayState, style: Option<&StyleDef>, ui: &UiAssets, out: &mut DrawList, m: &ScreenMetrics, confirm: Option<f32>) {
+        let Some(f) = style.map(|s| &s.bg) else { return };
+        let on = self.on();
+        let k = (m.height + 1.0) / f.full[1].max(1.0);
+        let (w, h) = ((f.full[0] * k).max(m.width), f.full[1] * k);
+        let rest = ui.pink_back.map_or(L::BACKING_W, |p| p.full[0]) * L::BACKING_START;
+        let slide = if st.from_char_select { 0.0 } else { 1.0 - progress(Ease::QuintOut, self.t, 0.7) };
+        let x = rest + (m.width - rest) * slide + self.leave(st, m.width * 1.5, 0.4);
+        let y = self.lift(st, -100.0);
+        let slant = L::BACKING_SLANT * k;
+        let p = [[x, y], [x + w, y], [x + w, y + h], [x + slant, y + h]];
+        let tint = match confirm {
+            Some(t) if t < 0.33 => lerp_color(0xA8A8A8FF, 0x646464FF, t / 0.5),
+            Some(t) => lerp_color(0xCDCDCDFF, 0x555555FF, progress(Ease::ExpoOut, t - 0.33, 2.0)),
+            None if on < 0.0 => colors::BLACK,
+            None if st.from_char_select => colors::WHITE,
+            None => lerp_color(colors::BLACK, colors::WHITE, progress(Ease::ExpoOut, on, 0.6)),
+        };
+        // `src` da arte (atlas ou imagem inteira) nos mesmos pontos.
+        let (sx, sy) = (f.src.w / f.full[0].max(1.0), f.src.h / f.full[1].max(1.0));
+        let uv = p.map(|[px, py]| [f.src.x + ((px - x) / k * sx).min(f.src.w), f.src.y + (py - y) / k * sy]);
+        out.quad(f.tex, p, uv, tint, Blend::Alpha);
     }
 
     /// Retorna `true` se algo foi enviado (cápsula visível).
@@ -359,8 +598,9 @@ impl FreeplayView {
         cat: &Catalog,
         bank: &AssetBank,
         ui: &UiAssets,
-        style: Option<&crate::state::data::StyleDef>,
+        style: Option<&StyleDef>,
         out: &mut DrawList,
+        confirm: Option<f32>,
     ) -> bool {
         let Some(c) = self.caps.get(k) else { return false };
         let slot = &st.list[k];
@@ -386,23 +626,22 @@ impl FreeplayView {
 
         let text_a = if selected { 1.0 } else { L::TEXT_ALPHA_UNSELECTED };
         let rank_a = if selected { 1.0 } else { L::RANK_ALPHA_UNSELECTED };
-        let text_col = with_alpha(style.map_or(colors::CAPSULE_TEXT, |s| s.text_color), text_a);
+        let glow = style.map_or(colors::CAPSULE_TEXT, |s| s.text_color);
 
         // ---- Random ----
         if slot.is_random() {
-            out.text(ui.font_bold, L::TITLE_FONT, x + L::TITLE.0, y + L::TITLE.1, text_col, L::CLIP_BASE, Align::Left, "Random");
+            self.draw_title(out, ui, x, y, "Random", L::CLIP_BASE, glow, text_a, selected, confirm);
             return true;
         }
         let Some(song) = cat.song(slot.song) else { return true };
 
-        // ---- ícone do oponente ----
-        if let Some(f) = bank.frame_at(song.icon, self.t, A::CS_PORTRAIT_FPS, true) {
-            let s = L::PIXEL_ICON_SIZE / f.full[0].max(1.0);
-            // Ícone de vida (150 px) no lugar do pixelado: mesmo centro de um quadro pixelado de 50 px.
-            let center = |full: f32| (if full > L::HEALTH_ICON_MIN { ICON_BASE } else { full } - full * s) * 0.5;
-            let (ox, oy) = (center(f.full[0]), center(f.full[1]));
-            let tint = if selected { colors::WHITE } else { mul_color(colors::WHITE, 0xC8C8C8FF) };
-            out.frame(&f, x + L::PIXEL_ICON.0 + ox, y + L::PIXEL_ICON.1 + oy, s, s, 0.0, tint, Blend::Alpha);
+        // ---- ícone do oponente (`PixelatedIcon`, escala 2 em torno de x = 100: a borda direita fica em 160) ----
+        if let Some(f) = bank.frame_at(song.icon, self.t, A::CS_ICON_FPS, true) {
+            // Ícone de vida (150 px) no lugar do pixelado: no tamanho de um quadro pixelado de 50 px.
+            let s = if f.full[0] > L::HEALTH_ICON_MIN { 100.0 / f.full[0] } else { L::PIXEL_ICON_SCALE };
+            let (w, h) = (f.full[0] * s, f.full[1] * s);
+            let (ix, iy) = (x + L::PIXEL_ICON.0 - w, y + L::PIXEL_ICON.1 + h * (0.5 / L::PIXEL_ICON_SCALE) - h * 0.5);
+            out.frame_tl(&f, ix, iy, s, colors::WHITE, Blend::Alpha);
         }
 
         // ---- título (recorte conforme os badges visíveis, como `checkClip`) ----
@@ -412,22 +651,24 @@ impl FreeplayView {
             1 => L::CLIP_ONE_BADGE,
             _ => L::CLIP_BASE,
         };
-        let (tx, ty) = (x + L::TITLE.0, y + L::TITLE.1);
-        out.text(ui.font_bold, L::TITLE_FONT, tx, ty, text_col, clip, Align::Left, &song.title);
-        if selected {
-            // "glow" barato (sem blur shader): cópia aditiva translúcida.
-            out.text(ui.font_bold, L::TITLE_FONT, tx, ty, with_alpha(text_col, 0.35), clip, Align::Left, &song.title);
-        }
+        self.draw_title(out, ui, x, y, &song.title, clip, glow, text_a, selected, confirm);
 
         // ---- semana ----
         if !song.week_label.is_empty() {
-            out.text(ui.font, 14.0, x + L::WEEK_LABEL.0, y + L::WEEK_LABEL.1, with_alpha(colors::WHITE, text_a), 0.0, Align::Left, &song.week_label);
+            // `YoureGone-Regular` 20 em escala 0,9; na VCR (mais larga), menor e cortado antes do rótulo DIFFICULTY.
+            let (wx, wy) = (x + L::WEEK_LABEL.0, y + L::WEEK_LABEL.1);
+            let room = L::DIFF_LABEL.0 - L::WEEK_LABEL.0 - 6.0;
+            if ui.week_real {
+                out.text(ui.week, L::WEEK_FONT, wx, wy + 3.0 + 0.185 * L::WEEK_FONT, colors::WEEK_TEXT, room, Align::Left, &song.week_label);
+            } else {
+                out.text(ui.week, 12.0, wx, wy + 2.0, colors::WEEK_TEXT, room, Align::Left, &song.week_label);
+            }
         }
 
         // ---- BPM + dificuldade (estrelas) da entrada atual ----
         if let Some(e) = song.entries.get(slot.entry as usize).filter(|_| slot.entry != NO_ENTRY) {
-            self.draw_bpm(out, ui, x, y, e.bpm.round() as u32, text_a);
-            self.draw_rating(out, ui, x, y, e.stars as u32, text_a);
+            self.draw_bpm(out, ui, x, y, e.bpm as u32, 1.0);
+            self.draw_rating(out, ui, x, y, e.stars as u32, 1.0);
         }
 
         // ---- badges por cima (z-order): rank → favorito → NEW ----
@@ -442,7 +683,7 @@ impl FreeplayView {
                 out.text(ui.font_bold, 28.0, hx, hy, with_alpha(0xFF4D7AFF, rank_a), 0.0, Align::Left, "<3");
             } else {
                 let s = L::FAV_SIZE / ui.heart.frame.full[0].max(1.0);
-                out.frame(&ui.heart.frame, hx, hy, s, s, 0.0, with_alpha(colors::WHITE, rank_a), Blend::Alpha);
+                out.frame(&ui.heart.frame, hx, hy, s, s, 0.0, with_alpha(colors::WHITE, if selected { 1.0 } else { 0.6 }), Blend::Additive);
             }
         }
         if song.is_new {
@@ -467,7 +708,8 @@ impl FreeplayView {
             let col = if r == Rank::PerfectGold { 0xFFD700FF } else { colors::WHITE };
             out.text(ui.font_bold, 18.0, x, y + 8.0, with_alpha(col, alpha), 0.0, Align::Left, r.label());
         } else {
-            out.frame(&spr.frame, x, y, 1.0, 1.0, 0.0, with_alpha(colors::WHITE, alpha), Blend::Alpha);
+            let tint = if alpha < 1.0 { 0xAAAAAAFF } else { colors::WHITE };
+            out.frame_tl(&spr.frame, x, y, L::LABEL_SCALE, with_alpha(tint, alpha), Blend::Additive);
         }
     }
 
@@ -482,10 +724,16 @@ impl FreeplayView {
         let shift = if (100..200).contains(&bpm) { L::BPM_DIGIT_SHIFT_1XX } else { L::BPM_DIGIT_SHIFT_DEFAULT };
         if ui.small_digits.ok {
             let mut buf = [0u8; 3];
-            let digits = split_digits(bpm, &mut buf);
+            let digits = three_digits(bpm, &mut buf);
+            // O algarismo 1 é estreito: o V-Slice puxa os vizinhos 4 px.
+            let mut pull = 0.0;
             for (i, &d) in digits.iter().enumerate() {
                 let f = &ui.small_digits.frames[d as usize];
-                out.frame(f, x + shift + i as f32 * L::BPM_DIGITS.2, y + L::BPM_DIGITS.1, 1.0, 1.0, 0.0, with_alpha(colors::WHITE, a), Blend::Alpha);
+                let one = if d == 1 { 4.0 } else { 0.0 };
+                if i > 0 {
+                    pull -= one;
+                }
+                out.frame_tl(f, x + shift + i as f32 * L::BPM_DIGITS.2 + pull + one, y + L::BPM_DIGITS.1, L::LABEL_SCALE, with_alpha(colors::WHITE, a), Blend::Alpha);
             }
         } else {
             out.text_fmt(ui.font, 14.0, x + shift, y + L::BPM_DIGITS.1 - 2.0, with_alpha(colors::WHITE, a), 0.0, Align::Left, format_args!("{bpm}"));
@@ -503,112 +751,281 @@ impl FreeplayView {
         let stars = stars.min(99);
         if ui.big_digits.ok {
             let (t, u) = ((stars / 10) as usize, (stars % 10) as usize);
-            out.frame(&ui.big_digits.frames[t], x + dx, y + dy, 1.0, 1.0, 0.0, with_alpha(colors::WHITE, a), Blend::Alpha);
-            out.frame(&ui.big_digits.frames[u], x + dx + step, y + dy, 1.0, 1.0, 0.0, with_alpha(colors::WHITE, a), Blend::Alpha);
+            let one = |d: usize| if d == 1 { 4.0 } else { 0.0 };
+            out.frame_tl(&ui.big_digits.frames[t], x + dx + one(t), y + dy, L::LABEL_SCALE, with_alpha(colors::WHITE, a), Blend::Alpha);
+            out.frame_tl(&ui.big_digits.frames[u], x + dx + step + one(u), y + dy, L::LABEL_SCALE, with_alpha(colors::WHITE, a), Blend::Alpha);
         } else {
             out.text_fmt(ui.font_bold, 34.0, x + dx, y + dy - 4.0, with_alpha(colors::WHITE, a), 0.0, Align::Left, format_args!("{stars:02}"));
         }
     }
 
-    fn draw_overhang_and_panels(&self, st: &FreeplayState, cat: &Catalog, bank: &AssetBank, ui: &UiAssets, out: &mut DrawList, m: &ScreenMetrics) {
-        // Barra preta superior (esconde cápsulas que sobem).
-        let intro = 1.0 - progress(Ease::QuartOut, self.t, A::FP_OVERHANG_SLIDE);
-        out.rect(Rect::new(0.0, L::OVERHANG_Y - intro * L::OVERHANG_H, m.width, L::OVERHANG_H), colors::BLACK);
-        out.text(ui.font_bold, L::TOP_LEFT_FONT, L::TOP_LEFT_TEXT.0.max(m.notch_x), L::TOP_LEFT_TEXT.1 - intro * 80.0, colors::WHITE, 0.0, Align::Left, "FREEPLAY");
+    /// Título com o contorno da cor do estilo (`CapsuleText`). O comprido corre de lado enquanto a cápsula está escolhida.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_title(&self, out: &mut DrawList, ui: &UiAssets, x: f32, y: f32, title: &str, clip: f32, glow: u32, a: f32, selected: bool, confirm: Option<f32>) {
+        let size = L::TITLE_FONT;
+        let title = if selected { marquee(title, (clip / (size * L::TITLE_ADVANCE)) as usize, self.sel_t) } else { title };
+        // Confirmada: pisca por 19 quadros.
+        let blink = confirm.map(|t| (t * A::CAPSULE_FPS) as u32).filter(|f| *f < 19);
+        let (glow, inner) = match blink {
+            Some(f) if f % 2 == 0 => (colors::WHITE, colors::WHITE),
+            Some(_) => (0xDDDDDDFF, 0xDDDDDDFF),
+            None => (glow, colors::WHITE),
+        };
+        let (tx, ty) = (x + L::TITLE.0 + 2.0, pixel_font_y(ui, y + L::TITLE.1, size));
+        // Sem a transparência acumular nas cópias do contorno.
+        let halo = with_alpha(glow, if a < 1.0 { a * 0.45 } else { 1.0 });
+        for (dx, dy) in [(-2.0, 0.0), (2.0, 0.0), (0.0, -2.0), (0.0, 2.0), (-1.5, -1.5), (1.5, -1.5), (-1.5, 1.5), (1.5, 1.5)] {
+            out.text(ui.title, size, tx + dx, ty + dy, halo, clip, Align::Left, title);
+        }
+        out.text(ui.title, size, tx, ty, with_alpha(inner, a), clip, Align::Left, title);
+    }
 
-        // ---- filtros por letra (5 visíveis, centro = ativo) ----
-        let (lx, ly) = (m.fp_cutout() * L::SONGS_POS_MULTI + L::LETTER_SORT.0, L::LETTER_SORT.1);
-        let n = FILTER_LABELS.len() as i32;
-        for i in 0..5i32 {
-            let f = (st.filter as i32 + i - 2).rem_euclid(n) as usize;
-            let center = i == 2;
-            let a = if center { 1.0 } else { 0.5 };
-            out.text(
-                ui.font_bold,
-                if center { L::LETTER_FONT } else { L::LETTER_FONT * 0.8 },
-                lx + 50.0 + i as f32 * L::LETTER_W,
-                ly - 10.0,
-                with_alpha(colors::WHITE, a),
-                0.0,
-                Align::Center,
-                FILTER_LABELS[f],
-            );
+    /// Nome da dificuldade (atrás da arte de fundo) e as bolinhas.
+    fn draw_difficulty(&self, st: &FreeplayState, cat: &Catalog, bank: &AssetBank, ui: &UiAssets, out: &mut DrawList, m: &ScreenMetrics) {
+        let on = self.on();
+        if on < 0.0 {
+            return;
+        }
+        let ax = m.fp_cutout() * L::DJ_POS_MULTI + self.leave(st, -390.0, 0.25);
+        let lift = self.lift(st, -270.0);
+        let rest = ax + L::DIFF_SPRITE_X;
+        let enter = (1.0 - progress(Ease::QuartOut, on, A::FP_PANEL_SLIDE)) * -300.0;
+        let label = |out: &mut DrawList, d: DiffId, x: f32, y: f32, a: f32| {
+            let frame = cat.diff_sprites.get(d.idx()).and_then(|&s| bank.frame_at(s, self.t, 24.0, true)).filter(|f| f.tex != bank.placeholder());
+            match frame {
+                Some(f) => out.frame(&f, x, y, 1.0, 1.0, 0.0, with_alpha(colors::WHITE, a), Blend::Alpha),
+                None => out.text(ui.font_bold, 40.0, x + 60.0, y + 8.0, with_alpha(colors::WHITE, a), 0.0, Align::Left, cat.diff_name(d)),
+            }
+        };
+        let k = progress(Ease::CircInOut, self.diff_t, A::DIFF_SWITCH);
+        let y = L::DIFF_GROUP_Y + lift;
+        if k < 1.0 && self.diff_dir != 0 {
+            let side = if self.diff_dir > 0 { (L::DIFF_OUT_LEFT, L::DIFF_OUT_RIGHT) } else { (L::DIFF_OUT_RIGHT, L::DIFF_OUT_LEFT) };
+            label(out, self.diff_from, rest + (ax + side.0 - rest) * k, y, 1.0);
+            label(out, st.pref_diff, ax + side.1 + (rest - ax - side.1) * k, y, 1.0);
+        } else {
+            label(out, st.pref_diff, rest + enter, y, 1.0);
         }
 
-        // ---- score / clear% ----
-        let sx = m.width - (m.notch_x + L::SCORE_POS.0);
-        if !ui.highscore.missing {
-            out.frame(&ui.highscore.frame, m.width - (m.notch_x + L::HIGHSCORE_LABEL.0), L::HIGHSCORE_LABEL.1, 1.0, 1.0, 0.0, colors::WHITE, Blend::Alpha);
+        let Some(dot) = &ui.dot else { return };
+        let (all, here) = (st.all_diffs(), st.available_diffs(cat));
+        let n = all.count_ones();
+        let first = L::DOTS.0 - L::DOTS_OFFSET * (n.min(L::DOTS_PER_ROW) as f32 - 1.0) - L::DOTS_STEP * 2.5;
+        for (i, d) in (0..32u32).filter(|d| (all >> d) & 1 == 1).enumerate() {
+            let (col, row) = (i as u32 % L::DOTS_PER_ROW, i as u32 / L::DOTS_PER_ROW);
+            let night = matches!(cat.diff_name(DiffId(d)), "erect" | "nightmare");
+            let (off, lit) = if night { (0x34296AFF, 0xC28AFFFF) } else { (0x484848FF, 0xFAFAFAFF) };
+            let fade = progress(Ease::QuartOut, on, 0.5);
+            let color = if (here >> d) & 1 == 0 {
+                with_alpha(0x121212FF, 0.33 * fade)
+            } else if d == st.pref_diff.0 {
+                with_alpha(lit, fade)
+            } else if d == self.diff_from.0 {
+                with_alpha(lerp_color(lit, off, progress(Ease::QuartOut, self.diff_t, 0.5)), fade)
+            } else {
+                with_alpha(off, fade)
+            };
+            out.frame(dot, ax + first + col as f32 * L::DOTS_STEP, L::DOTS.1 + row as f32 * L::DOTS_STEP + lift, 1.0, 1.0, 0.0, color, Blend::Alpha);
         }
-        out.text_fmt(
-            ui.font_bold,
-            L::SCORE_FONT,
-            sx,
-            L::SCORE_POS.1,
-            colors::SCORE,
-            0.0,
-            Align::Left,
-            format_args!("{:0width$}", self.score_shown as u32, width = L::SCORE_DIGITS),
-        );
-        let comp = st.current().map_or(0.0, |c| c.completion);
-        let bx = m.width - (m.notch_x + L::CLEAR_BOX.0);
-        if !ui.clear_box.missing {
-            out.frame(&ui.clear_box.frame, bx, L::CLEAR_BOX.1, 1.0, 1.0, 0.0, colors::WHITE, Blend::Alpha);
-        }
-        out.text_fmt(
-            ui.font_bold,
-            L::CLEAR_FONT,
-            m.width - (m.notch_x + L::CLEAR_TEXT.0),
-            L::CLEAR_TEXT.1,
-            colors::WHITE,
-            0.0,
-            Align::Left,
-            format_args!("{}", (comp * 100.0).round() as u32),
-        );
+    }
 
-        // ---- seletor de dificuldade ----
-        let slide = 1.0 - progress(Ease::QuartOut, self.t, A::FP_PANEL_SLIDE);
-        let ax = m.fp_cutout() * L::DJ_POS_MULTI - slide * 300.0;
-        let ay = L::DIFF_GROUP_Y + L::DIFF_ARROW_DY;
-        let pulse = 1.0 + 0.04 * self.bump;
-        if ui.arrow.missing {
+    fn draw_arrows(&self, st: &FreeplayState, style: Option<&StyleDef>, bank: &AssetBank, ui: &UiAssets, out: &mut DrawList, m: &ScreenMetrics) {
+        let ax = m.fp_cutout() * L::DJ_POS_MULTI + self.leave(st, -400.0, 0.26);
+        let ay = L::DIFF_GROUP_Y + L::DIFF_ARROW_DY + self.lift(st, -270.0);
+        let own = style.and_then(|s| s.selector).and_then(|a| bank.frame_at(a, self.t, 24.0, true));
+        let frame = own.or((!ui.arrow.missing).then_some(ui.arrow.frame));
+        let Some(f) = frame else {
             out.text(ui.font_bold, 40.0, ax + L::DIFF_ARROW_LEFT_X, ay + 6.0, colors::WHITE, 0.0, Align::Left, "<");
             out.text(ui.font_bold, 40.0, ax + L::DIFF_ARROW_RIGHT_X, ay + 6.0, colors::WHITE, 0.0, Align::Left, ">");
-        } else {
-            let f = &ui.arrow.frame;
-            out.frame(f, ax + L::DIFF_ARROW_LEFT_X, ay, -pulse, pulse, 0.0, colors::WHITE, Blend::Alpha);
-            out.frame(f, ax + L::DIFF_ARROW_RIGHT_X, ay, pulse, pulse, 0.0, colors::WHITE, Blend::Alpha);
+            return;
+        };
+        for (x, dir) in [(L::DIFF_ARROW_LEFT_X, -1i8), (L::DIFF_ARROW_RIGHT_X, 1)] {
+            // Apertada: metade do tamanho por 2 quadros.
+            let pressed = self.diff_dir == dir && self.diff_t < 2.0 / 24.0;
+            let s = if pressed { 0.5 } else { 1.0 };
+            out.frame(&f, ax + x, ay + if pressed { 5.0 } else { 0.0 }, if dir > 0 { -s } else { s }, s, 0.0, colors::WHITE, Blend::Alpha);
         }
-        let diff = st.pref_diff;
-        let mut shown_stars = 0u8;
-        if let Some(e) = st.current_entry(cat) {
-            shown_stars = e.stars;
+    }
+
+    /// Disco, título dele e as estrelas da dificuldade (`AlbumRoll`).
+    fn draw_album(&self, st: &FreeplayState, cat: &Catalog, bank: &AssetBank, ui: &UiAssets, out: &mut DrawList, m: &ScreenMetrics) {
+        let Some(entry) = st.current_entry(cat) else { return };
+        let right = m.width - m.notch_x;
+        let (dx, dy) = (self.leave(st, m.width, 0.4), self.lift(st, -175.0));
+        let album: Option<&AlbumDef> = cat.albums.get(self.album as usize);
+        let intro = self.album_first;
+        if let (Some(rig), Some(art)) = (&ui.album_rig, album.and_then(|a| a.art)) {
+            let first = rig.anim(if intro { "intro" } else { "switch" });
+            let f = (self.album_t * A::CS_PORTRAIT_FPS) as u32;
+            let step = match first {
+                Some(a) if f < a.len => Some((a, f)),
+                _ => rig.anim("idle").map(|a| (a, f.saturating_sub(first.map_or(0, |a| a.len)) % a.len.max(1))),
+            };
+            if let Some((a, f)) = step {
+                let place = corner_place(a, right - L::ALBUM.0 + dx, L::ALBUM.1 + dy, 1.0);
+                out.rig(rig, a, f, place, colors::WHITE, Blend::Alpha, Mark::Swap(art.tex, art.full));
+            }
         }
-        let label_x = ax + L::DIFF_SPRITE_X;
-        let drawn_sprite = cat
-            .diff_sprites
-            .get(diff.idx())
-            .and_then(|&a| bank.frame_at(a, self.t, 24.0, true))
-            .filter(|f| f.tex != bank.placeholder());
-        match drawn_sprite {
-            Some(f) => out.frame(&f, label_x, L::DIFF_GROUP_Y, 1.0, 1.0, 0.0, colors::WHITE, Blend::Alpha),
-            None => out.text(ui.font_bold, 40.0, label_x + 60.0, L::DIFF_GROUP_Y + 8.0, colors::WHITE, 0.0, Align::Left, cat.diff_name(diff)),
+        // Na primeira vez, título e estrelas esperam o disco cair.
+        let t = self.album_t - if intro { 0.75 } else { 0.0 };
+        if t < 0.0 {
+            return;
         }
-        // Estrelas (0..15): preenchidas até `shown_stars`.
-        let (sx0, sy0) = (ax + L::DIFF_STARS.0, L::DIFF_STARS.1);
-        for i in 0..L::DIFF_STARS_COUNT {
-            let on = (i as u8) < shown_stars;
-            let a = if on { 1.0 } else { 0.18 };
-            let px = sx0 + (i % 8) as f32 * (L::DIFF_STAR_SIZE + 4.0);
-            let py = sy0 + (i / 8) as f32 * (L::DIFF_STAR_SIZE + 4.0);
-            if ui.star.missing {
-                out.rect(Rect::new(px, py, L::DIFF_STAR_SIZE, L::DIFF_STAR_SIZE), with_alpha(0xFFD54FFF, a));
-            } else {
-                let s = L::DIFF_STAR_SIZE / ui.star.frame.full[0].max(1.0);
-                out.frame(&ui.star.frame, px, py, s, s, 0.0, with_alpha(colors::WHITE, a), Blend::Alpha);
+        if let Some(a) = album {
+            let enter = a.title_switch.filter(|s| t < bank.duration(*s, 24.0));
+            let f = enter.and_then(|s| bank.frame_at(s, t, 24.0, false)).or_else(|| bank.frame_at(a.title_idle?, t, 24.0, true));
+            if let Some(f) = f {
+                let (x, y) = (right - L::ALBUM_TITLE.0 + a.title_offset[0], L::ALBUM_TITLE.1 + a.title_offset[1]);
+                out.frame(&f, x + dx, y + self.lift(st, -190.0), 1.0, 1.0, 0.0, colors::WHITE, Blend::Alpha);
+            }
+        }
+        let stars = u32::from(entry.stars.min(15));
+        if let Some(fl) = ui.flame {
+            let len = bank.frames(fl).len().max(3);
+            for i in 0..stars.saturating_sub(10).min(5) {
+                // Acendem uma a cada 0,25 s; a volta recomeça no 3º quadro. Cada uma num ritmo.
+                let f = ((t - 0.25 * i as f32) * (23.0 + (i % 3) as f32)).floor();
+                if f < 0.0 {
+                    continue;
+                }
+                let f = f as usize;
+                let f = if f < len { f } else { 2 + (f - len) % (len - 2) };
+                if let Some(frame) = bank.frames(fl).get(f) {
+                    let (x, y) = (right - L::FLAME.0 + L::FLAME_STEP.0 * i as f32, L::FLAME.1 + L::FLAME_STEP.1 * i as f32);
+                    out.frame(frame, x + dx, y + dy, 1.0, 1.0, 0.0, colors::WHITE, Blend::Alpha);
+                }
+            }
+        }
+        let (sx, sy) = (right - L::STARS.0 + dx, L::STARS.1 + dy);
+        if let Some((rig, a)) = ui.stars_rig.as_ref().and_then(|r| Some((r, r.anims.first()?))) {
+            // 100 quadros por quantidade; o último é a fileira vazia.
+            let f = if stars == 0 { a.len.saturating_sub(1) } else { (stars - 1) * 100 + (self.t * A::CS_PORTRAIT_FPS) as u32 % 100 };
+            out.rig(rig, a, f, corner_place(a, sx, sy, 1.0), colors::WHITE, Blend::Alpha, Mark::Keep);
+        } else if !ui.star.missing {
+            let s = L::DIFF_STAR_SIZE / ui.star.frame.full[0].max(1.0);
+            for i in 0..L::DIFF_STARS_COUNT {
+                let a = if (i as u32) < stars { 1.0 } else { 0.18 };
+                out.frame_tl(&ui.star.frame, sx + i as f32 * (L::DIFF_STAR_SIZE - 2.0), sy, s, with_alpha(colors::WHITE, a), Blend::Alpha);
             }
         }
     }
+
+    fn draw_score(&self, st: &FreeplayState, style: Option<&StyleDef>, ui: &UiAssets, out: &mut DrawList, m: &ScreenMetrics) {
+        let right = m.width - m.notch_x + self.leave(st, m.width, 0.3);
+        let dy = self.lift(st, -270.0);
+        if !ui.highscore.missing {
+            out.frame(&ui.highscore.frame, right - L::HIGHSCORE_LABEL.0, L::HIGHSCORE_LABEL.1 + dy, 1.0, 1.0, 0.0, colors::WHITE, Blend::Alpha);
+        }
+        let score = (self.score_shown as u32).min(9_999_999);
+        let numbers = style.and_then(|s| s.numbers.as_ref()).unwrap_or(&ui.numbers);
+        if numbers.ok {
+            let mut n = score;
+            for i in (0..L::SCORE_DIGITS).rev() {
+                let d = (n % 10) as usize;
+                n /= 10;
+                let x = right - L::SCORE_POS.0 + L::SCORE_STEP * i as f32 + if d == 1 { 15.0 } else { 0.0 };
+                out.frame_tl(&numbers.frames[d], x, L::SCORE_POS.1 + dy, L::SCORE_SCALE, colors::WHITE, Blend::Alpha);
+            }
+        } else {
+            let args = format_args!("{score:0width$}", width = L::SCORE_DIGITS);
+            out.text_fmt(ui.font_bold, L::SCORE_FONT, right - L::HIGHSCORE_LABEL.0 + 8.0, L::SCORE_POS.1 + dy, colors::SCORE, 0.0, Align::Left, args);
+        }
+        if !ui.clear_box.missing {
+            out.frame(&ui.clear_box.frame, right - L::CLEAR_BOX.0, L::CLEAR_BOX.1 + dy, 1.0, 1.0, 0.0, colors::WHITE, Blend::Alpha);
+        }
+        let clear = ((self.clear_shown * 100.0 + 0.001) as u32).min(100);
+        let (cx, cy) = (right - L::CLEAR_TEXT.0, L::CLEAR_TEXT.1 + dy);
+        match &ui.clear_digits {
+            Some(digits) => {
+                let mut buf = [0u8; 3];
+                let used = split_digits(clear, &mut buf);
+                let mut x = cx + [24.0, 0.0, -10.0][used.len().clamp(1, 3) - 1];
+                for &d in used {
+                    let f = &digits[d as usize];
+                    out.frame(f, x, cy, 1.0, 1.0, 0.0, colors::WHITE, Blend::Alpha);
+                    x += f.full[0];
+                }
+            }
+            None => out.text_fmt(ui.font_bold, L::CLEAR_FONT, cx, cy - 6.0, colors::WHITE, 0.0, Align::Left, format_args!("{clear}")),
+        }
+    }
+
+    /// Filtro por letra: 5 visíveis, a do meio vale.
+    fn draw_letters(&self, st: &FreeplayState, ui: &UiAssets, out: &mut DrawList, m: &ScreenMetrics) {
+        let (lx, ly) = (m.fp_cutout() * L::SONGS_POS_MULTI + L::LETTER_SORT.0, L::LETTER_SORT.1 + self.lift(st, -270.0) + self.leave(st, -100.0, 0.3));
+        let n = FILTER_LABELS.len() as i32;
+        let dark = |k: f32| lerp_color(colors::WHITE, colors::BLACK, k);
+        for i in 0..5i32 {
+            let f = (st.filter as i32 + i - 2).rem_euclid(n) as usize;
+            let far = ((i - 2).abs() as f32 / 6.0).max(0.01);
+            let center = i == 2;
+            let x = lx + i as f32 * L::LETTER_W;
+            match ui.letters.as_ref().and_then(|r| Some((r, r.anims.get(f)?))) {
+                Some((rig, a)) => {
+                    let frame = if center { (self.t * A::CS_PORTRAIT_FPS) as u32 % a.len.max(1) } else { 0 };
+                    out.rig(rig, a, frame, corner_place(a, x, ly - 10.0, if center { 1.0 } else { 0.8 }), dark(far), Blend::Alpha, Mark::Keep);
+                }
+                None => {
+                    let size = if center { L::LETTER_FONT } else { L::LETTER_FONT * 0.8 };
+                    out.text(ui.font_bold, size, x + 25.0, ly + 10.0, dark(far), 0.0, Align::Center, FILTER_LABELS[f]);
+                }
+            }
+            if let Some(sep) = ui.dot.as_ref().filter(|_| i < 4) {
+                out.frame(sep, x + 60.0, ly + 20.0, 1.0, 1.0, 0.0, dark((far * 2.0).min(1.0)), Blend::Alpha);
+            }
+        }
+        if let Some(f) = &ui.mini_arrow {
+            out.frame(f, lx - 20.0, ly + 15.0, -1.0, 1.0, 0.0, colors::WHITE, Blend::Alpha);
+            out.frame(f, lx + 380.0, ly + 15.0, 1.0, 1.0, 0.0, colors::WHITE, Blend::Alpha);
+        }
+    }
+
+    /// Faixa preta de cima (esconde as cápsulas que sobem) com os três textos.
+    fn draw_overhang(&self, st: &FreeplayState, cat: &Catalog, ui: &UiAssets, out: &mut DrawList, m: &ScreenMetrics) {
+        let intro = if st.from_char_select { 0.0 } else { 1.0 - progress(Ease::QuartOut, self.t, A::FP_OVERHANG_SLIDE) };
+        let dy = self.lift(st, -300.0) + self.leave(st, -L::OVERHANG_H, 0.2);
+        out.rect(Rect::new(0.0, L::OVERHANG_Y - intro * (L::OVERHANG_H + L::OVERHANG_Y) + dy, m.width, L::OVERHANG_H), colors::BLACK);
+        // A linha de base da VCR no Flixel fica um pouco abaixo da nossa.
+        let y = L::TOP_LEFT_TEXT.1 + 5.0 + dy;
+        if self.on() >= 0.0 {
+            out.text(ui.font_bold, L::TOP_LEFT_FONT, L::TOP_LEFT_TEXT.0.max(m.notch_x), y, colors::WHITE, 0.0, Align::Left, "FREEPLAY");
+            let ost = cat.albums.get(self.album as usize).map_or("OFFICIAL OST", |a| &a.ost);
+            out.text(ui.font_bold, L::TOP_LEFT_FONT, m.width - 8.0 - m.notch_x, y, colors::WHITE, 0.0, Align::Right, ost);
+        }
+        if cat.chars.len() > 1 {
+            let drop = if st.from_char_select { 0.0 } else { (1.0 - progress(Ease::QuartOut, self.t, 0.8)) * -100.0 };
+            let y = pixel_font_y(ui, L::HINT.1, L::HINT_FONT) + drop + dy;
+            out.text(ui.title, L::HINT_FONT, L::HINT.0 + (m.width - 1280.0) * 0.5, y, 0x5F5F5FFF, 0.0, Align::Center, L::HINT_TEXT);
+        }
+    }
+}
+
+/// `y` do Flixel (topo do campo de texto) para o nosso (a linha de base fica a 80% do tamanho) na `5by7`.
+#[inline]
+fn pixel_font_y(ui: &UiAssets, y: f32, size: f32) -> f32 { if ui.title_real { y + 2.0 - 0.1 * size } else { y + 2.0 } }
+
+/// Parte visível de um título com mais de `room` letras: parado 0,6 s, vai até o fim em 2 s, espera 0,3 s e volta.
+fn marquee(s: &str, room: usize, t: f32) -> &str {
+    let n = s.chars().count();
+    if room == 0 || n <= room {
+        return s;
+    }
+    let t = t - 0.6;
+    let k = match t.rem_euclid(4.6) {
+        _ if t <= 0.0 => 0.0,
+        p if p < 2.0 => crate::view::anim::ease(Ease::QuadInOut, p / 2.0),
+        p if p < 2.3 => 1.0,
+        p if p < 4.3 => 1.0 - crate::view::anim::ease(Ease::QuadInOut, (p - 2.3) / 2.0),
+        _ => 0.0,
+    };
+    let skip = (k * (n - room) as f32).round() as usize;
+    s.char_indices().nth(skip).map_or(s, |(i, _)| &s[i..])
+}
+
+/// Sempre três algarismos (BPM).
+fn three_digits(n: u32, buf: &mut [u8; 3]) -> &[u8] {
+    *buf = [(n / 100 % 10) as u8, (n / 10 % 10) as u8, (n % 10) as u8];
+    buf
 }
 
 /// Dígitos decimais sem alocar: preenche `buf` de trás pra frente e devolve o trecho útil.
@@ -623,4 +1040,24 @@ fn split_digits(mut n: u32, buf: &mut [u8; 3]) -> &[u8] {
         }
     }
     &buf[i..]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_titles_travel_and_come_back() {
+        assert_eq!(marquee("curto", 8, 9.0), "curto");
+        assert_eq!(marquee("um título comprido", 8, 0.0), "um título comprido");
+        assert_eq!(marquee("um título comprido", 8, 2.7), "comprido", "no fim aparecem as últimas letras");
+        assert_eq!(marquee("um título comprido", 8, 0.6 + 4.4), "um título comprido");
+    }
+
+    #[test]
+    fn digits() {
+        let mut b = [0; 3];
+        assert_eq!(split_digits(7, &mut b), [7]);
+        assert_eq!(three_digits(95, &mut b), [0, 9, 5]);
+    }
 }
