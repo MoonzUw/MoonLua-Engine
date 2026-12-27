@@ -1,9 +1,26 @@
+<div align="center">
+
+<img src="docs/media/logo.png" alt="MoonLua Engine" width="300">
+
 # MoonLua Engine
 
 **Friday Night Funkin'** engine written in **Rust**, by moonzuw.
 
-- Website: https://moonzuw.github.io/MoonLua-Engine/
-- Support: https://ko-fi.com/moonzuw
+[Website](https://moonzuw.github.io/MoonLua-Engine/) · [Download](https://github.com/MoonzUw/MoonLua-Engine/releases) · [Support on Ko-fi](https://ko-fi.com/moonzuw)
+
+<img src="docs/media/gameplay.webp" alt="Gameplay: Darnell against Pico" width="720">
+
+</div>
+
+## Screenshots
+
+**Character Select**
+
+<img src="docs/media/character-select.jpg" alt="Character Select with Boyfriend chosen" width="100%">
+
+| Freeplay: Boyfriend | Freeplay: Pico |
+|---|---|
+| <img src="docs/media/freeplay-boyfriend.jpg" alt="Boyfriend's Freeplay on Nightmare"> | <img src="docs/media/freeplay-pico.jpg" alt="Pico's Freeplay on Normal"> |
 
 ## Technology
 
