@@ -1,0 +1,33 @@
+Copyright (c) 2026 MoonzUw
+All Rights Reserved.
+
+Authorization Required:
+No part of this software, source code, shaders, scripts, build pipelines, or
+compiled binaries (the "MoonLua-Engine") may be copied, modified, forked,
+redistributed, sublicensed, published, or used in any other project or product
+without the prior written authorization of the copyright holder (MoonzUw).
+
+Permitted Without Separate Authorization:
+- Viewing the repository on GitHub for evaluation and personal learning.
+- Downloading and running official builds distributed by MoonzUw for personal
+  use and modding.
+- Submitting bug reports, issues, or Pull Requests directly to
+  https://github.com/MoonzUw/MoonLua-Engine (all contributed code remains
+  subject to acceptance and licensing terms set by MoonzUw).
+
+Contact for Authorization:
+To request written permission, licensing, or collaboration approval, contact
+MoonzUw directly:
+- Discord: moonzuwu
+- Email: moonzuwu0@gmail.com
+
+Third-Party Notice:
+Mods, charts, audio, textures, spritesheets, SDKs, or external libraries loaded
+by or referenced in the engine remain the property of their respective owners.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHOR OR COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
