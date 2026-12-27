@@ -1127,6 +1127,9 @@ pub struct StageCamera {
     pub default_zoom: f32,
     /// Zoom da HUD (bump de 0.03 por compasso no FNF).
     pub hud_zoom: f32,
+    /// Giro da câmera do mundo e da HUD, em radianos.
+    pub angle: f32,
+    pub hud_angle: f32,
     pub speed: f32,
     /// Tremor em andamento: força (fração da tela) e segundos que faltam.
     shake: (f32, f32),
@@ -1143,6 +1146,8 @@ impl StageCamera {
             zoom: default_zoom,
             default_zoom,
             hud_zoom: 1.0,
+            angle: 0.0,
+            hud_angle: 0.0,
             speed,
             shake: (0.0, 0.0),
             shake_offset: Vec2::ZERO,
@@ -1210,7 +1215,7 @@ impl StageCamera {
 
     /// Câmera do mundo no contrato (`SetView`): mesmo centro e zoom de [`camera`](Self::camera).
     pub fn view(&self) -> View {
-        View { center: (self.pos + self.shake_offset).into(), zoom: self.zoom }
+        View { center: (self.pos + self.shake_offset).into(), zoom: self.zoom, angle: self.angle }
     }
 }
 
@@ -1441,6 +1446,13 @@ impl Stage {
     pub fn set_layer_x(&mut self, layer: &str, x: f32) {
         if let Some(i) = self.layer_index(layer) {
             self.states[i].x = Some(x);
+        }
+    }
+
+    /// Afasta um prop, na vertical, do lugar que o JSON lhe dá.
+    pub fn shift_layer_y(&mut self, layer: &str, dy: f32) {
+        if let Some(i) = self.layer_index(layer) {
+            self.states[i].y = Some(self.data.layers[i].y + dy);
         }
     }
 
@@ -2322,7 +2334,7 @@ mod tests {
     fn builtin_fallbacks_render_through_contract() {
         let s = Stage::placeholder("stage", StageData::builtin_stage());
         let cam = s.camera();
-        assert_eq!(cam.view(), View { center: [640.0, 360.0], zoom: 0.9 });
+        assert_eq!(cam.view(), View { center: [640.0, 360.0], zoom: 0.9, angle: 0.0 });
         let mut out = RenderList::default();
         out.begin(LOGICAL_HD);
         s.render_layers(&mut out, &cam, false);

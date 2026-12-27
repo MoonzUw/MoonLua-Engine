@@ -18,6 +18,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use macroquad::prelude::{is_key_down, is_key_pressed, Color, KeyCode, WHITE};
 
+use crate::dialogue::{Cue, DialogueScreen, SongDialogues};
 use crate::video::{SongVideos, VideoScreen};
 use crate::audio::{ClockSource, SongAudio, Stems};
 use crate::character::CharacterData;
@@ -427,6 +428,8 @@ pub struct PlayFrame {
     pub story: Option<StoryProgress>,
     /// R reiniciou a música neste frame (o laço fecha a contagem de frames da música anterior).
     pub restarted: bool,
+    /// Uma conversa está por cima da cena.
+    pub talking: bool,
     /// F1 apertado: quem chama inverte o `show_debug` antes do [`PlayState::render`].
     pub toggle_debug: bool,
     /// Tempo gasto no áudio (`update` + efeitos sonoros), em ms.
@@ -522,6 +525,10 @@ pub struct PlayState {
     rival: Option<RivalRules>,
     /// Vídeo antes ou depois da música (Story Mode).
     video: VideoScreen,
+    /// Conversa antes ou depois da música.
+    talk: DialogueScreen,
+    /// Conversas que faltam: a de antes (depois do vídeo) e a de depois.
+    cues: [Option<Cue>; 2],
     /// A próxima música da semana já começou a carregar.
     next_prepared: bool,
     /// Vídeo que falta tocar no fim.
@@ -542,10 +549,11 @@ impl Drop for PlayState {
     /// devolve ao trocar de música / sair do gameplay, para não acumular slots a cada partida.
     fn drop(&mut self) {
         if self.global_icons {
-            let (icons, video) = (&mut self.scene.icons, &mut self.video);
+            let (icons, video, talk) = (&mut self.scene.icons, &mut self.video, &mut self.talk);
             let _ = crate::gfx::mq::with_global(|p| {
                 icons.release(p);
                 video.release(p);
+                talk.release(p, true);
             });
         }
     }
@@ -594,6 +602,8 @@ impl PlayState {
             ending: None,
             rival: None,
             video: VideoScreen::default(),
+            talk: DialogueScreen::default(),
+            cues: [None, None],
             next_prepared: false,
             outro: None,
             after_outro: false,
@@ -640,21 +650,63 @@ impl PlayState {
     pub fn release(&mut self, store: &mut dyn TextureStore) {
         self.scene.release(store);
         self.video.release(store);
+        self.talk.release(store, true);
     }
 
     /// Story Mode: os vídeos que o script da música toca antes e depois dela. A contagem espera o primeiro acabar.
     pub fn with_story_videos(mut self) -> Self {
         let videos = self.chart.files.song.as_deref().map(SongVideos::of_song).unwrap_or_default();
         self.outro = videos.outro;
-        if let Some(p) = videos.intro {
-            self.video.start(&p);
-        }
+        let playing = videos.intro.is_some_and(|p| self.video.start(&p));
+        self.find_dialogues(true, !playing);
         self
+    }
+
+    /// Fora do Story Mode: a conversa das músicas que a mostram sempre.
+    pub fn with_dialogues(mut self) -> Self {
+        self.find_dialogues(false, true);
+        self
+    }
+
+    /// `now`: a de antes da música começa já.
+    fn find_dialogues(&mut self, story: bool, now: bool) {
+        let d = self.chart.files.song.as_deref().map(|s| SongDialogues::of_song(s, self.chart.variation.as_deref(), story)).unwrap_or_default();
+        self.cues = [d.intro, d.outro];
+        if now && let Some(c) = self.cues[0].take() {
+            self.talk.start(c, false);
+        }
+    }
+
+    /// Um frame de conversa. Enter passa a frase, R pula tudo, Esc sai da música.
+    fn step_talk(&mut self, dt: f32, input: &KeyFrame, out: &mut PlayFrame) -> PlayExit {
+        if input.back {
+            out.exit = PlayExit::Back;
+            return out.exit;
+        }
+        let audio = &mut self.audio;
+        let on = self.talk.update(dt, input.pause, input.restart, &mut |d| audio.play_clip(d));
+        if !self.after_outro {
+            out.song_ms = -self.conductor.crochet_at(0.0) * COUNTDOWN_BEATS;
+            out.speed = self.chart.speed;
+            out.talking = true;
+            self.scene.idle(dt, &self.chart, &self.conductor);
+            self.fx.strums = self.scene.fx.strums(out.song_ms, self.conductor.bpm_at(0.0));
+        }
+        if !on {
+            if self.after_outro {
+                out.exit = PlayExit::Finished;
+            } else {
+                self.audio.start(self.conductor.crochet_at(0.0) * COUNTDOWN_BEATS);
+            }
+        }
+        out.exit
     }
 
     /// Leva o quadro do vídeo para a textura: o host chama uma vez por frame, antes de [`render`](Self::render).
     pub fn sync_video(&mut self, store: &mut dyn TextureStore) {
         self.video.sync(store);
+        self.talk.release(store, false);
+        self.talk.sync(store);
     }
 
     /// Um frame de cutscene. Esc sai da música; Enter pula.
@@ -666,7 +718,9 @@ impl PlayState {
         out.song_ms = self.audio.position_ms();
         let audio = &mut self.audio;
         if !self.video.update(dt, input.pause, |d| audio.play_clip(d)) {
-            if self.after_outro {
+            if let Some(c) = self.cues[usize::from(self.after_outro)].take() {
+                self.talk.start(c, self.after_outro);
+            } else if self.after_outro {
                 out.exit = PlayExit::Finished;
             } else {
                 self.audio.start(self.conductor.crochet_at(0.0) * COUNTDOWN_BEATS);
@@ -768,6 +822,9 @@ impl PlayState {
         if self.video.is_playing() {
             return self.step_video(dt, input, out);
         }
+        if self.talk.is_playing() {
+            return self.step_talk(dt, input, out);
+        }
         if let Some(r) = &mut self.rival {
             r.quitting = (r.quitting - dt).max(0.0);
         }
@@ -831,6 +888,9 @@ impl PlayState {
             let player_holding = lanes.held.iter().any(|h| *h);
             let opponent_holding = PlayScene::opponent_holding(&self.gameplay, song_ms);
             self.scene.update(dt, song_ms, &self.conductor, &self.chart, player_holding, opponent_holding);
+            if !self.scene.fx.is_empty() {
+                self.fx.strums = self.scene.fx.strums(song_ms, self.conductor.bpm_at(song_ms));
+            }
             if self.scene.has_visualizer() {
                 let t = Instant::now();
                 let levels = self.audio.spectrum(dt, self.conductor.beat_at(song_ms));
@@ -866,6 +926,9 @@ impl PlayState {
             out.banner = Some(("Pausado", "Enter para continuar | Esc para voltar"));
         } else if finished && self.outro.as_deref().is_some_and(|p| self.video.start(p)) {
             (self.outro, self.after_outro) = (None, true);
+        } else if finished && let Some(c) = self.cues[1].take() {
+            self.talk.start(c, true);
+            self.after_outro = true;
         } else if finished {
             if ctx.story.is_some_and(|run| run.index + 1 < run.songs.len()) {
                 // No meio da semana vai direto para a próxima música.
@@ -889,9 +952,13 @@ impl PlayState {
     pub fn render(&mut self, out: &mut RenderList, m: &dyn TextMetrics, frame: &PlayFrame, ctx: &PlayCtx) {
         if self.video.is_playing() || self.after_outro {
             out.view(crate::gfx::View::screen(out.logical()));
-            return self.video.render(out);
+            self.video.render(out);
+            return self.talk.render(out, m);
         }
         self.scene.render_world(out);
+        if frame.talking && self.talk.hides_hud() {
+            return self.talk.render(out, m);
+        }
         if ctx.show_debug {
             self.write_debug(frame, ctx);
         }
@@ -902,11 +969,15 @@ impl PlayState {
             input: &frame.lanes,
             skin: self.scene.skin_or(ctx.skin),
             icons: Some(&self.scene.icons),
-            crochet_ms: self.conductor.crochet_at(0.0),
+            crochet_ms: if frame.talking { 0.0 } else { self.conductor.crochet_at(0.0) },
             hud_zoom: self.scene.hud_zoom(),
+            hud_angle: self.scene.camera.hud_angle,
             debug: ctx.show_debug.then_some(&self.debug_text[..]),
         };
         render::render_gameplay_hud(out, m, &hud, &mut self.fx);
+        if frame.talking {
+            return self.talk.render(out, m);
+        }
         if ctx.settings.show_fps {
             let (cached, text) = &mut self.fps_text;
             if *cached != ctx.fps {

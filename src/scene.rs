@@ -27,6 +27,7 @@ use crate::stage::{find_stage_asset, CharSlot, Stage, StageCamera, StageData};
 use crate::gfx::{RenderList, TextureStore, View};
 use crate::fight::{Blow, Fight, Ring};
 use crate::gfx::mq::color_u32;
+use crate::song_fx::{SongFx, Swinger};
 use crate::stage_look::SongContext;
 use crate::stage_script::{Behavior, Rain, ScriptAction, StageScript, Target};
 use macroquad::prelude::*;
@@ -81,6 +82,14 @@ pub struct PlayScene {
     pub cans: Option<Cans>,
     /// Objetos que caem num trecho da música.
     pub prop_rain: Option<PropRain>,
+    /// O que o script da música faz com a câmera, as setas e o cenário.
+    pub fx: SongFx,
+    /// Quanto a GF está fora do lugar por causa dele.
+    gf_shift: f32,
+    /// Evento de velocidade da câmera: `(de, até, começo, duração em ms, curva)`.
+    follow_tween: Option<(f32, f32, f64, f64, Ease)>,
+    /// A velocidade da câmera no começo da música.
+    first_speed: f32,
     /// Quem está na frente na luta.
     front: Side,
     /// Ícones do evento `SetHealthIcon`, carregados com a cena: trocam de lugar com o atual.
@@ -256,6 +265,10 @@ impl PlayScene {
             icons,
             note_skin: None,
             camera: stage.camera(),
+            fx: SongFx::default(),
+            gf_shift: 0.0,
+            follow_tween: None,
+            first_speed: stage.camera().speed,
             stage,
             boyfriend: bf,
             girlfriend,
@@ -329,11 +342,16 @@ impl PlayScene {
         };
         let mut stage = Stage::load_for(store, &stage, &context);
         stage.data.resolve_optional_gf(chart.gf.as_deref());
+        stage.data.hide_girlfriend |= !chart.has_girlfriend();
         let [bf_adjust, dad_adjust, gf_adjust] = stage.data.character_adjust;
         let mut s = Self::assemble(
             stage,
             Character::load_with(&mut AdjustStore::new(store, bf_adjust), &p1, true),
-            Character::load_with(&mut AdjustStore::new(store, gf_adjust), &gf, false),
+            if chart.has_girlfriend() {
+                Character::load_with(&mut AdjustStore::new(store, gf_adjust), &gf, false)
+            } else {
+                Character::placeholder(&gf, CharacterData::generic(&gf), false)
+            },
             Character::load_with(&mut AdjustStore::new(store, dad_adjust), &p2, false),
         );
         let (pl, op) = (&s.icons.player, &s.icons.opponent);
@@ -358,6 +376,7 @@ impl PlayScene {
         s.prop_rain = PropRain::load(store, &s.stage.name, directory.as_deref(), &context, seed_from_time());
         s.note_skin = chart.note_style.as_deref().and_then(|n| NoteSkin2D::load_style_with(store, n));
         s.script.set_song(&chart.name);
+        s.fx = chart.files.song.as_deref().map(|n| SongFx::of_song(n, chart.variation.as_deref())).unwrap_or_default();
         // Personagens `-dark`: a versão normal só aparece no clarão, então só carrega onde há um.
         if matches!(s.script.behavior, Behavior::SpookyErect(_)) {
             let slots = s.stage.data.slots.unwrap_or_default();
@@ -421,7 +440,9 @@ impl PlayScene {
             let data = CharacterData::builtin(n).unwrap_or_else(|| CharacterData::generic(n));
             Character::placeholder(n, data, player)
         };
-        Self::assemble(Stage::placeholder(&stage, StageData::builtin_stage()), ch(&p1, true), ch(&gf, false), ch(&p2, false))
+        let mut data = StageData::builtin_stage();
+        data.hide_girlfriend |= !chart.has_girlfriend();
+        Self::assemble(Stage::placeholder(&stage, data), ch(&p1, true), ch(&gf, false), ch(&p2, false))
     }
 
     /// Volta ao estado inicial (reinício da música) sem recarregar texturas.
@@ -439,6 +460,10 @@ impl PlayScene {
         script.keep_song(&self.script);
         self.script = script;
         self.bop = CameraBop::default();
+        self.fx.reset();
+        self.shift_girlfriend(0.0);
+        self.follow_tween = None;
+        self.camera.speed = self.first_speed;
         self.front = Side::Opponent;
         if let Some(f) = &mut self.fight {
             f.reset();
@@ -473,6 +498,63 @@ impl PlayScene {
     fn start_script(&mut self) {
         let mut acts = self.script.start();
         self.apply_script(&mut acts);
+    }
+
+    fn shift_girlfriend(&mut self, dy: f32) {
+        if let Some(gf) = &mut self.girlfriend {
+            gf.pos.y += dy - self.gf_shift;
+            self.gf_shift = dy;
+        }
+    }
+
+    /// Os efeitos do script da música, neste frame.
+    fn update_fx(&mut self, dt: f32, song_ms: f64, crochet_ms: f64, counting: bool) {
+        if let Some((from, to, start, length, ease)) = self.follow_tween {
+            let k = if length > 0.0 { ((song_ms - start) / length) as f32 } else { 1.0 };
+            self.camera.speed = from + (to - from) * ease.apply(k);
+            if k >= 1.0 {
+                self.follow_tween = None;
+            }
+        }
+        if self.fx.is_empty() {
+            return;
+        }
+        self.fx.update(dt, counting);
+        [self.camera.angle, self.camera.hud_angle] = self.fx.angles();
+        let fx = std::mem::take(&mut self.fx);
+        if let Some((who, dy)) = fx.swing(crochet_ms as f32 / 1000.0) {
+            for w in who {
+                match w {
+                    Swinger::Girlfriend => self.shift_girlfriend(dy),
+                    Swinger::Prop(name) => self.stage.shift_layer_y(name, dy),
+                }
+            }
+        }
+        self.fx = fx;
+    }
+
+    /// Um frame de conversa: a cena respira, mas a contagem ainda não começou.
+    pub fn idle(&mut self, dt: f32, chart: &Chart, conductor: &Conductor) {
+        for c in self.characters_mut() {
+            c.update(dt, conductor.crochet_at(0.0) / 4.0, false);
+        }
+        self.stage.update(dt);
+        (self.focus, self.camera.target) = self.camera_target_at(chart, 0.0);
+        self.camera.update(dt);
+        self.update_fx(dt, 0.0, conductor.crochet_at(0.0), false);
+    }
+
+    /// `Set Camera Speed` (nome de mod, reconhecido pelos campos): `{speed, duration (steps), ease}`.
+    fn follow_event(&mut self, chart: &Chart, ev: &chart::SongEvent) {
+        let num = |k: &str| ev.value.get(k).and_then(|v| v.as_f64().or_else(|| v.as_str()?.trim().parse().ok()));
+        let Some(speed) = num("speed").filter(|s| (0.0..=100.0).contains(s)) else { return };
+        if !ev.kind.to_lowercase().contains("camera") {
+            return;
+        }
+        let ease = ev.value.get("ease").and_then(|e| e.as_str()).unwrap_or("linear");
+        let steps = if ease == "INSTANT" { 0.0 } else { num("duration").unwrap_or(4.0).max(0.0) };
+        let length = steps * Conductor::new(chart).crochet_at(ev.time_ms) / 4.0;
+        self.follow_tween = Some((self.camera.speed, speed as f32 * self.first_speed, ev.time_ms, length, Ease::parse(ease, "")));
     }
 
     fn characters_mut(&mut self) -> impl Iterator<Item = &mut Character> {
@@ -511,6 +593,14 @@ impl PlayScene {
     /// que o cenário ainda tira (a lata que explode no jogador).
     pub fn on_note(&mut self, ev: &GameEvent, kind: Option<&str>, health: f64) -> f64 {
         self.lua.on_note(ev);
+        let side = match ev {
+            GameEvent::PlayerHit { .. } => Some(Side::Player),
+            GameEvent::OpponentHit { .. } => Some(Side::Opponent),
+            _ => None,
+        };
+        if let Some((force, secs)) = side.and_then(|s| self.fx.on_hit(s)) {
+            self.camera.shake(force, secs);
+        }
         if matches!(ev, GameEvent::PlayerHit { .. } | GameEvent::OpponentHit { .. }) {
             self.script.on_hit();
         }
@@ -666,6 +756,7 @@ impl PlayScene {
             if !self.lua.is_empty() {
                 self.lua.on_chart_event(ev);
             }
+            self.fx.on_event(&ev.kind);
             match ev.kind.as_str() {
                 "ZoomCamera" => self.start_zoom(chart, ev.time_ms, &ev.value),
                 "PlayAnimation" => self.play_anim_event(&ev.value),
@@ -675,7 +766,10 @@ impl PlayScene {
                         self.set_icon(side, id);
                     }
                 }
-                _ => self.suffix_event(&ev.value),
+                _ => {
+                    self.suffix_event(&ev.value);
+                    self.follow_event(chart, ev);
+                }
             }
         }
     }
@@ -913,6 +1007,7 @@ impl PlayScene {
         }
         self.stage.set_song_ms(song_ms);
         self.stage.update(dt);
+        self.update_fx(dt, song_ms, crochet, true);
         let length = chart.notes.last().map_or(0.0, |n| n.end_ms());
         self.progress = if length > 0.0 { (song_ms / length).clamp(0.0, 1.0) as f32 } else { 0.0 };
         (self.focus, self.camera.target) = self.camera_target_at(chart, song_ms);
@@ -1112,6 +1207,33 @@ mod tests {
         let s = PlayScene::placeholder(&chart(r#","player2":"gf""#));
         assert!(s.girlfriend.is_none());
         assert_eq!(s.opponent.pos, vec2(400.0, 130.0));
+    }
+
+    /// A.G.O.T.I (V-Slice) não declara `girlfriend`: o mod põe a dele no cenário, e a padrão aparecia junto.
+    #[test]
+    fn vslice_song_without_girlfriend_has_none() {
+        let song = |gf: &str| {
+            let meta = format!(
+                r#"{{"songName": "T", "timeChanges": [{{"t": 0, "bpm": 100}}],
+                "playData": {{"characters": {{"player": "bf"{gf}, "opponent": "dad"}}, "stage": "mainStage"}}}}"#
+            );
+            let chart = r#"{"scrollSpeed": {"normal": 1}, "notes": {"normal": [{"t": 0, "d": 6}]},
+                "events": [{"t": 0, "e": "FocusCamera", "v": 2}, {"t": 500, "e": "PlayAnimation", "v": {"anim": "cheer", "target": "gf"}}]}"#;
+            Chart::from_vslice(chart, &meta, None).unwrap()
+        };
+        for none in ["", r#", "girlfriend": """#, r#", "girlfriend": null"#] {
+            let c = song(none);
+            let mut s = PlayScene::placeholder(&c);
+            assert!(!c.has_girlfriend() && s.girlfriend.is_none(), "{none}");
+            let conductor = Conductor::new(&c);
+            for t in [100.0, 600.0, 1200.0] {
+                s.update(0.016, t, &conductor, &c, false, false);
+            }
+        }
+        let c = song(r#", "girlfriend": "gf""#);
+        assert!(c.has_girlfriend() && PlayScene::placeholder(&c).girlfriend.is_some());
+        // Na Psych, sem `gfVersion` vale a padrão.
+        assert!(PlayScene::placeholder(&chart("")).girlfriend.is_some() && PlayScene::placeholder(&chart(r#","gfVersion":"""#)).girlfriend.is_some());
     }
 
     #[test]

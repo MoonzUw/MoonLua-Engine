@@ -35,7 +35,7 @@ pub fn start_button(ready: &Ready, installing: bool) -> Start {
 
 impl Ready {
     pub fn check(game_dir: &Path, host: Target) -> Self {
-        if game_dir.join("Cargo.toml").is_file() {
+        if installer::has_source(game_dir) {
             return Self { source: true, game: true, missing: Vec::new() };
         }
         let mut roots = vec![game_dir.join("assets")];
@@ -107,6 +107,14 @@ mod tests {
         fs::write(d.join("Cargo.toml"), b"").expect("w");
         assert_eq!(start_button(&Ready::check(&d, Target::host()), false), Start::Shown);
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// O `cargo run` na pasta do launcher abriria outro launcher.
+    #[test]
+    fn the_launcher_folder_is_not_the_game() {
+        let own = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert!(own.join("Cargo.toml").is_file() && !installer::is_game_dir(own, Target::host()));
+        assert_eq!(start_button(&Ready::check(own, Target::host()), false), Start::Hidden);
     }
 
     #[test]

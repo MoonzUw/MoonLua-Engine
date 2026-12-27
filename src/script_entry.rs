@@ -136,6 +136,32 @@ pub(crate) fn song_script(song: &str) -> Option<String> {
     named.or_else(|| scripts_in("scripts/songs").iter().filter_map(|p| read_script(p)).find(|t| header.iter().any(|h| t.contains(h))))
 }
 
+/// Texto do script de uma conversa (`scripts/dialogue/conversations/`).
+pub(crate) fn dialogue_script(id: &str) -> Option<String> {
+    let path = safe_name(id).then(|| assets::find_asset(&format!("scripts/dialogue/conversations/{id}.hxc"))).flatten()?;
+    read_script(&path)
+}
+
+/// Texto do script da música na variação tocada: o que se registra com ela (`super('<id>', {variation: '<x>'})`) ou, sem um,
+/// o da música comum.
+pub(crate) fn song_script_for(song: &str, variation: Option<&str>) -> Option<String> {
+    if !safe_name(song) {
+        return None;
+    }
+    let own = variation.filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("default"));
+    own.and_then(|v| scripts_in("scripts/songs").iter().filter_map(|p| read_script(p)).find(|t| registered_as(t, song).is_some_and(|r| r == Some(v))))
+        .or_else(|| song_script(song).filter(|t| registered_as(t, song).is_none_or(|r| r.is_none())))
+}
+
+/// `super('<song>'[, {variation: '<x>'}])`: `Some(variação)` se o script é desta música.
+fn registered_as<'a>(script: &'a str, song: &str) -> Option<Option<&'a str>> {
+    script.match_indices("super(").find_map(|(i, call)| {
+        let (id, rest) = quoted(script[i + call.len()..].trim_start())?;
+        let args = &rest[..rest.find(')')?];
+        (id == song).then(|| args.split_once("variation").and_then(|(_, v)| quoted(v.trim_start().strip_prefix(':')?.trim_start())).map(|(v, _)| v))
+    })
+}
+
 /// Todos os `.hxc` de `dir`, dos mods e da base.
 fn scripts_in(dir: &str) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = assets::find_all(dir)
@@ -227,6 +253,16 @@ mod tests {
             assert_eq!(at(bad), None, "{bad}");
         }
         assert_eq!(parse_normal_offset("//normalChar.setPosition(this.x + 9, this.y);"), None);
+    }
+
+    #[test]
+    fn song_scripts_know_their_variation() {
+        let sky = "super('roses',\n      {\n        variation: 'sky'\n      });";
+        assert_eq!(registered_as(sky, "roses"), Some(Some("sky")));
+        assert_eq!(registered_as("super(\"roses\");", "roses"), Some(None));
+        assert_eq!(registered_as(sky, "senpai"), None);
+        assert_eq!(registered_as("super.onCreate(event); super(", "roses"), None);
+        assert_eq!(song_script_for("../x", Some("sky")), None);
     }
 
     #[test]

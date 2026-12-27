@@ -250,6 +250,7 @@ fn camera_for(v: View, logical: [f32; 2]) -> Camera2D {
     Camera2D {
         target: vec2(v.center[0], v.center[1]),
         zoom: vec2(2.0 / logical[0] * v.zoom, 2.0 / logical[1] * v.zoom),
+        rotation: v.angle.to_degrees(),
         ..Default::default()
     }
 }

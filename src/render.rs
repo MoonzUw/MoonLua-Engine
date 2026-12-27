@@ -113,6 +113,8 @@ pub struct PlayfieldFx {
     /// Houve acerto desde o último aperto (a receptora fica em confirm).
     hit_while_held: [bool; 4],
     hud: HudText,
+    /// Deslocamento e giro das receptoras que o script da música pede ([`crate::song_fx`]).
+    pub strums: crate::song_fx::StrumShift,
 }
 
 /// Textos da HUD reaproveitados entre quadros: só são refeitos (sem nova
@@ -340,6 +342,8 @@ fn c32(c: Color) -> u32 {
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct StrumDraw {
     x: f32,
+    /// Deslocamento vertical e giro em torno do centro.
+    shift: (f32, f32),
     state: StrumState,
     held: bool,
     confirm: f32,
@@ -418,7 +422,7 @@ fn walk_playfield(
                 song_s,
             );
             if let Some(x) = layout.strum_x(side, dir) {
-                emit(FieldItem::Strum(dir, StrumDraw { x, state, held, confirm }));
+                emit(FieldItem::Strum(dir, StrumDraw { x, shift: fx.strums[si][d], state, held, confirm }));
             }
         }
     }
@@ -471,7 +475,11 @@ pub fn render_playfield(
     let strum_y = fx.layout.strum_y();
     let o = out;
     walk_playfield(gameplay, song_ms, speed, input, fx, |item| match item {
-        FieldItem::Strum(dir, s) => receptor_2d(o, skin, vec2(s.x, strum_y), dir, &s),
+        FieldItem::Strum(dir, s) => {
+            let (start, center) = (o.len(), vec2(s.x, strum_y + s.shift.0));
+            receptor_2d(o, skin, center, dir, &s);
+            o.rotate_since(start, center.into(), s.shift.1);
+        }
         FieldItem::Note(mut n) => {
             let anchor = skin.strum_anchor(n.dir);
             n.x += anchor.x;
@@ -523,9 +531,9 @@ pub fn warm_hud_glyphs() {
     }
 }
 
-/// Texto da contagem em `song_ms` (`None` a partir do tempo 0).
+/// Texto da contagem em `song_ms` (`None` a partir do tempo 0, ou com `crochet_ms` 0: contagem parada).
 pub fn countdown_text(song_ms: f64, crochet_ms: f64) -> Option<&'static str> {
-    if song_ms >= 0.0 {
+    if song_ms >= 0.0 || crochet_ms <= 0.0 {
         return None;
     }
     let beats_left = (-song_ms / crochet_ms).ceil() as i64;
@@ -656,6 +664,8 @@ pub struct HudFrame<'a> {
     pub crochet_ms: f64,
     /// Zoom da câmera da HUD (bump do compasso: `PlayScene::hud_zoom`).
     pub hud_zoom: f32,
+    /// Giro da câmera da HUD, em radianos.
+    pub hud_angle: f32,
     /// Painel de depuração (F1), desenhado com a câmera da HUD; `None` = desligado.
     pub debug: Option<&'a [String]>,
 }
@@ -663,7 +673,7 @@ pub struct HudFrame<'a> {
 /// HUD inteiro do gameplay: câmera da HUD com zoom, receptoras e notas, barra/placar/popup, contagem e debug,
 /// voltando para a câmera da tela no fim.
 pub fn render_gameplay_hud(out: &mut RenderList, m: &dyn TextMetrics, f: &HudFrame<'_>, fx: &mut PlayfieldFx) {
-    out.view(View::hud(LOGICAL_HD, f.hud_zoom));
+    out.view(View { angle: f.hud_angle, ..View::hud(LOGICAL_HD, f.hud_zoom) });
     render_playfield(out, f.gameplay, f.song_ms, f.speed, f.input, fx, f.skin);
     render_hud(out, m, &f.gameplay.stats, fx, f.icons);
     render_countdown(out, m, f.song_ms, f.crochet_ms);
@@ -854,6 +864,7 @@ mod tests {
             icons: None,
             crochet_ms: 600.0,
             hud_zoom: 1.03,
+            hud_angle: 0.0,
             debug: None,
         };
         render_gameplay_hud(&mut out, &Mono, &frame, &mut fx);

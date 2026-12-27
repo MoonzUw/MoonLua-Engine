@@ -148,6 +148,7 @@ pub struct Chart {
     pub needs_voices: bool,
     pub player1: Option<String>,
     pub player2: Option<String>,
+    /// `None` = não disse (vale a `gf` padrão); vazio = a música não tem ([`has_girlfriend`](Self::has_girlfriend)).
     pub gf: Option<String>,
     pub stage: Option<String>,
     /// Notas ordenadas por tempo.
@@ -488,7 +489,7 @@ impl Chart {
             needs_voices: raw.needs_voices,
             player1: raw.player1,
             player2: raw.player2,
-            gf: raw.gf_version,
+            gf: raw.gf_version.filter(|g| !g.trim().is_empty()),
             stage: raw.stage,
             notes,
             sections,
@@ -784,7 +785,8 @@ impl Chart {
             needs_voices: true,
             player1: chars.player,
             player2: chars.opponent,
-            gf: chars.girlfriend,
+            // No V-Slice não há padrão: música sem `girlfriend` toca sem ela.
+            gf: Some(chars.girlfriend.unwrap_or_default()),
             stage: meta.play_data.stage,
             notes,
             sections,
@@ -796,6 +798,11 @@ impl Chart {
             codename: None,
             files,
         })
+    }
+
+    /// Falso só quando a música, do V-Slice, não declara Girlfriend. Alguns mods desenham a deles no cenário.
+    pub fn has_girlfriend(&self) -> bool {
+        self.gf.as_deref().is_none_or(|g| !g.trim().is_empty())
     }
 
     pub fn player_notes(&self) -> impl Iterator<Item = &Note> {

@@ -1,6 +1,6 @@
 //! MoonLua Launcher — launcher da MoonLua Engine (eframe/egui), binário separado.
 //!
-//! Lê e salva `launcher.toml` (padrão: diretório atual; ou 1º argumento; ou `MOONLUA_LAUNCHER_CONFIG`).
+//! Lê e salva `launcher.toml` (padrão: na pasta do jogo, achada por `default_config_path`; ou 1º argumento; ou `MOONLUA_LAUNCHER_CONFIG`).
 //! Roda a engine via `std::process::Command`, mostrando o comando e stdout/stderr em tempo real
 //! (o mesmo texto vai para `moonlua-launcher.log`, ao lado do `launcher.toml`).
 //!
@@ -323,6 +323,22 @@ fn load_config(path: &Path) -> (Config, Option<String>) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Config::default(), None),
         Err(e) => (Config::default(), Some(tr!(Lang::En, "could not read {}: {e}", "não consegui ler {}: {e}", "no pude leer {}: {e}", path.display()))),
     }
+}
+
+/// O `launcher.toml` da pasta do jogo, de onde quer que o launcher seja aberto: a pasta atual, a do executável ou uma acima
+/// delas (`launcher/` e `launcher/target/release/` ficam dentro do projeto). Sem jogo por perto, a pasta atual.
+fn default_config_path(cwd: &Path, exe_dir: Option<&Path>, host: Target) -> PathBuf {
+    let here = cwd.join("launcher.toml");
+    // Um `launcher.toml` daqui que aponta para o jogo noutra pasta continua valendo.
+    if here.is_file() && installer::is_game_dir(&cwd.join(load_config(&here).0.project_dir.trim()), host) {
+        return here;
+    }
+    let above = |d: &Path| d.ancestors().skip(1).map(Path::to_path_buf).collect::<Vec<_>>();
+    let mut dirs = vec![cwd.to_path_buf()];
+    dirs.extend(exe_dir.map(Path::to_path_buf));
+    dirs.extend(above(cwd));
+    dirs.extend(exe_dir.map(above).unwrap_or_default());
+    dirs.into_iter().find(|d| installer::is_game_dir(d, host)).map_or(here, |d| d.join("launcher.toml"))
 }
 
 fn save_config(path: &Path, cfg: &Config) -> Result<(), String> {
@@ -1054,7 +1070,7 @@ impl App {
         let mut req = self.install_request(false);
         // A pasta que o JOGAR usa, que depois de instalar é a de instalação.
         let game = self.project_path();
-        if !game.join("Cargo.toml").is_file() {
+        if !installer::has_source(&game) {
             req.install_dir = game;
         }
         req.fetch = Fetch::Repair;
@@ -1806,7 +1822,7 @@ impl App {
             field(ui, ts!(l, "Command with wgpu", "Comando com wgpu", "Comando con wgpu"), &mut self.cfg.wgpu_command);
             field(ui, ts!(l, "Command for Compatibility", "Comando da Compatibilidade", "Comando de Compatibilidad"), &mut self.cfg.macroquad_command);
             let game = self.project_path();
-            if !game.join("Cargo.toml").exists() && !installer::is_prebuilt(&game, Target::host()) {
+            if !installer::is_game_dir(&game, Target::host()) {
                 ui.label(small(AMBER, ts!(l, "The game is not in this folder.", "O jogo não está nessa pasta.", "El juego no está en esa carpeta.")));
             }
             if ui.button(ts!(l, "Restore default commands", "Restaurar comandos padrão", "Restaurar comandos predeterminados")).clicked() {
@@ -1834,7 +1850,11 @@ fn main() -> eframe::Result {
         .nth(1)
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("MOONLUA_LAUNCHER_CONFIG").map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("launcher.toml"));
+        .unwrap_or_else(|| {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let exe = std::env::current_exe().ok();
+            default_config_path(&cwd, exe.as_deref().and_then(Path::parent), Target::host())
+        });
     let mut viewport = egui::ViewportBuilder::default().with_title("MoonLua Launcher").with_inner_size([1160.0, 780.0]).with_min_inner_size([900.0, 620.0]);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(installer::ICON_PNG) {
         viewport = viewport.with_icon(Arc::new(icon));
@@ -1931,6 +1951,33 @@ mod tests {
         assert!(c.iter().all(|a| a.ok), "{c:?}");
         assert!(c[1].detail.contains("dependencies"));
         assert!(!check_assets(&base.join("nao_existe"), "", Lang::En)[0].ok);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Aberto de `launcher/` (onde já havia um `launcher.toml` com `project_dir = "."`), o JOGAR abria outro launcher.
+    #[test]
+    fn finds_the_game_folder_from_anywhere() {
+        let base = std::env::temp_dir().join(format!("moonlua_launcher_home_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (game, host) = (base.join("game"), Target::host());
+        let (own, exe) = (game.join("launcher"), game.join("launcher/target/release"));
+        let (away, inst) = (base.join("away"), base.join("inst"));
+        for d in [&exe, &away, &inst] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        std::fs::write(game.join("Cargo.toml"), "[package]\nname = \"moonlua-engine\"\n").expect("w");
+        std::fs::write(own.join("Cargo.toml"), include_str!("../Cargo.toml")).expect("w");
+        std::fs::write(inst.join(host.exe(installer::GAME_BIN)), b"x").expect("w");
+        for d in [&own, &exe] {
+            std::fs::write(d.join("launcher.toml"), "project_dir = \".\"\n").expect("w");
+        }
+        for cwd in [&game, &own, &exe, &away] {
+            assert_eq!(default_config_path(cwd, Some(&exe), host), game.join("launcher.toml"), "{}", cwd.display());
+        }
+        assert_eq!(default_config_path(&away, Some(&inst), host), inst.join("launcher.toml"), "jogo instalado");
+        assert_eq!(default_config_path(&away, Some(&away), host), away.join("launcher.toml"), "sem jogo");
+        std::fs::write(away.join("launcher.toml"), "project_dir = \"../inst\"\n").expect("w");
+        assert_eq!(default_config_path(&away, Some(&exe), host), away.join("launcher.toml"), "aponta para o jogo");
         let _ = std::fs::remove_dir_all(&base);
     }
 

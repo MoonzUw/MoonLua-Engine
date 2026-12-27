@@ -132,10 +132,10 @@ pub struct BatchStats {
     pub legacy: u32,
 }
 
-/// `tela = (mundo − center) · zoom + logical / 2`.
+/// [`View::apply`].
 #[inline]
 pub fn apply_view(v: View, logical: [f32; 2], p: [f32; 2]) -> [f32; 2] {
-    [(p[0] - v.center[0]) * v.zoom + logical[0] * 0.5, (p[1] - v.center[1]) * v.zoom + logical[1] * 0.5]
+    v.apply(p, logical)
 }
 
 /// Percorre a lista e manda os quads para `sink`.

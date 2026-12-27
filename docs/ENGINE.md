@@ -103,13 +103,16 @@ mkdir -p dependencies && ln -s ~/funkin-assets-partial dependencies/funkin-asset
 - `FocusCamera`: o alvo pode vir como texto (`"1"`, em Lit Up) e o `x`/`y` do evento desloca a câmera.
 - Cenários do v0.8: props e personagens por `zIndex`, `scale`/`alpha`/`angle`/`scroll` por personagem, `danceEvery`,
   `isPixel` e atlas `packer` (`.txt`). `noteStyle` da música (`pixel` na semana 6) troca as setas só nela.
-- Não há suporte ao que o V-Slice faz em script (`.hxc`): diálogos e cutscenes, shaders, a caixa de som da Nene e a dos
+- Não há suporte ao que o V-Slice faz em script (`.hxc`): cutscenes montadas por código, shaders, a caixa de som da Nene e a dos
   mods, a névoa do `limoRideErect` e, na semana 7, o tanque andando no fundo, os soldados correndo, os tiros do Pico e do
   Otis nas caixas de som e as notas `ugh`/`hehPrettyGood` do Tankman. No weekend 1: chuva, névoa, carros e semáforo, os
   raios e a luta de Blazin' (os dois ficam parados), as latas e tiros de 2hot e as cutscenes.
 
 Exceção: do script do cenário são lidos, sem executar, os valores fixos de cor (`AdjustColorShader`), `blend`, `alpha`,
 `color` e zoom (`src/stage_look.rs`). O que depende de condição, conta ou tempo é ignorado e vale o JSON.
+Do script da música (`src/song_fx.rs`): câmera que balança, receptoras em onda ou girando num evento, tremor ao acertar uma nota e
+Girlfriend ou props que sobem e descem. As conversas (`data/dialogue/`, `src/dialogue.rs`) tocam antes e depois da música, quando o
+script as abre com `startConversation`: Enter passa a frase, R pula tudo, Esc sai. Música do V-Slice sem `girlfriend` toca sem ela.
 
 Comportamentos de stage (`src/stage_script.rs`): carro passando na semana 4 (e a estrela cadente na versão
 Erect); relâmpago aleatório na semana 2 (som, animação do fundo, BF/GF assustados) e, na semana 3, janelas

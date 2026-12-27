@@ -81,6 +81,9 @@ Etapas (progresso na página, log ao vivo no console e em `moonlua-launcher.log`
    só com o backend wgpu) + atalho (`.desktop` / `.lnk`) · 10. revalidação.
 
 Layout instalado: `moonlua-engine[.exe]` (um único executável), `assets/…`, `dependencies/<nome>/…`, script de início.
+O launcher usa o `launcher.toml` da pasta do jogo, mesmo aberto de `launcher/` ou de `launcher/target/release/`
+(`default_config_path`). A pasta do próprio launcher nunca vale como jogo (`installer::has_source`).
+
 **Jogar** abre o jogo completo em winit + wgpu: `wgpu_command`, por padrão `cargo run --release --features wgpu-backend`.
 Se a janela ou a GPU não abrirem, a própria engine segue no macroquad. O vídeo se escolhe em Opções:
 

@@ -732,6 +732,8 @@ fn open_play(host: &mut Host, live: &mut Live, src: SongSource, difficulty: Opti
     let mut state = state.with_pick(pick);
     if is_story {
         state = state.with_story_videos();
+    } else if live.ctx.online.game().is_none() {
+        state = state.with_dialogues();
     }
     if let Some(g) = live.ctx.online.game() {
         state.start_rival(g.wait_ms(Instant::now()));

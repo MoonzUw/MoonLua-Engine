@@ -179,10 +179,21 @@ pub fn is_prebuilt(dir: &Path, host: Target) -> bool {
     dir.join(host.exe(GAME_BIN)).is_file() && !dir.join("Cargo.toml").exists()
 }
 
+/// The game's source code is in `dir`. The launcher has a `Cargo.toml` of its own: running `cargo run` there would open
+/// another launcher instead of the game.
+pub fn has_source(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join("Cargo.toml")).is_ok_and(|t| !t.lines().any(|l| l.split_whitespace().collect::<String>() == "name=\"moonlua-launcher\""))
+}
+
+/// The game is in `dir`, as source code or already built.
+pub fn is_game_dir(dir: &Path, host: Target) -> bool {
+    has_source(dir) || is_prebuilt(dir, host)
+}
+
 /// Where the installation comes from, and whether it is a prebuilt release. The source code in `project` wins; then
 /// the release next to the launcher (it may have been opened from another folder), then a release in `project`.
 pub fn install_source(project: PathBuf, launcher_dir: Option<&Path>, host: Target) -> (PathBuf, bool) {
-    if project.join("Cargo.toml").is_file() {
+    if has_source(&project) {
         return (project, false);
     }
     if let Some(d) = launcher_dir.filter(|d| is_prebuilt(d, host)) {
@@ -900,7 +911,7 @@ fn copy_prebuilt_extras(cx: &Cx) -> Result<(), String> {
 fn step_paths(cx: &Cx, w: &mut Work) -> StepResult {
     let r = &cx.req;
     let l = cx.lang();
-    if !r.prebuilt && !r.project.join("Cargo.toml").is_file() {
+    if !r.prebuilt && !has_source(&r.project) {
         let p = r.project.display();
         return Err(tr!(
             l,

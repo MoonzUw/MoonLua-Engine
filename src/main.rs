@@ -360,7 +360,7 @@ async fn game(mut window: WindowMode) {
             // Filho do host wgpu: a variação e o personagem escolhidos lá vêm no ambiente.
             let pick = if host_child { SongPick::from_env() } else { SongPick::default() };
             let src = load_song_pick(Path::new(arg), args.get(1).map(String::as_str), &pick);
-            play = Some(PlayState::new(src, difficulty, &settings).with_pick(&pick));
+            play = Some(PlayState::new(src, difficulty, &settings).with_pick(&pick).with_dialogues());
             Screen::Gameplay
         }
         (None, None) => {
@@ -618,7 +618,7 @@ async fn game(mut window: WindowMode) {
                     ctx.audio.pause_music();
                     story = None;
                     let src = load_song_pick(&dir, Some(difficulty.as_str()), &pick);
-                    play = Some(PlayState::new(src, Some(difficulty), &settings).with_pick(&pick));
+                    play = Some(PlayState::new(src, Some(difficulty), &settings).with_pick(&pick).with_dialogues());
                     screen = Screen::Gameplay;
                 }
                 Transition::StartRival { dir, difficulty } => {

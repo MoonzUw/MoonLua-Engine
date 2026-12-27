@@ -113,6 +113,7 @@ fn gameplay_hud_zero_alloc_per_frame_after_warmup() {
             icons: Some(&icons),
             crochet_ms: 600.0,
             hud_zoom: 1.0 + (i % 8) as f32 * 0.005,
+            hud_angle: 0.0,
             debug: None,
         };
         render_gameplay_hud(out, &Mono, &f, fx);

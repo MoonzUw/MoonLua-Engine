@@ -157,17 +157,19 @@ pub enum Align {
 }
 
 /// Câmera 2D estilo `FlxCamera`: `center` (mundo) fica no meio da área lógica; `zoom` em torno do centro.
-/// `tela = (mundo − center) · zoom + logical / 2`.
+/// `tela = giro((mundo − center) · zoom) + logical / 2`, com o giro em torno do centro.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct View {
     pub center: [f32; 2],
     pub zoom: f32,
+    /// Radianos, sentido horário na tela (o `angle` da `FlxCamera`).
+    pub angle: f32,
 }
 
 impl View {
     /// Câmera da tela (HUD sem bump) para a área lógica `logical`.
     pub fn screen(logical: [f32; 2]) -> Self {
-        Self { center: [logical[0] * 0.5, logical[1] * 0.5], zoom: 1.0 }
+        Self { center: [logical[0] * 0.5, logical[1] * 0.5], zoom: 1.0, angle: 0.0 }
     }
 
     /// HUD com zoom em torno do centro da tela (bump do compasso).
@@ -177,10 +179,14 @@ impl View {
 
     /// Mundo → coordenadas lógicas da tela.
     pub fn apply(&self, p: [f32; 2], logical: [f32; 2]) -> [f32; 2] {
-        [
-            (p[0] - self.center[0]) * self.zoom + logical[0] * 0.5,
-            (p[1] - self.center[1]) * self.zoom + logical[1] * 0.5,
-        ]
+        let d = [(p[0] - self.center[0]) * self.zoom, (p[1] - self.center[1]) * self.zoom];
+        let d = if self.angle == 0.0 {
+            d
+        } else {
+            let (sin, cos) = self.angle.sin_cos();
+            [d[0] * cos - d[1] * sin, d[0] * sin + d[1] * cos]
+        };
+        [d[0] + logical[0] * 0.5, d[1] + logical[1] * 0.5]
     }
 }
 
@@ -293,7 +299,7 @@ impl RenderList {
     }
 
     pub fn view(&mut self, v: View) {
-        if finite2(v.center) && v.zoom.is_finite() && v.zoom > 0.0 {
+        if finite2(v.center) && v.zoom.is_finite() && v.zoom > 0.0 && v.angle.is_finite() {
             self.cmds.push(RenderCmd::SetView(v));
         } else {
             self.skipped += 1;
@@ -674,7 +680,7 @@ mod tests {
         let mut l = RenderList::default();
         l.rect(f32::NAN, 0.0, 10.0, 10.0, 0xFFFF_FFFF);
         l.text(FontId::Ui, "x", 0.0, f32::INFINITY, 10.0, 0xFFFF_FFFF, Align::Left);
-        l.view(View { center: [0.0, 0.0], zoom: 0.0 });
+        l.view(View { center: [0.0, 0.0], zoom: 0.0, angle: 0.0 });
         l.rect(0.0, 0.0, 10.0, 10.0, 0xFFFF_FF00); // transparente: some sem contar
         l.circle([0.0, 0.0], -1.0, 0xFFFF_FFFF);
         assert!(l.is_empty());
@@ -702,7 +708,7 @@ mod tests {
             RenderCmd::Text { start, len, .. } => assert_eq!(l.text_of(start, len), "combo"),
             _ => panic!("esperava texto"),
         }
-        let v = View { center: [100.0, 100.0], zoom: 2.0 };
+        let v = View { center: [100.0, 100.0], zoom: 2.0, angle: 0.0 };
         assert_eq!(v.apply([100.0, 100.0], LOGICAL_HD), [640.0, 360.0]);
         assert_eq!(v.apply([110.0, 100.0], LOGICAL_HD), [660.0, 360.0]);
     }
