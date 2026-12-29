@@ -59,6 +59,11 @@ mod api {
     }
 }
 
+mod diag {
+    /// O diagnóstico dos mirrors é dos downloads de mods; o launcher só baixa os assets.
+    pub fn response(_: &str, _: &std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>) {}
+}
+
 mod install {
     use super::{DlError, Result};
     use std::path::PathBuf;
