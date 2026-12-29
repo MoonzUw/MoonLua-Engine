@@ -54,7 +54,7 @@ impl DebugOverlay {
             let _ = writeln!(self.lines, "MEM: {mb} MB");
         }
         if build {
-            let _ = writeln!(self.lines, "MoonLua {}", env!("CARGO_PKG_VERSION"));
+            let _ = writeln!(self.lines, "MoonLua {}", crate::VERSION);
         }
     }
 

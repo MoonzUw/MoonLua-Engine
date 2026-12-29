@@ -776,12 +776,12 @@ mod tests {
         assert_eq!(s.value(), "OFF");
         s.go(OptionItem::Language);
         s.send(|i| i.right = true);
-        assert_eq!((s.2.language, s.value()), (Language::English, "ENGLISH"));
+        assert_eq!((s.2.language, s.value()), (Language::Portuguese, "PORTUGUÊS"));
         s.go(OptionItem::Reset);
         s.send(|i| i.right = true); // Esq/Dir não resetam
         assert!(!s.2.fullscreen);
         s.send(|i| i.accept = true);
-        assert_eq!(s.2, Settings { language: Language::English, ..Default::default() });
+        assert_eq!(s.2, Settings { language: Language::Portuguese, ..Default::default() });
         // O Esc de dentro das medalhas só volta para a categoria.
         s.go(OptionItem::Medals);
         s.send(|i| i.accept = true);

@@ -113,7 +113,9 @@ pub struct Settings {
     pub show_fps: bool,
     pub show_memory: bool,
     pub show_build: bool,
-    /// Idioma da tela de opções.
+    /// Idioma das telas: inglês até o jogador escolher outro. A chave `language` é de quando o padrão era o português e ia para o
+    /// disco sem ninguém escolher: não é lida.
+    #[serde(rename = "screen_language")]
     pub language: Language,
     /// Tela cheia (F11 alterna em qualquer tela).
     pub fullscreen: bool,
@@ -143,7 +145,7 @@ impl Default for Settings {
             show_fps: false,
             show_memory: false,
             show_build: false,
-            language: Language::default(),
+            language: Language::English,
             fullscreen: true,
             dodge_key: ActionKey::Space,
             attack_key: ActionKey::LeftShift,
@@ -312,10 +314,12 @@ mod tests {
         let partial = Settings::from_json(r#"{"downscroll": true, "campo_novo": 1}"#);
         assert!(partial.downscroll && partial.ghost_tapping && partial.volume == 100 && partial.fullscreen);
         assert_eq!(Settings::from_json("nada"), Settings::default());
+        // Inglês até alguém escolher; o `pt` que ia para o disco sozinho não é uma escolha.
+        assert_eq!(Settings::from_json(r#"{"language": "pt"}"#).language, Language::English);
         // Um campo estragado não leva os outros.
-        let one = Settings::from_json(r#"{"downscroll": true, "volume": "alto", "language": "klingon", "offset_ms": 40, "flashing_lights": false,}"#);
+        let one = Settings::from_json(r#"{"downscroll": true, "volume": "alto", "screen_language": "klingon", "offset_ms": 40, "flashing_lights": false,}"#);
         assert_eq!(one, Settings { downscroll: true, offset_ms: 40, flashing_lights: false, ..Default::default() });
-        let all = Settings { language: Language::English, flashing_lights: false, offset_ms: -35, volume: 30, show_fps: true, show_memory: true, show_build: true, ..Default::default() };
+        let all = Settings { language: Language::Portuguese, flashing_lights: false, offset_ms: -35, volume: 30, show_fps: true, show_memory: true, show_build: true, ..Default::default() };
         assert_eq!(Settings::from_json(&serde_json::to_string_pretty(&all).unwrap()), all);
     }
 

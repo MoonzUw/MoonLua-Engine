@@ -56,7 +56,7 @@ Linux: precisa de `libasound2-dev` e `pkg-config` para o kira (cpal/ALSA).
   Para hospedar: `cargo build --release --locked --example online_server`; as variáveis de ambiente estão no começo de
   `examples/online_server.rs`
 - Options: seis categorias (Controlos, Jogo, Aparência, Idioma, Outras e Opções de Depuração). Enter abre,
-  esquerda/direita/Enter mudam o valor, Esc volta às categorias e, de novo, salva e sai. O idioma (português ou inglês) vale para
+  esquerda/direita/Enter mudam o valor, Esc volta às categorias e, de novo, salva e sai. O jogo abre em inglês; o idioma (português ou inglês) vale para
   todas as telas; só o modo online e os motivos de erro dos downloads continuam em português.
 
 As opções e os recordes ficam em `~/.config/moonlua-engine/settings.json` e

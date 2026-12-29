@@ -30,7 +30,7 @@ impl Session {
 
     /// Grava se algo mudou desde `old`.
     pub fn save(mut self, old: &Self) {
-        (self.at, self.version) = (old.at, env!("CARGO_PKG_VERSION").into());
+        (self.at, self.version) = (old.at, crate::VERSION.into());
         if self == *old {
             return;
         }

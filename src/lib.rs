@@ -52,6 +52,15 @@
 //!
 //! Próximas etapas previstas: sprites/tweens da API Lua.
 
+/// A versão que o jogo mostra e grava: a da release, e não a do `Cargo.toml`, que fica em `0.1.0`. Trocar a cada release.
+macro_rules! version {
+    () => {
+        "0.1.6-alpha"
+    };
+}
+pub(crate) use version;
+pub const VERSION: &str = version!();
+
 pub mod alphabet;
 pub mod animate;
 pub mod assets;

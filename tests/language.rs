@@ -81,14 +81,15 @@ fn the_language_reaches_every_screen() {
     assert_eq!((moonlua_engine::i18n::t("texto sem entrada"), tr("só pt", "")), ("texto sem entrada", "só pt"));
 
     // Gravado, volta com o jogo; um idioma que não existe cai no padrão.
+    settings.language = Language::Portuguese;
     settings.save();
-    Language::Portuguese.apply();
-    assert_eq!((Settings::load().language, Language::current()), (Language::English, Language::English));
-    std::fs::write(root.join("cfg/settings.json"), r#"{"language":"xx"}"#).expect("grava");
+    Language::English.apply();
+    assert_eq!((Settings::load().language, Language::current()), (Language::Portuguese, Language::Portuguese));
+    std::fs::write(root.join("cfg/settings.json"), r#"{"screen_language":"xx"}"#).expect("grava");
     for bak in ["settings.json.bak", "settings.json.bak2"] {
         let _ = std::fs::remove_file(root.join("cfg").join(bak));
     }
     Settings::load();
-    assert_eq!((Language::current(), tr("a", "b")), (Language::Portuguese, "a"));
+    assert_eq!((Language::current(), tr("a", "b")), (Language::English, "b"));
     let _ = std::fs::remove_dir_all(&root);
 }

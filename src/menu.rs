@@ -1326,7 +1326,7 @@ impl MainMenuState {
             }
         }
 
-        text_outlined(out, concat!("MoonLua Engine v", env!("CARGO_PKG_VERSION")), 12.0, VIRTUAL_H - 14.0, 22.0, WHITE, 0.0);
+        text_outlined(out, concat!("MoonLua Engine v", crate::version!()), 12.0, VIRTUAL_H - 14.0, 22.0, WHITE, 0.0);
         text_outlined(out, "Setas/WASD: navegar | Enter: escolher | Esc: voltar", VIRTUAL_W - 12.0,
             VIRTUAL_H - 14.0, 22.0, WHITE, 1.0);
     }
