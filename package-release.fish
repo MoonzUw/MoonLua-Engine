@@ -33,6 +33,8 @@ mkdir -p $lin/assets $lin/mods; or exit 1
 set -l bin target/linux-release/release
 install -m755 $bin/moonlua-engine $bin/moonlua-launcher $lin/; or exit 1
 install -m644 mods/README.md $lin/mods/; or exit 1
+# Ajustes de mods que vao com a engine: sem eles, um mod da Codename nao tem os menus nem as mecanicas daqui.
+cp -r packaging/overlays $lin/; or exit 1
 install -m644 launcher/assets/icon.png $lin/moonlua.png; or exit 1
 string replace -a moonlua-engine.exe moonlua-engine <$win/launcher.toml | string replace 'install_target = "windows"' 'install_target = "linux"' >$lin/launcher.toml
 function script

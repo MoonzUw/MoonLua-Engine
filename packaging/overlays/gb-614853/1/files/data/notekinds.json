@@ -1,0 +1,8 @@
+{
+  "kinds": {
+    "geng note": {"avoid": true, "hit": {"health": 0.2}},
+    "gengar": {"singer": "nobody"}, "loan": {"singer": "nobody"}, "fake": {"singer": "nobody"},
+    "missingno-bf": {"singer": "nobody"},
+    "1": {}, "2": {}, "3": {}
+  }
+}

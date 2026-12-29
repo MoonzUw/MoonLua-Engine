@@ -1,0 +1,4 @@
+{
+  "themes": {"cartucho": {"strums": {"grid": "UI/pixel/NOTES_buried", "scale": 3.5, "tails": "UI/pixel/HOLDS_buried"}}},
+  "byStage": {"buried": "cartucho"}
+}

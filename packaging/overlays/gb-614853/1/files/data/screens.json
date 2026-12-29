@@ -1,0 +1,48 @@
+{
+  "title": "Codename Lullaby",
+  "font": "pokefont.ttf",
+  "music": "CinnabarOverworld",
+  "back": "overworld/cinnabar",
+  "difficulty": "hard",
+  "earn": 270,
+  "weeks": {
+    "folder": "data/weeks/weeks",
+    "art": {"image": "menus/story/{}", "prefix": "{}0"},
+    "music": "freakyMenu",
+    "list": [
+      {"id": "HypnoWeek", "name": "Hypno's Lullaby", "owned": true},
+      {"id": "LostSilverWeek", "name": "Lost Silver", "after": "lost-cause"},
+      {"id": "GlitchWeek", "name": "Missingno", "hidden": true}
+    ]
+  },
+  "shop": {
+    "items": "data/shop/items",
+    "lines": "data/shop/shopText.json",
+    "art": {"image": "shop/{}/item"},
+    "keeper": {"image": "menus/shop/CGShop_assets", "prefix": "CG_Idle010"},
+    "bubble": "UI/base/amusia/questionareTextBox",
+    "panel": "UI/base/amusia/bigsquaredTextBox",
+    "music": "FreeplayMenu",
+    "gifts": {
+      "1Pokemon Silver": {"weeks": ["LostSilverWeek"]},
+      "9Broken Vinyl": {"songs": ["shinto", "shitno"]}
+    }
+  },
+  "songs": {
+    "list": "data/shop/songsList.txt",
+    "art": {"image": "menus/freeplay/{}", "prefix": "{}"},
+    "unknown": {"image": "menus/freeplay/unknown", "prefix": "unknown"},
+    "music": "FreeplayMenu"
+  },
+  "dex": {
+    "folder": "images/pokedex",
+    "frame": "menus/pokedex/boxes",
+    "page": "menus/pokedex/altBG",
+    "music": "PokedexTheme",
+    "songs": {
+      "1": "safety-lullaby", "2": "left-unchecked", "3": "lost-cause", "4": "monochrome", "5": "frostbite", "6": "frostbite", "7": "frostbite", "8": "insomnia",
+      "9": "insomnia", "10": "missingno", "11": "brimstone", "12": "dissension", "13": "isotope", "14": "amusia", "15": "bygone-purpose", "16": "death-toll",
+      "17": "purin", "18": "purin", "19": "shinto", "20": "shitno", "21": "shitno", "22": "pasta-night", "23": "pasta-night", "24": "pasta-night"
+    }
+  }
+}

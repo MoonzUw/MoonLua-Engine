@@ -74,10 +74,10 @@ pacotes de `import/` (na pasta do jogo), os soltos em `mods/` e os da pasta de d
 
 `mods/.overlay/<pasta do mod>/<mesmo caminho>` vence o arquivo do mod e nunca é apagado ao atualizar (só ao apagar o mod). É onde ficam os
 arquivos da engine para um mod: `data/songs/<música>/encounters.json`, `data/notekinds.json`, `data/eventhooks.json`,
-`data/songcast.json`, `data/modifiers.json`, `data/videos.json`, `data/gimmicks.json` e `data/hud.json`. Também aceita Lua: `stages/<cenário>.lua`, `custom_events/<Evento>.lua`.
+`data/songcast.json`, `data/modifiers.json`, `data/videos.json`, `data/gimmicks.json`, `data/hud.json` e `data/screens.json`. Também aceita Lua: `stages/<cenário>.lua`, `custom_events/<Evento>.lua`.
 
 As cópias ficam em `overlays/<id>/<número>/`, ao lado de `mods/` (as três últimas). Um mod que está sem overlay recebe o dele ao
-abrir o jogo. Para voltar ao mod puro de vez, apague também `overlays/<id>/`.
+abrir o jogo. Os pacotes da engine já trazem a do Codename Lullaby v1.0. Para voltar ao mod puro de vez, apague também `overlays/<id>/`.
 
 `data/notekinds.json` diz o que cada tipo de nota faz (todos os campos são opcionais). Sem ele, a engine deduz pelo nome
 (`poison`, `bomb`... = não tocar) e pela folha `*NOTE_assets`, com um `WARN`:

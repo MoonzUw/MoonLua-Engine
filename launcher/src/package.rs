@@ -184,6 +184,9 @@ fn finish(project: &Path, dir: &Path, mods: &[PathBuf], o: &Outcome, sink: &Sink
     if guide.is_file() {
         fs::copy(&guide, mods_out.join("README.md")).map_err(|e| format!("{}: {e}", guide.display()))?;
     }
+    for (src, dst) in installer::new_overlays(&project.join("packaging").join(installer::OVERLAYS), &dir.join(installer::OVERLAYS)) {
+        installer::copy_for_package(project, &src, &dst, l, sink)?;
+    }
     for m in mods {
         let Some(name) = m.file_name() else { continue };
         installer::copy_for_package(project, m, &mods_out.join(name), l, sink)?;

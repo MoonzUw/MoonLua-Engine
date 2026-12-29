@@ -768,6 +768,9 @@ impl Cx {
     }
 }
 
+/// Saved adjustments of the mods, beside `mods/` (`src/overlay_store.rs` in the engine).
+pub const OVERLAYS: &str = "overlays";
+
 /// Hidden files, logs, patches, backups and editor/system leftovers: never go into a release.
 pub fn is_junk(name: &str) -> bool {
     const EXT: [&str; 11] = ["patch", "diff", "log", "orig", "rej", "bak", "old", "tmp", "part", "partial", "swp"];
@@ -884,7 +887,7 @@ fn prebuilt_paths(cx: &Cx) -> StepResult {
     }
     cx.log(Lv::Out, tr!(l, "  destination: {}", "  destino: {}", "  destino: {}", r.install_dir.display()));
     let d = norm(&r.install_dir);
-    if ["assets", "mods"].iter().any(|sub| d.starts_with(norm(&r.project.join(sub)))) {
+    if ["assets", "mods", OVERLAYS].iter().any(|sub| d.starts_with(norm(&r.project.join(sub)))) {
         return Err(ts!(
             l,
             "the destination is inside the release's assets/ or mods/: choose another folder",
@@ -905,7 +908,19 @@ fn copy_prebuilt_extras(cx: &Cx) -> Result<(), String> {
             cx.install_file(&src, &r.install_dir.join(&rel))?;
         }
     }
+    for (src, dst) in new_overlays(&r.project.join(OVERLAYS), &r.install_dir.join(OVERLAYS)) {
+        cx.copy_tree(&src, &dst, &mut 0)?;
+    }
     Ok(())
+}
+
+/// Adjustments for mods that come with the engine (`overlays/<id>/`): from where, to where. The ones the player already has stay as
+/// they are.
+pub fn new_overlays(from: &Path, to: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let ids = fs::read_dir(from).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir()));
+    let mut all: Vec<_> = ids.map(|e| (e.path(), to.join(e.file_name()))).filter(|(_, dst)| fs::symlink_metadata(dst).is_err()).collect();
+    all.sort();
+    all
 }
 
 fn step_paths(cx: &Cx, w: &mut Work) -> StepResult {
@@ -1980,6 +1995,8 @@ mod tests {
         fs::write(p.join(Target::host().exe(LAUNCHER_BIN)), b"launcher v2").expect("w");
         fs::write(p.join(LAUNCHER_SH), b"#!/bin/sh").expect("w");
         fs::write(p.join("mods/README.md"), b"guide").expect("w");
+        fs::create_dir_all(p.join("overlays/gb-1/1/files")).expect("mkdir");
+        fs::write(p.join("overlays/gb-1/1/files/a.json"), b"novo").expect("w");
         if wgpu {
             fs::write(p.join(select_script(Target::host())), b"").expect("w");
         }
@@ -2029,6 +2046,10 @@ mod tests {
             assert_eq!(fs::read(inst.join(&game)).ok().as_deref(), Some(&b"game v2"[..]));
             assert!(inst.join(Target::host().exe(LAUNCHER_BIN)).is_file() && inst.join("mods/README.md").is_file());
             assert!(inst.join(LAUNCHER_SH).is_file());
+            // The second round finds the player's own copy, and keeps it.
+            let overlay = inst.join("overlays/gb-1/1/files/a.json");
+            assert_eq!(fs::read(&overlay).ok().as_deref(), Some(if round == 0 { &b"novo"[..] } else { b"meu" }));
+            fs::write(&overlay, b"meu").expect("w");
             assert!(inst.join(select_script(Target::host())).is_file());
             assert!(funkin_assets::missing(&inst.join("assets")).is_empty());
             let steps = steps.lock().expect("lock");

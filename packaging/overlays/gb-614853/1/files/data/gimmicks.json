@@ -1,0 +1,39 @@
+{
+  "replaces": ["data/scripts/pendulum", "songs/icons", "songs/sustainEffect", "songs/money", "unownMechanic", "typhlosionMechanic", "freezeBar", "ljBar", "timeBar"],
+  "still": ["songs/songUtils"],
+  "hud": {"bar": "customHealthBar", "frame": "customHealthBarBG", "player": "iconBF", "opponent": "iconDAD", "flip": "FlipIcons", "colors": "customHealthBarColors",
+    "playerColor": "bfColor", "opponentColor": "dadColor", "art": "UI/base/healthBar", "margin": "setMarginColor", "marginPulse": "marginTween"},
+  "fixes": {"songs/mauve-macabre/scripts/4343434": [["insert(-1, blackScreen);", ""]],
+    "songs/isotope/scripts/songCode": [["1104, 11050:", "1104, 1105:"]]},
+  "songs": {
+    "safety-lullaby": {"pendulum": {"offset": -10, "instead": "UI/base/hypno/Pendelum",
+      "art": {"image": "UI/base/hypno/Pendelum", "prefix": "Pendelum instance 1"},
+      "cover": {"image": "UI/base/hypno/StaticHypno_highopacity", "prefix": "StaticHypno"},
+      "good": {"image": "UI/base/hypno/Extras", "prefix": "Checkmark", "scale": 0.75},
+      "bad": {"image": "UI/base/hypno/Extras", "prefix": "X finished", "scale": 0.75}, "missSound": "error"}},
+    "left-unchecked": {"pendulum": {
+      "art": {"image": "UI/base/hypno/Pendelum_Phase2", "prefix": "Pendelum Phase 2", "scale": 1.3},
+      "cover": {"image": "UI/base/hypno/StaticHypno_highopacity", "prefix": "StaticHypno"},
+      "good": {"image": "UI/base/hypno/Extras", "prefix": "Checkmark", "scale": 0.75},
+      "bad": {"image": "UI/base/hypno/Extras", "prefix": "X finished", "scale": 0.75}, "missSound": "error"}},
+    "lost-cause": {"pendulum": {"fromStep": 393, "toStep": 1090,
+      "art": {"image": "UI/base/hypno/Pendelum_Phase2", "prefix": "Pendelum Phase 2", "scale": 1.3},
+      "cover": {"image": "UI/base/hypno/StaticHypno_highopacity", "prefix": "StaticHypno"},
+      "good": {"image": "UI/base/hypno/Extras", "prefix": "Checkmark", "scale": 0.75},
+      "bad": {"image": "UI/base/hypno/Extras", "prefix": "X finished", "scale": 0.75}, "missSound": "error"}},
+    "pasta-night": {"roles": {"default": {"set": {"asMX": false, "asHypno": false, "asLordX": true}},
+      "mx": {"line": 0, "set": {"asMX": true, "asHypno": false, "asLordX": false}},
+      "hypno": {"line": 2, "set": {"asMX": false, "asHypno": true, "asLordX": false}, "noPendulum": true}},
+      "pendulum": {
+      "art": {"image": "UI/base/hypno/Pendelum_Phase2", "prefix": "Pendelum Phase 2", "scale": 1.3},
+      "cover": {"image": "UI/base/hypno/StaticHypno_highopacity", "prefix": "StaticHypno"},
+      "good": {"image": "UI/base/hypno/Extras", "prefix": "Checkmark", "scale": 0.75},
+      "bad": {"image": "UI/base/hypno/Extras", "prefix": "X finished", "scale": 0.75}, "missSound": "error"}},
+    "monochrome": {
+      "typing": {"call": "unownMechanic", "words": "data/unownTexts.json#monochromeTexts.words", "seconds": 6, "loss": 0.3,
+        "letters": {"image": "UI/base/Unown_Alphabet"}, "veil": "FF141496"},
+      "limit": {"call": "celebiMechanic", "add": 0.35, "delay": 0.7, "seconds": 1}},
+    "frostbite": {"cold": {"fromStep": 36, "start": 5, "uses": 7, "sound": "TyphlosionUse", "anim": "mechanic"}},
+    "death-toll": {"extraKey": {"harm": 0.2, "anim": "coveringTrans"}}
+  }
+}

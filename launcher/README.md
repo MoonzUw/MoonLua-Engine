@@ -21,7 +21,8 @@ cargo run --release --locked --manifest-path launcher/Cargo.toml -- --package-wi
 
 Roda no Linux, a partir da raiz do projeto, sem abrir janela. Precisa de `rustup target add x86_64-pc-windows-gnu` e do
 `mingw-w64-gcc`. Usa as mesmas etapas do instalador e monta `dist/MoonLua-Engine-windows-x86_64/`: `moonlua-engine.exe`,
-`moonlua-launcher.exe`, `assets/`, `mods/README.md`, `launcher.toml` novo, scripts `.cmd`, ícones e `SHA256SUMS.txt`.
+`moonlua-launcher.exe`, `assets/`, `mods/README.md`, `overlays/` (os ajustes de mods de `packaging/overlays/`), `launcher.toml` novo,
+scripts `.cmd`, ícones e `SHA256SUMS.txt`.
 
 Os dois pacotes de uma vez (`.zip` do Windows e `.tar.gz` do Linux, em `dist/`): `fish package-release.fish`, na raiz.
 
@@ -66,7 +67,7 @@ preparar a pasta (build cruzado só se `rustup target` e o linker existirem).
 
 **Release pré-compilada** (há `moonlua-engine[.exe]` e não há `Cargo.toml`, ao lado do launcher ou em `project_dir`): o
 instalador pula as etapas 2, 4, 5 e 6 e não precisa do Rust nem de compilador. Copia o jogo, o launcher e
-`mods/README.md`, instala os assets, cria scripts e atalho e grava o `launcher.toml`. O `Cargo.toml` só é exigido para
+`mods/README.md`, os `overlays/` que ainda não existem no destino, instala os assets, cria scripts e atalho e grava o `launcher.toml`. O `Cargo.toml` só é exigido para
 compilar do código-fonte, que tem prioridade quando existe em `project_dir`.
 
 Etapas (progresso na página, log ao vivo no console e em `moonlua-launcher.log`):
