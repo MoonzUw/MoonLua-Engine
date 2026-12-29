@@ -39,7 +39,17 @@ pub trait Http: Send + Sync {
     /// GET seguindo redirecionamentos. Só devolve `Ok` com status 2xx e corpo completo. Pode bloquear: chame de uma
     /// [`super::Task`]. Precisa voltar logo depois do cancelamento.
     fn get(&self, url: &str, cancel: &Cancel, sink: Sink) -> Result<()>;
+
+    /// Como [`get`](Self::get), para uma página feita para navegadores. `head` recebe o `Content-Type` (vazio = não veio) antes do
+    /// corpo, e um erro dele interrompe a transferência.
+    fn browse(&self, url: &str, cancel: &Cancel, _head: &mut dyn FnMut(&str) -> Result<()>, sink: Sink) -> Result<()> {
+        self.get(url, cancel, sink)
+    }
 }
+
+/// Sites de download só mandam a página completa a quem se apresenta como navegador; a engine continua a dizer que é ela.
+const BROWSER: &str =
+    concat!("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36 MoonLua-Engine/", env!("CARGO_PKG_VERSION"));
 
 /// Corpo inteiro em memória (respostas da API).
 pub fn get_bytes(http: &dyn Http, url: &str, cancel: &Cancel) -> Result<Vec<u8>> {
@@ -49,7 +59,7 @@ pub fn get_bytes(http: &dyn Http, url: &str, cancel: &Cancel) -> Result<Vec<u8>>
     Ok(body)
 }
 
-fn collect(body: &mut Vec<u8>, chunk: &[u8]) -> Result<()> {
+pub(super) fn collect(body: &mut Vec<u8>, chunk: &[u8]) -> Result<()> {
     if body.len() + chunk.len() > MAX_JSON {
         return Err(DlError::TooBig);
     }
@@ -116,7 +126,7 @@ impl HttpClient {
         let request = self.agent.post(url).config().max_redirects(0).timeout_global(Some(self.post_limit)).build();
         let (field, value) = (field.to_owned(), value.to_owned());
         let mut body = Vec::new();
-        run(move || request.send_form([(field, value)]), cancel, &mut |chunk, _| collect(&mut body, chunk))?;
+        run(move || request.send_form([(field, value)]), cancel, &mut |_| Ok(()), &mut |chunk, _| collect(&mut body, chunk))?;
         Ok(body)
     }
 }
@@ -124,7 +134,18 @@ impl HttpClient {
 impl Http for HttpClient {
     fn get(&self, url: &str, cancel: &Cancel, sink: Sink) -> Result<()> {
         let request = self.agent.get(url);
-        run(move || request.call(), cancel, sink)
+        run(move || request.call(), cancel, &mut |_| Ok(()), sink)
+    }
+
+    fn browse(&self, url: &str, cancel: &Cancel, head: &mut dyn FnMut(&str) -> Result<()>, sink: Sink) -> Result<()> {
+        let request = self.agent.get(url).header("User-Agent", BROWSER).header("Accept", "*/*");
+        let url = url.to_owned();
+        let call = move || {
+            let reply = request.call();
+            super::diag::response(&url, &reply);
+            reply
+        };
+        run(call, cancel, head, sink)
     }
 }
 
@@ -133,7 +154,7 @@ type Reply = std::result::Result<Response<Body>, ureq::Error>;
 /// Da thread do pedido para quem espera.
 enum Msg {
     /// Resposta 2xx, com o tamanho anunciado. Sempre antes do corpo.
-    Start(Option<u64>),
+    Start(Option<u64>, String),
     Chunk(Vec<u8>),
     /// Sempre a última.
     End(Result<()>),
@@ -141,7 +162,7 @@ enum Msg {
 
 /// Faz o pedido numa thread à parte: uma conexão parada não segura o cancelamento. Uma thread abandonada termina
 /// sozinha no pedaço seguinte ou no limite de tempo.
-fn run(request: impl FnOnce() -> Reply + Send + 'static, cancel: &Cancel, sink: Sink) -> Result<()> {
+fn run(request: impl FnOnce() -> Reply + Send + 'static, cancel: &Cancel, head: &mut dyn FnMut(&str) -> Result<()>, sink: Sink) -> Result<()> {
     cancel.check()?;
     let (tx, rx) = mpsc::sync_channel(8);
     std::thread::Builder::new().name("moonlua-http".into()).spawn(move || {
@@ -152,7 +173,10 @@ fn run(request: impl FnOnce() -> Reply + Send + 'static, cancel: &Cancel, sink: 
     loop {
         cancel.check()?;
         match rx.recv_timeout(POLL) {
-            Ok(Msg::Start(n)) => length = n,
+            Ok(Msg::Start(n, kind)) => {
+                head(&kind)?;
+                length = n;
+            }
             Ok(Msg::Chunk(chunk)) => sink(&chunk, length)?,
             Ok(Msg::End(r)) => return r,
             Err(RecvTimeoutError::Timeout) => {}
@@ -176,7 +200,7 @@ fn transfer(request: impl FnOnce() -> Reply, tx: &SyncSender<Msg>) -> Result<()>
     }
     // Quem esperava foi embora (cancelou ou recusou o corpo): ninguém lê este resultado.
     let gone = |_| DlError::Cancelled;
-    tx.send(Msg::Start(number(&head.headers, "content-length"))).map_err(gone)?;
+    tx.send(Msg::Start(number(&head.headers, "content-length"), number(&head.headers, "content-type").unwrap_or_default())).map_err(gone)?;
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         match body.read(&mut buf) {

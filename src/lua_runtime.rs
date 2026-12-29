@@ -17,6 +17,9 @@
 //! - Timers da Psych (`runTimer`/`cancelTimer` -> `onTimerCompleted`) e
 //!   `close()` são nativos; o resto sem suporte fica em [`STUBS`]. `.hx`/`.hxc` passam por [`script_entry::open`] (no-op + log).
 
+mod board;
+pub use board::{record as record_stage, BEFORE_MS, FRONT as BOARD_FRONT};
+
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -43,6 +46,9 @@ pub struct LuaLimits {
     pub max_scripts: usize,
 }
 
+/// Estouros de tempo seguidos que desligam um script.
+const MAX_SLOW: u32 = 3;
+
 impl Default for LuaLimits {
     fn default() -> Self {
         Self {
@@ -63,6 +69,8 @@ pub enum LuaAction {
     Sound(String),
     /// `triggerEvent(nome, v1, v2)`.
     Event { name: String, v1: String, v2: String },
+    /// Vida do jogador, de 0 a 2: `setHealth`, `addHealth`, `setProperty('health', x)`.
+    Health(f64),
 }
 
 /// Valores globais da música expostos aos scripts.
@@ -70,23 +78,72 @@ pub enum LuaAction {
 pub struct SongGlobals {
     pub song_name: String,
     pub bpm: f64,
+    pub difficulty: String,
+    /// Jogador, oponente e GF.
+    pub names: [String; 3],
+    /// `flashingLights` ao contrário.
+    pub calm: bool,
+}
+
+impl SongGlobals {
+    pub fn of(chart: &Chart) -> Self {
+        let name = |n: &Option<String>, or: &str| n.clone().unwrap_or_else(|| or.into());
+        Self {
+            song_name: chart.name.clone(),
+            bpm: chart.bpm,
+            difficulty: chart.files.difficulty.clone().unwrap_or_default(),
+            names: [name(&chart.player1, "bf"), name(&chart.player2, "dad"), name(&chart.gf, "gf")],
+            calm: chart.files.calm,
+        }
+    }
 }
 
 /// Eventos tratados pela engine (não procuram `custom_events/`).
-const NATIVE_EVENTS: &[&str] = &["FocusCamera", "ZoomCamera", "PlayAnimation", "Hey!", "Play Animation"];
+const NATIVE_EVENTS: &[&str] = &["FocusCamera", "ZoomCamera", "PlayAnimation", "Hey!", "Play Animation", "Change Character"];
 
 /// Funções da Psych sem suporte ainda: existem (não quebram o script) e logam
 /// uma vez por script.
 const STUBS: &[&str] = &[
-    "setProperty", "getProperty", "setPropertyFromClass", "getPropertyFromClass", "makeLuaSprite",
-    "makeAnimatedLuaSprite", "addLuaSprite", "removeLuaSprite", "addAnimationByPrefix", "objectPlayAnimation",
-    "setObjectCamera", "scaleObject", "setScrollFactor", "setGraphicSize", "doTweenX", "doTweenY", "doTweenAlpha",
-    "doTweenZoom", "doTweenAngle", "doTweenColor", "cancelTween", "cameraShake", "cameraFlash", "makeLuaText",
-    "addLuaText", "setTextString", "playMusic", "setHealth", "addHealth", "getHealth",
+    "setPropertyFromClass", "getPropertyFromClass", "getPropertyFromGroup", "setPropertyFromGroup", "removeFromGroup",
+    "callMethod", "callMethodFromClass", "createInstance", "addInstance", "instanceArg", "addHaxeLibrary", "runHaxeCode",
+    "runHaxeFunction", "startTween", "cancelTween", "noteTweenX", "noteTweenY",
+    "noteTweenAlpha", "noteTweenAngle", "noteTweenDirection", "cameraShake", "cameraSetTarget", "playMusic",
+    "startDialogue", "startCountdown", "endSong", "restartSong", "exitSong", "loadSong", "loadFrames",
+    "setShaderFloatArray", "setShaderBool",
+    "setShaderInt", "setShaderSampler2D", "soundFadeIn", "soundFadeOut", "soundFadeCancel", "pauseSound", "resumeSound",
+    "stopSound", "setSoundVolume", "setSoundTime", "getSoundVolume", "getSoundTime", "luaSoundExists", "addScore", "setScore",
+    "addMisses", "setMisses", "addHits", "setHits", "setRatingPercent", "setRatingName", "setRatingFC", "addLuaScript",
+    "removeLuaScript", "addHScript", "removeHScript", "callOnLuas", "callOnScripts", "callOnHScript", "callScript",
+    "getGlobalFromScript", "setOnHScript", "openCustomSubstate",
+    "closeCustomSubstate", "insertToCustomSubstate", "makeFlxAnimateSprite", "addAnimationBySymbol",
+    "addAnimationBySymbolIndices", "loadAnimateAtlas", "setHudVisible", "getTextFromFile", "saveFile", "deleteFile",
+    "changePresence", "changeDiscordClientID",
 ];
 
+/// Viram parte do cenário na carga ([`board`]); na partida não há o que fazer.
+const DRAWN: &[&str] = &[
+    "makeLuaSprite", "makeAnimatedLuaSprite", "makeGraphic", "addLuaSprite", "removeLuaSprite", "setScrollFactor", "scaleObject",
+    "setGraphicSize", "updateHitbox", "updateHitboxFromGroup", "screenCenter", "setObjectCamera", "setBlendMode",
+    "setObjectOrder", "getObjectOrder", "addAnimationByPrefix", "addLuaSpriteAnimation", "addAnimationByIndices",
+    "addAnimationByIndicesLoop", "addAnimation", "addOffset", "objectPlayAnimation", "luaSpritePlayAnimation", "doTweenX",
+    "doTweenY", "doTweenAlpha", "doTweenAngle", "doTweenZoom", "doTweenColor", "cameraFlash", "cameraFade", "makeLuaText", "addLuaText", "makeVideoSprite", "removeLuaText",
+    "loadGraphic", "initLuaShader", "setSpriteShader", "removeSpriteShader", "setShaderFloat", "setGlobalFromScript", "setOnLuas", "setOnScripts",
+    "setTextString", "setTextSize", "setTextWidth", "setTextColor", "setTextAlignment", "setTextFont", "setTextBorder",
+    "startVideo", "setTextHeight", "setTextAutoSize", "setTextItalic", "getTextString", "getTextSize", "getTextWidth", "getTextFont",
+];
+
+/// O campo numérico `field` de um sprite que ninguém mexeu. A partida não acompanha os do script (o cenário já está montado), mas uma
+/// conta com `getProperty('x.y')` não pode derrubar o resto da função.
+fn at_rest(field: &str) -> Option<f64> {
+    match field {
+        "x" | "y" | "angle" | "width" | "height" => Some(0.0),
+        "alpha" | "scale.x" | "scale.y" => Some(1.0),
+        _ => None,
+    }
+}
+
 /// Sem efeito visível nesta engine: no-op calado.
-const SILENT: &[&str] = &["precacheImage", "precacheSound", "precacheMusic", "addCharacterToList"];
+const SILENT: &[&str] = &["precacheImage", "precacheSound", "precacheMusic", "addCharacterToList", "luaDebugMode", "luaDeprecatedWarnings"];
 
 const MAX_PRINTS: u32 = 200;
 const MAX_ACTIONS: usize = 1024;
@@ -107,11 +164,20 @@ struct Shared {
     actions: Vec<LuaAction>,
     prints: u32,
     timers: Vec<Timer>,
+    health: f64,
     /// `close()`: o script desliga ao fim do callback atual.
     closed: bool,
 }
 
 impl Shared {
+    fn set_health(&mut self, v: f64, adds: bool) {
+        let to = if adds { self.health + v } else { v };
+        if to.is_finite() {
+            self.health = to.clamp(0.0, crate::rhythm::MAX_HEALTH);
+            self.push(LuaAction::Health(self.health));
+        }
+    }
+
     fn push(&mut self, a: LuaAction) {
         if self.actions.len() < MAX_ACTIONS {
             self.actions.push(a);
@@ -126,7 +192,11 @@ struct Vm {
     aborted: Rc<Cell<bool>>,
     shared: Rc<RefCell<Shared>>,
     errors: u32,
+    /// Chamadas seguidas que estouraram o tempo. Um engasgo da máquina não desliga o script; um laço sem fim, sim.
+    slow: u32,
     dead: bool,
+    /// Os erros não saem no log.
+    quiet: bool,
 }
 
 pub struct LuaScripts {
@@ -201,9 +271,38 @@ impl Vm {
             }
             Ok(VmState::Continue)
         })?;
-        let vm = Self { name, lua, deadline, aborted, shared: Rc::default(), errors: 0, dead: false };
+        let vm = Self { name, lua, deadline, aborted, shared: Rc::new(RefCell::new(Shared { health: 1.0, ..Default::default() })), errors: 0, slow: 0, dead: false, quiet: false };
         vm.install_api(g)?;
         Ok(vm)
+    }
+
+    /// `getRandomInt`, `getRandomFloat` e `getRandomBool`. A sorte sai do nome do script e da música: a mesma partida sempre, para
+    /// que o cenário montado na carga seja o mesmo no replay e no modo online.
+    fn install_random(&self, g: &SongGlobals) -> mlua::Result<()> {
+        let globals = self.lua.globals();
+        let seed = self.name.bytes().chain(g.song_name.bytes()).fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+        let state = std::rc::Rc::new(Cell::new(seed | 1));
+        // xorshift64*: 0..1.
+        let roll = move || {
+            let mut x = state.get();
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            state.set(x);
+            (x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let sane = |v: Option<f64>, or: f64| v.filter(|v| v.is_finite()).unwrap_or(or);
+        let r = roll.clone();
+        globals.set("getRandomInt", self.lua.create_function(move |_, (a, b): (Option<f64>, Option<f64>)| {
+            let (a, b) = (sane(a, 0.0).clamp(-1e9, 1e9).trunc(), sane(b, 2_147_483_647.0).clamp(-1e9, 1e9).trunc());
+            Ok((a + (r() * (b - a + 1.0).max(1.0)).floor()) as i64)
+        })?)?;
+        let r = roll.clone();
+        globals.set("getRandomFloat", self.lua.create_function(move |_, (a, b): (Option<f64>, Option<f64>)| {
+            let (a, b) = (sane(a, 0.0), sane(b, 1.0));
+            Ok(a + r() * (b - a))
+        })?)?;
+        globals.set("getRandomBool", self.lua.create_function(move |_, chance: Option<f64>| Ok(roll() * 100.0 < sane(chance, 50.0)))?)
     }
 
     fn install_api(&self, g: &SongGlobals) -> mlua::Result<()> {
@@ -308,7 +407,42 @@ impl Vm {
             })?,
         )?;
         globals.set("luaSpriteExists", lua.create_function(|_, _: Variadic<Value>| Ok(false))?)?;
-        for f in SILENT {
+        let sh = self.shared.clone();
+        globals.set("getHealth", lua.create_function(move |_, ()| Ok(sh.borrow().health))?)?;
+        let sh = self.shared.clone();
+        globals.set(
+            "getProperty",
+            lua.create_function(move |_, path: Option<String>| {
+                let path = path.unwrap_or_default();
+                Ok(if path == "health" { Some(sh.borrow().health) } else { path.split_once('.').and_then(|(_, f)| at_rest(f)) })
+            })?,
+        )?;
+        for (api, adds) in [("setHealth", false), ("addHealth", true)] {
+            let sh = self.shared.clone();
+            globals.set(
+                api,
+                lua.create_function(move |_, v: Option<f64>| {
+                    sh.borrow_mut().set_health(v.unwrap_or(if adds { 0.0 } else { 1.0 }), adds);
+                    Ok(())
+                })?,
+            )?;
+        }
+        let sh = self.shared.clone();
+        globals.set(
+            "setProperty",
+            lua.create_function(move |_, (path, v): (Option<String>, Option<Value>)| {
+                let n = match v {
+                    Some(Value::Number(n)) => Some(n),
+                    Some(Value::Integer(i)) => Some(i as f64),
+                    _ => None,
+                };
+                if let (Some("health"), Some(n)) = (path.as_deref(), n) {
+                    sh.borrow_mut().set_health(n, false);
+                }
+                Ok(())
+            })?,
+        )?;
+        for f in SILENT.iter().chain(DRAWN) {
             globals.set(*f, lua.create_function(|_, _: Variadic<Value>| Ok(Value::Nil))?)?;
         }
         for stub in STUBS {
@@ -331,11 +465,32 @@ impl Vm {
         globals.set("crochet", crochet)?;
         globals.set("stepCrochet", crochet / 4.0)?;
         globals.set("curBeat", 0)?;
+        // Os do cenário padrão da Psych.
+        for (name, at) in [("Boyfriend", [770.0, 100.0]), ("Opponent", [100.0, 100.0]), ("Girlfriend", [400.0, 130.0])] {
+            globals.set(format!("default{name}X"), at[0])?;
+            globals.set(format!("default{name}Y"), at[1])?;
+        }
         globals.set("curStep", 0)?;
         globals.set("songPosition", 0.0)?;
         globals.set("screenWidth", 1280)?;
         globals.set("screenHeight", 720)?;
         globals.set("downscroll", false)?;
+        // O que os scripts da Psych costumam consultar.
+        for k in ["middlescroll", "lowQuality", "shadersEnabled", "hideHud", "isStoryMode", "seenCutscene", "botPlay", "practice", "inGameOver", "mustHitSection", "altAnim", "gfSection"] {
+            globals.set(k, false)?;
+        }
+        for k in ["ghostTapping", "camZoomOnHit"] {
+            globals.set(k, true)?;
+        }
+        globals.set("flashingLights", !g.calm)?;
+        self.install_random(g)?;
+        for (k, v) in [("score", 0.0), ("misses", 0.0), ("hits", 0.0), ("combo", 0.0), ("rating", 0.0), ("curSection", 0.0), ("curDecBeat", 0.0), ("curDecStep", 0.0), ("week", 0.0), ("difficulty", 1.0), ("playbackRate", 1.0), ("framerate", 60.0), ("healthGainMult", 1.0), ("healthLossMult", 1.0), ("scrollSpeed", 1.0), ("songLength", 0.0)] {
+            globals.set(k, v)?;
+        }
+        for (k, v) in [("version", "0.7.3"), ("buildTarget", "linux"), ("difficultyName", &g.difficulty), ("difficultyPath", &g.difficulty), ("songPath", &song_folder(&g.song_name)), ("boyfriendName", &g.names[0]), ("dadName", &g.names[1]), ("gfName", &g.names[2]), ("ratingName", ""), ("ratingFC", ""), ("modFolder", "")] {
+            globals.set(k, v)?;
+        }
+        globals.set("curBpm", g.bpm)?;
         globals.set("Function_Continue", 0)?;
         globals.set("Function_Stop", 1)?;
         globals.set("Function_StopLua", 2)?;
@@ -362,8 +517,15 @@ impl Vm {
         self.deadline.set(Some(Instant::now() + budget));
         let r = f(&self.lua);
         self.deadline.set(None);
-        if let Err(e) = r {
-            self.fail(what, &e);
+        match r {
+            Err(_) if self.aborted.get() && self.slow + 1 < MAX_SLOW && what != "load" => {
+                self.slow += 1;
+                if !self.quiet {
+                    eprintln!("[lua] WARN: {} ({what}): passou do tempo; chamada pulada", self.name);
+                }
+            }
+            Err(e) => self.fail(what, &e),
+            Ok(_) => self.slow = 0,
         }
         if !self.dead && self.shared.borrow().closed {
             self.dead = true;
@@ -402,7 +564,9 @@ impl Vm {
         self.run(cb, budget, |_| f.call::<()>(args));
         if self.errors >= max_errors && !self.dead {
             self.dead = true;
-            eprintln!("[lua] {}: erros demais; script desligado", self.name);
+            if !self.quiet {
+                eprintln!("[lua] WARN: {}: erros demais; script desligado", self.name);
+            }
         }
     }
 
@@ -412,13 +576,17 @@ impl Vm {
         let hard = self.aborted.get() || matches!(e, mlua::Error::MemoryError(_)) || msg.contains("not enough memory");
         let first = msg.lines().next().unwrap_or_default();
         let short: String = first.chars().take(300).collect();
-        if self.errors <= 8 || hard {
+        if (self.errors <= 8 || hard) && !self.quiet {
             eprintln!("[lua] {} ({what}): {short}", self.name);
         }
         if hard {
             self.dead = true;
-            eprintln!("[lua] {}: limite de tempo/memória; script desligado", self.name);
+            eprintln!("[lua] WARN: {}: limite de tempo/memória; script desligado", self.name);
         }
+    }
+
+    fn has(&self, function: &str) -> bool {
+        matches!(self.lua.globals().get::<Value>(function), Ok(Value::Function(_)))
     }
 
     fn set<V: mlua::IntoLua>(&self, k: &str, v: V) {
@@ -429,14 +597,19 @@ impl Vm {
 }
 
 impl LuaScripts {
+    /// Algum script cita `name` entre aspas?
+    pub fn mentions(&self, name: &str) -> bool {
+        let quoted = [format!("'{name}'"), format!("\"{name}\"")];
+        !name.is_empty() && self.sources.iter().any(|(_, s)| quoted.iter().any(|q| s.contains(q)))
+    }
+
     pub fn empty() -> Self {
         Self { sources: Vec::new(), vms: Vec::new(), limits: LuaLimits::default(), globals: SongGlobals::default() }
     }
 
     /// Descobre e inicia os scripts da música.
     pub fn load(chart: &Chart, stage_hooks: &[PathBuf]) -> Self {
-        let g = SongGlobals { song_name: chart.name.clone(), bpm: chart.bpm };
-        Self::from_paths(Self::discover(chart, stage_hooks), g, LuaLimits::default())
+        Self::from_paths(Self::discover(chart, stage_hooks), SongGlobals::of(chart), LuaLimits::default())
     }
 
     /// Lê cada caminho uma vez; cria uma VM por script e roda o corpo,
@@ -491,7 +664,7 @@ impl LuaScripts {
         if script_entry::safe_name(&song) {
             let d = format!("data/{song}");
             for root in mods.roots() {
-                if let Some(dir) = assets::find_case_insensitive(&root, &d).filter(|p| p.is_dir()) {
+                for dir in crate::song::song_data_dirs(&root, &song) {
                     out.extend(lua_files_in(&dir, &d));
                 }
             }
@@ -544,6 +717,13 @@ impl LuaScripts {
         }
     }
 
+    /// A vida de agora, para quem a consulta.
+    pub fn set_health(&mut self, health: f64) {
+        for vm in &self.vms {
+            vm.shared.borrow_mut().health = health;
+        }
+    }
+
     pub fn on_beat(&mut self, beat: i64) {
         self.each("onBeatHit", (), |vm| vm.set("curBeat", beat));
     }
@@ -580,7 +760,7 @@ impl LuaScripts {
             GameEvent::PlayerHit { direction, .. } => ("goodNoteHit", direction),
             GameEvent::OpponentHit { direction } => ("opponentNoteHit", direction),
             GameEvent::PlayerMiss { direction } | GameEvent::SustainDropped { direction } => ("noteMiss", direction),
-            GameEvent::GhostMiss { direction } => {
+            GameEvent::GhostMiss { direction } | GameEvent::TrapHit { direction, .. } => {
                 self.each("noteMissPress", direction.index() as i64, |_| {});
                 return;
             }
@@ -639,7 +819,7 @@ mod tests {
                 p
             })
             .collect();
-        (LuaScripts::from_paths(paths, SongGlobals { song_name: "Test".into(), bpm: 120.0 }, limits), d)
+        (LuaScripts::from_paths(paths, SongGlobals { song_name: "Test".into(), bpm: 120.0, ..Default::default() }, limits), d)
     }
 
     fn fast() -> LuaLimits {
@@ -706,10 +886,12 @@ mod tests {
         let (mut s, d) = scripts("loop", &files, fast());
         let t = Instant::now();
         s.on_beat(1);
+        assert_eq!(s.active(), 3, "um estouro só não desliga ninguém que carregou");
         s.on_beat(2);
+        s.on_beat(3);
         assert!(t.elapsed() < Duration::from_secs(2));
         assert_eq!(s.active(), 1);
-        assert_eq!(s.take_actions().len(), 2);
+        assert_eq!(s.take_actions().len(), 3);
         let _ = std::fs::remove_dir_all(d);
     }
 

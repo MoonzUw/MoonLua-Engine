@@ -6,10 +6,15 @@
 //! sustains); qualquer parte sem sprite cai nas formas geométricas de
 //! [`arrow_2d`]. Posição, escala e scroll são os mesmos nos dois casos.
 
+use crate::modchart::Lane;
+use crate::settings::tr;
 use crate::chart::{Direction, Side};
-use crate::gfx::{Align, FontId, RenderList, TextMetrics, View, LOGICAL_HD};
+use crate::gfx::{Align, Blend, FontId, RenderList, SpriteParams, Tex, TextMetrics, View, LOGICAL_HD};
 use crate::healthicon::HealthIcons2D;
+use crate::hud_look::HudLook;
+use crate::note_kinds::NoteBook;
 use crate::noteskin::{anim_frame, NoteSkin2D};
+use crate::stage_setup::HudPart;
 use crate::rhythm::{GameEvent, Gameplay, Judgement, LaneInput, NoteState, Stats, MAX_HEALTH};
 use macroquad::prelude::*;
 use std::fmt::Write as _;
@@ -113,8 +118,13 @@ pub struct PlayfieldFx {
     /// Houve acerto desde o último aperto (a receptora fica em confirm).
     hit_while_held: [bool; 4],
     hud: HudText,
+    lines: crate::hud_theme::Lines,
     /// Deslocamento e giro das receptoras que o script da música pede ([`crate::song_fx`]).
     pub strums: crate::song_fx::StrumShift,
+    /// Lugar de cada coluna pelo modchart da música ([`crate::modchart`]).
+    pub lanes: crate::modchart::Lanes,
+    /// Lados em que quem toca não é quem se espera (`[oponente, jogador]`): ali as receptoras respondem às teclas, ou deixam de responder.
+    pub swapped: [bool; 2],
 }
 
 /// Textos da HUD reaproveitados entre quadros: só são refeitos (sem nova
@@ -144,7 +154,7 @@ impl HudText {
         if self.key != Some(key) {
             self.key = Some(key);
             self.info.clear();
-            let _ = write!(self.info, "Score: {} | Misses: {} | Accuracy: {:.2}%", stats.score, stats.misses, acc);
+            let _ = write!(self.info, "{} {} | {} {} | {} {:.2}%", tr("Pontos:", "Score:"), stats.score, tr("Erros:", "Misses:"), stats.misses, tr("Precisão:", "Accuracy:"), acc);
             self.info_w = measure(&self.info, info_size);
         }
         if self.combo_key != Some(stats.combo) {
@@ -182,18 +192,25 @@ fn side_index(side: Side) -> usize {
 
 impl PlayfieldFx {
     pub fn on_event(&mut self, ev: &GameEvent) {
+        self.on_event_at(ev, if matches!(ev, GameEvent::OpponentHit { .. }) { Side::Opponent } else { Side::Player });
+    }
+
+    /// Um evento numa nota do lado `side`.
+    pub fn on_event_at(&mut self, ev: &GameEvent, side: Side) {
+        let side = side_index(side);
         match *ev {
             GameEvent::PlayerHit { direction, judgement, .. } => {
-                self.confirm[1][direction.index()] = CONFIRM_TIME;
+                self.confirm[side][direction.index()] = CONFIRM_TIME;
                 self.hit_while_held[direction.index()] = true;
                 self.popup = Some((judgement, 0.0));
             }
             GameEvent::OpponentHit { direction } => {
-                self.confirm[0][direction.index()] = CONFIRM_TIME;
+                self.confirm[side][direction.index()] = CONFIRM_TIME;
             }
             GameEvent::PlayerMiss { .. }
             | GameEvent::SustainDropped { .. }
-            | GameEvent::GhostMiss { .. } => {
+            | GameEvent::GhostMiss { .. }
+            | GameEvent::TrapHit { .. } => {
                 self.miss_flash = 0.2;
             }
         }
@@ -347,6 +364,7 @@ struct StrumDraw {
     state: StrumState,
     held: bool,
     confirm: f32,
+    lane: Lane,
 }
 
 /// Uma nota visível neste quadro (posições já com scroll/downscroll).
@@ -357,30 +375,39 @@ struct NoteDraw {
     head_y: f32,
     /// Sustain a desenhar: (início já recortado pela receptora, fim).
     hold: Option<(f32, f32)>,
-    /// Desenhar a cabeça (pendente ou perdida).
-    head: bool,
     missed: bool,
+    /// Folha própria do tipo da nota ([`NoteBook::art_of`]), e se ela é uma armadilha.
+    art: Option<u8>,
+    trap: bool,
+    /// Opacidade que o modchart dá à coluna.
+    alpha: f32,
+    depth: f32,
+    shader: Option<u32>,
 }
 
-/// Um elemento do playfield, na ordem de desenho.
+/// Um elemento do playfield, na ordem de desenho: sustains sendo segurados, receptoras, os outros sustains e as cabeças.
+/// Como no V-Slice, um sustain nunca passa por cima de uma cabeça; o que está sendo segurado fica atrás da receptora acesa, e o
+/// corte dele no meio dela não aparece.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum FieldItem {
     Strum(Direction, StrumDraw),
-    Note(NoteDraw),
+    Hold(NoteDraw),
+    Head(NoteDraw),
 }
 
-/// Atualiza o estado das receptoras (`fx`) e chama `emit` para cada receptora visível e depois cada nota na
-/// tela, na ordem de desenho.
+/// Atualiza o estado das receptoras (`fx`) e chama `emit` para cada elemento na tela, na ordem de desenho.
 fn walk_playfield(
     gameplay: &Gameplay,
     song_ms: f64,
     speed: f64,
     input: &LaneInput,
     fx: &mut PlayfieldFx,
+    book: &NoteBook,
     mut emit: impl FnMut(FieldItem),
 ) {
     let layout = fx.layout;
     let strum_y = layout.strum_y();
+    let lanes = fx.lanes;
     let px_per_ms = SCROLL_PX_PER_MS * speed as f32 * layout.scroll_sign();
     let y_of = |t: f64| strum_y + (t - song_ms) as f32 * px_per_ms;
     // Distâncias (a partir da receptora, no sentido do scroll) que ainda aparecem.
@@ -405,12 +432,39 @@ fn walk_playfield(
         }
     }
 
+    // Chama `f` para cada nota na tela, com o estado dela.
+    let visible = |f: &mut dyn FnMut(NoteState, NoteDraw)| {
+        for live in &gameplay.notes {
+            let n = &live.note;
+            let head_y = y_of(n.time_ms);
+            if ahead(head_y) > far {
+                break; // notas ordenadas por tempo: o resto está fora da tela
+            }
+            let tail_y = y_of(n.end_ms());
+            if live.state == NoteState::Done || ahead(tail_y) < -near {
+                continue;
+            }
+            let Some(x) = layout.strum_x(n.side, n.direction) else { continue };
+            let start = if live.state == NoteState::Holding { strum_y } else { head_y };
+            let hold = (n.is_sustain() && ahead(tail_y) > ahead(start)).then_some((start, tail_y));
+            let lane = lanes[side_index(n.side)][n.direction.index()];
+            let place = |y: f32| lane.place(y, strum_y, VIRTUAL_H);
+            let (x, head_y, hold) = (lane.place_x(x, VIRTUAL_W), place(head_y), hold.map(|(a, b)| (place(a), place(b))));
+            f(live.state, NoteDraw { alpha: lane.alpha, depth: lane.depth, dir: n.direction, x, head_y, hold, missed: live.state == NoteState::Missed, art: book.art_of(n.kind.as_deref(), layout.downscroll), trap: live.traits.avoid, shader: book.shader_of(n.kind.as_deref(), song_ms) });
+        }
+    };
+    visible(&mut |state, n| {
+        if state == NoteState::Holding && n.hold.is_some() {
+            emit(FieldItem::Hold(n));
+        }
+    });
+
     let song_s = (song_ms / 1000.0) as f32;
     for side in [Side::Opponent, Side::Player] {
         let si = side_index(side);
         for dir in Direction::ALL {
             let d = dir.index();
-            let is_player = side == Side::Player;
+            let is_player = (side == Side::Player) != fx.swapped[si];
             let held = is_player && input.held[d];
             let confirm = fx.confirm[si][d];
             let state = strum_state(
@@ -422,32 +476,21 @@ fn walk_playfield(
                 song_s,
             );
             if let Some(x) = layout.strum_x(side, dir) {
-                emit(FieldItem::Strum(dir, StrumDraw { x, shift: fx.strums[si][d], state, held, confirm }));
+                emit(FieldItem::Strum(dir, StrumDraw { x: lanes[si][d].place_x(x, VIRTUAL_W), lane: lanes[si][d], shift: fx.strums[si][d], state, held, confirm }));
             }
         }
     }
 
-    for live in &gameplay.notes {
-        let n = &live.note;
-        let head_y = y_of(n.time_ms);
-        if ahead(head_y) > far {
-            break; // notas ordenadas por tempo: o resto está fora da tela
+    visible(&mut |state, n| {
+        if state != NoteState::Holding && n.hold.is_some() {
+            emit(FieldItem::Hold(n));
         }
-        let tail_y = y_of(n.end_ms());
-        if ahead(tail_y) < -near {
-            continue;
+    });
+    visible(&mut |state, n| {
+        if state != NoteState::Holding {
+            emit(FieldItem::Head(n));
         }
-        let Some(x) = layout.strum_x(n.side, n.direction) else { continue };
-        let mut hold = None;
-        if n.is_sustain() && live.state != NoteState::Done {
-            let start = if live.state == NoteState::Holding { strum_y } else { head_y };
-            if ahead(tail_y) > ahead(start) {
-                hold = Some((start, tail_y));
-            }
-        }
-        let head = live.state == NoteState::Pending || live.state == NoteState::Missed;
-        emit(FieldItem::Note(NoteDraw { dir: n.direction, x, head_y, hold, head, missed: live.state == NoteState::Missed }));
-    }
+    });
 }
 
 /// Cor da faixa e tinta do sprite de uma nota (perdida = 30% de alfa).
@@ -457,6 +500,11 @@ fn note_colors(n: &NoteDraw) -> (Color, Color) {
     if n.missed {
         color.a = 0.3;
         tint.a = 0.3;
+    }
+    if n.trap && n.art.is_none() {
+        // Sem a arte dela, a armadilha é a seta comum quase preta.
+        (color.r, color.g, color.b) = (0.12, 0.08, 0.1);
+        (tint.r, tint.g, tint.b) = (0.3, 0.2, 0.24);
     }
     (color, tint)
 }
@@ -471,35 +519,45 @@ pub fn render_playfield(
     input: &LaneInput,
     fx: &mut PlayfieldFx,
     skin: &NoteSkin2D,
+    book: &NoteBook,
 ) {
     let strum_y = fx.layout.strum_y();
     let o = out;
-    walk_playfield(gameplay, song_ms, speed, input, fx, |item| match item {
+    walk_playfield(gameplay, song_ms, speed, input, fx, book, |item| match item {
         FieldItem::Strum(dir, s) => {
-            let (start, center) = (o.len(), vec2(s.x, strum_y + s.shift.0));
+            let (start, center) = (o.len(), vec2(s.x, s.lane.place(strum_y, strum_y, VIRTUAL_H) + s.shift.0));
             receptor_2d(o, skin, center, dir, &s);
-            o.rotate_since(start, center.into(), s.shift.1);
+            o.scale_since(start, center.into(), [s.lane.depth; 2]);
+            o.rotate_since(start, center.into(), s.shift.1 + s.lane.angle);
+            o.dim_since(start, s.lane.alpha);
         }
-        FieldItem::Note(mut n) => {
+        FieldItem::Hold(n) => {
             let anchor = skin.strum_anchor(n.dir);
-            n.x += anchor.x;
-            n.head_y += anchor.y;
-            n.hold = n.hold.map(|(start, tail)| (start + anchor.y, tail + anchor.y));
-            let (color, tint) = note_colors(&n);
-            if let Some((start, tail_y)) = n.hold {
-                let mut hold_tint = tint;
-                hold_tint.a *= 0.75;
-                let drawn = skin.has_hold(n.dir) && skin.hold_2d(o, n.dir, n.x, start, tail_y, c32(hold_tint));
-                if !drawn {
-                    let w = NOTE_SIZE * 0.3;
-                    let mut c = color;
-                    c.a *= 0.75;
-                    o.rect(n.x - w / 2.0, start.min(tail_y), w, (tail_y - start).abs(), c32(c));
-                }
+            let Some((start, tail_y)) = n.hold.map(|(a, b)| (a + anchor.y, b + anchor.y)) else { return };
+            let (x, (color, tint), from) = (n.x + anchor.x, note_colors(&n), o.len());
+            if !(skin.has_hold(n.dir) && skin.hold_2d(o, n.dir, x, start, tail_y, c32(tint))) {
+                let w = NOTE_SIZE * 0.3;
+                o.rect(x - w / 2.0, start.min(tail_y), w, (tail_y - start).abs(), c32(color));
             }
-            if n.head && !skin.note_2d(o, n.dir, vec2(n.x, n.head_y), c32(tint)) {
-                arrow_2d(o, vec2(n.x, n.head_y), NOTE_SIZE, n.dir, c32(color));
+            if let Some(p) = n.shader {
+                o.shade_since(from, p);
             }
+            o.scale_since(from, [x, start], [n.depth, 1.0]);
+            o.dim_since(from, n.alpha);
+        }
+        FieldItem::Head(n) => {
+            let anchor = skin.strum_anchor(n.dir);
+            let (at, (color, tint), from) = (vec2(n.x, n.head_y) + anchor, note_colors(&n), o.len());
+            if let Some((tex, (p, params))) = n.art.and_then(|a| book.quad(a, n.dir.index(), song_ms, at)) {
+                o.sprite(tex, p.x, p.y, c32(tint), &params, Blend::Alpha);
+            } else if !skin.note_2d(o, n.dir, at, c32(tint)) {
+                arrow_2d(o, at, NOTE_SIZE, n.dir, c32(color));
+            }
+            if let Some(p) = n.shader {
+                o.shade_since(from, p);
+            }
+            o.scale_since(from, at.into(), [n.depth; 2]);
+            o.dim_since(from, n.alpha);
         }
     });
 }
@@ -515,7 +573,7 @@ pub const BAR_BORDER: f32 = 4.0;
 
 /// Textos do HUD por tamanho, para gerar as letras antes do gameplay.
 const HUD_GLYPHS: [(&str, f32); 4] = [
-    ("Score: | Misses: Accuracy: 0123456789.%-", 26.0),
+    ("Score: | Misses: Accuracy: Pontos: Erros: Precisão: 0123456789.%-", 26.0),
     ("0123456789", 44.0),
     ("Sick!! Good! Bad Shit", 56.0),
     ("3 Ready? Set Go!", 90.0),
@@ -584,20 +642,56 @@ pub fn text_shadowed_2d(out: &mut RenderList, text: &str, x0: f32, y: f32, size:
     t(out, x0 + bold, y, color);
 }
 
-/// Barra de vida, pontuação e popup de julgamento/combo. `icons`: ícones de vida dos personagens; `None` desenha
+/// A imagem de HUD em `pos` (tela normal, com a barra embaixo) é a moldura da barra de vida? Só então ela entra: outras
+/// imagens de HUD de um mod têm um desenho próprio que esta barra não segue.
+pub fn frames_health_bar(pos: [f32; 2], scale: [f32; 2]) -> bool {
+    let (left, bar) = ((VIRTUAL_W - BAR_W) / 2.0, Layout::default().health_bar_y());
+    scale == [1.0, 1.0] && (left - 80.0..=left + 10.0).contains(&pos[0]) && (bar - 120.0..=bar).contains(&pos[1])
+}
+
+/// Barra de vida, ícones e pontuação: ficam atrás das notas, como no V-Slice. `icons`: ícones de vida dos personagens; `None` desenha
 /// círculos simples. `m` = métricas do backend (as mesmas que o desenho usa).
-pub fn render_hud(out: &mut RenderList, m: &dyn TextMetrics, stats: &Stats, fx: &mut PlayfieldFx, icons: Option<&HealthIcons2D>) {
+pub fn render_health(
+    out: &mut RenderList,
+    m: &dyn TextMetrics,
+    stats: &Stats,
+    fx: &mut PlayfieldFx,
+    icons: Option<&HealthIcons2D>,
+    bar_frame: Option<(Tex, [f32; 4])>,
+    look: &HudLook,
+) {
     let measure = |s: &str, size: f32| m.measure(FontId::Ui, size, s);
-    let (bw, bh) = (BAR_W, BAR_H);
-    let bx = (VIRTUAL_W - bw) / 2.0;
-    let by = fx.layout.health_bar_y();
-    out.rect(bx - BAR_BORDER, by - BAR_BORDER, bw + 2.0 * BAR_BORDER, bh + 2.0 * BAR_BORDER, c32(BLACK));
-    let player_w = bw * (stats.health / MAX_HEALTH) as f32;
-    out.rect(bx, by, bw - player_w, bh, c32(OPPONENT_BAR));
-    out.rect(bx + bw - player_w, by, player_w, bh, c32(PLAYER_BAR));
-    let split = bx + bw - player_w;
+    // Com a barra no topo, o que os scripts movem vai para o outro lado, como o resto do HUD.
+    let turn = if fx.layout.downscroll { -1.0 } else { 1.0 };
+    let bar = look.part(HudPart::Bar);
+    let home = fx.layout.health_bar_y();
+    let (bw, bh) = (BAR_W * bar.size[0], BAR_H * bar.size[1]);
+    let (bx, by) = ((VIRTUAL_W - BAR_W) / 2.0 + bar.shift[0], home + bar.shift[1] * turn);
+    let player = (stats.health / MAX_HEALTH) as f32;
+    let left_w = bw * if look.flip { player } else { 1.0 - player };
+    let split = bx + left_w;
+    let frame = look.part(HudPart::Frame);
+    let start = out.len();
+    if !look.framed {
+        out.rect(bx - BAR_BORDER, by - BAR_BORDER, bw + 2.0 * BAR_BORDER, bh + 2.0 * BAR_BORDER, c32(BLACK));
+        out.dim_since(start, frame.alpha);
+    }
+    let start = out.len();
+    let common = if look.flip { [PLAYER_BAR, OPPONENT_BAR] } else { [OPPONENT_BAR, PLAYER_BAR] };
+    let [left, right] = look.colors.map_or(common, |c| c.map(|[r, g, b]| Color::from_rgba(r, g, b, 255)));
+    out.rect(bx, by, left_w, bh, c32(left));
+    out.rect(split, by, bw - left_w, bh, c32(right));
+    out.dim_since(start, bar.alpha);
+    if let Some((t, [x, y, w, h])) = bar_frame {
+        // Acompanha a barra quando ela vai para o topo (downscroll).
+        let dy = home - Layout::default().health_bar_y();
+        let params = SpriteParams { dest_size: Some([w, h]), ..Default::default() };
+        let start = out.len();
+        out.sprite(t, x + frame.shift[0], y + dy + frame.shift[1] * turn, c32(WHITE), &params, Blend::Alpha);
+        out.dim_since(start, frame.alpha);
+    }
     match icons {
-        Some(icons) => icons.draw_2d(out, split, by + bh / 2.0, (stats.health / MAX_HEALTH) as f32),
+        Some(icons) => icons.draw_with(out, split, home + BAR_H / 2.0, player, look, turn),
         None => {
             out.circle([split - 30.0, by + bh / 2.0], 26.0, c32(Color::from_rgba(175, 102, 206, 255)));
             out.circle([split + 30.0, by + bh / 2.0], 26.0, c32(Color::from_rgba(49, 176, 209, 255)));
@@ -605,9 +699,14 @@ pub fn render_hud(out: &mut RenderList, m: &dyn TextMetrics, stats: &Stats, fx: 
     }
 
     fx.hud.refresh(stats, INFO_SIZE, COMBO_SIZE, &measure);
-    let hud = &fx.hud;
-    text_shadowed_2d(out, &hud.info, VIRTUAL_W / 2.0 - hud.info_w / 2.0, by + 58.0, INFO_SIZE, WHITE);
+    let (hud, text, start) = (&fx.hud, look.part(HudPart::Text), out.len());
+    text_shadowed_2d(out, &hud.info, VIRTUAL_W / 2.0 - hud.info_w / 2.0 + text.shift[0], home + 58.0 + text.shift[1] * turn, INFO_SIZE, WHITE);
+    out.dim_since(start, text.alpha);
+}
 
+/// Julgamento, combo e o clarão do erro: por cima das notas. Depois de [`render_health`], que mede os textos.
+pub fn render_judgement(out: &mut RenderList, m: &dyn TextMetrics, stats: &Stats, fx: &mut PlayfieldFx) {
+    let measure = |s: &str, size: f32| m.measure(FontId::Ui, size, s);
     if let Some((judgement, age)) = fx.popup {
         let (y, alpha, color) = popup_style(judgement, age);
         let jw = fx.hud.judge_width(judgement, JUDGE_SIZE, &measure);
@@ -645,9 +744,12 @@ pub fn render_debug(out: &mut RenderList, m: &dyn TextMetrics, lines: &[String])
     }
 }
 
-/// Faixa escura com título e subtítulo (Pausado / Game Over).
-pub fn render_banner(out: &mut RenderList, title: &str, subtitle: &str) {
-    out.rect(0.0, 0.0, VIRTUAL_W, VIRTUAL_H, c32(Color::new(0.0, 0.0, 0.0, 0.6)));
+/// Faixa com título e subtítulo (Pausado / Game Over). `dark`: escurece o que está atrás.
+pub fn render_banner(out: &mut RenderList, title: &str, subtitle: &str, dark: bool) {
+    let (title, subtitle) = (crate::i18n::t(title), crate::i18n::t(subtitle));
+    if dark {
+        out.rect(0.0, 0.0, VIRTUAL_W, VIRTUAL_H, c32(Color::new(0.0, 0.0, 0.0, 0.6)));
+    }
     out.text(FontId::Ui, title, VIRTUAL_W / 2.0, VIRTUAL_H / 2.0 - 10.0, 72.0, c32(WHITE), Align::Center);
     out.text(FontId::Ui, subtitle, VIRTUAL_W / 2.0, VIRTUAL_H / 2.0 + 40.0, 28.0, c32(LIGHTGRAY), Align::Center);
 }
@@ -659,7 +761,15 @@ pub struct HudFrame<'a> {
     pub speed: f64,
     pub input: &'a LaneInput,
     pub skin: &'a NoteSkin2D,
+    /// Regras e arte dos tipos de nota da música.
+    pub notes: &'a NoteBook,
     pub icons: Option<&'a HealthIcons2D>,
+    /// Moldura da barra de vida do cenário (`PlayScene::bar_frame`).
+    pub bar_frame: Option<(Tex, [f32; 4])>,
+    /// O que os scripts fazem com as peças dele.
+    pub look: HudLook,
+    /// HUD do mod, no lugar da barra e dos pontos da engine.
+    pub theme: Option<crate::hud_theme::Themed<'a>>,
     /// Duração de um beat no tempo 0 (contagem).
     pub crochet_ms: f64,
     /// Zoom da câmera da HUD (bump do compasso: `PlayScene::hud_zoom`).
@@ -668,14 +778,35 @@ pub struct HudFrame<'a> {
     pub hud_angle: f32,
     /// Painel de depuração (F1), desenhado com a câmera da HUD; `None` = desligado.
     pub debug: Option<&'a [String]>,
+    /// O que o cenário põe por cima das notas. A barra de vida continua na frente. `None` = nada.
+    pub over_notes: Option<&'a dyn Fn(&mut RenderList)>,
 }
 
 /// HUD inteiro do gameplay: câmera da HUD com zoom, receptoras e notas, barra/placar/popup, contagem e debug,
 /// voltando para a câmera da tela no fim.
 pub fn render_gameplay_hud(out: &mut RenderList, m: &dyn TextMetrics, f: &HudFrame<'_>, fx: &mut PlayfieldFx) {
     out.view(View { angle: f.hud_angle, ..View::hud(LOGICAL_HD, f.hud_zoom) });
-    render_playfield(out, f.gameplay, f.song_ms, f.speed, f.input, fx, f.skin);
-    render_hud(out, m, &f.gameplay.stats, fx, f.icons);
+    let stats = &f.gameplay.stats;
+    let health = |out: &mut RenderList, fx: &mut PlayfieldFx| {
+        let Some(frame) = f.theme else { return render_health(out, m, stats, fx, f.icons, f.bar_frame, &f.look) };
+        let frame = crate::hud_theme::Themed { rating: fx.popup.map(|p| p.0), ..frame };
+        let split = frame.theme.render(out, m, fx.layout, stats, frame, &mut fx.lines);
+        if let (Some(icons), Some([x, y])) = (f.icons, split) {
+            icons.draw_with(out, x, y, (stats.health / MAX_HEALTH) as f32, &f.look, 1.0);
+        }
+        frame.theme.render_score(out, fx.layout, &fx.lines);
+        // O combo do julgamento é medido aqui.
+        fx.hud.refresh(stats, INFO_SIZE, COMBO_SIZE, &|s, size| m.measure(FontId::Ui, size, s));
+    };
+    if f.over_notes.is_none() {
+        health(out, fx);
+    }
+    render_playfield(out, f.gameplay, f.song_ms, f.speed, f.input, fx, f.skin, f.notes);
+    if let Some(over) = f.over_notes {
+        over(out);
+        health(out, fx);
+    }
+    render_judgement(out, m, &f.gameplay.stats, fx);
     render_countdown(out, m, f.song_ms, f.crochet_ms);
     if let Some(lines) = f.debug {
         render_debug(out, m, lines);
@@ -686,6 +817,25 @@ pub fn render_gameplay_hud(out: &mut RenderList, m: &dyn TextMetrics, f: &HudFra
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strums_judgement_and_bar_never_leave_the_screen_or_overlap() {
+        // Folga do maior salto comum da câmera do HUD (3% com força 2).
+        let seen = |v: f32, full: f32| (v - full / 2.0) * 1.06 + full / 2.0;
+        let half = NOTE_SIZE * 0.6;
+        for (downscroll, middlescroll) in [(false, false), (true, false), (false, true), (true, true)] {
+            let l = Layout { downscroll, middlescroll };
+            for (side, dir) in [Side::Opponent, Side::Player].into_iter().flat_map(|s| Direction::ALL.map(|d| (s, d))) {
+                let Some(x) = l.strum_x(side, dir) else { continue };
+                assert!(seen(x - half, VIRTUAL_W) > 0.0 && seen(x + half, VIRTUAL_W) < VIRTUAL_W, "{side:?} {dir:?}");
+                // A avaliação (até 190 px de largura) fica entre as duas pistas.
+                assert!(middlescroll || (x - VIRTUAL_W / 2.0).abs() - half > 0.0);
+            }
+        }
+        // Só a moldura desta barra entra no HUD.
+        assert!(frames_health_bar([296.0, 554.4], [1.0, 1.0]) && frames_health_bar([323.5, 631.7], [1.0, 1.0]));
+        assert!(!frames_health_bar([0.0, 648.4], [1.0, 1.0]) && !frames_health_bar([0.0, 0.0], [0.999, 0.999]));
+    }
 
     #[test]
     fn hud_glyphs_cover_judgement_labels() {
@@ -746,13 +896,13 @@ mod tests {
         g.notes.clear();
         let mut out = RenderList::default();
         let mut fx = PlayfieldFx::default();
-        render_playfield(&mut out, &g, 0.0, 1.0, &LaneInput::default(), &mut fx, &NoteSkin2D::fallback());
+        render_playfield(&mut out, &g, 0.0, 1.0, &LaneInput::default(), &mut fx, &NoteSkin2D::fallback(), &NoteBook::default());
         // 8 receptoras paradas = 2 setas (borda + miolo) de 3 triângulos.
         assert_eq!(tris(&out), 8 * 2 * 3);
 
         out.begin(LOGICAL_HD);
         fx.layout.middlescroll = true;
-        render_playfield(&mut out, &g, 0.0, 1.0, &LaneInput::default(), &mut fx, &NoteSkin2D::fallback());
+        render_playfield(&mut out, &g, 0.0, 1.0, &LaneInput::default(), &mut fx, &NoteSkin2D::fallback(), &NoteBook::default());
         assert_eq!(tris(&out), 4 * 2 * 3, "middlescroll esconde o oponente");
     }
 
@@ -781,7 +931,7 @@ mod tests {
         for (downscroll, middlescroll) in [(false, false), (true, false), (false, true), (true, true)] {
             let mut fx = PlayfieldFx { layout: Layout { downscroll, middlescroll }, ..Default::default() };
             let mut out = RenderList::default();
-            render_playfield(&mut out, &g, 1000.0, 1.0, &LaneInput::default(), &mut fx, &skin);
+            render_playfield(&mut out, &g, 1000.0, 1.0, &LaneInput::default(), &mut fx, &skin, &NoteBook::default());
             let (receptors, heads, holds) = (quads(&out, strum_tex.id), quads(&out, NOTES_TEX.id), quads(&out, GRID_TEX.id));
             let receptors = &receptors[receptors.len() - 4..];
             assert_eq!((heads.len(), holds.len()), (4, 8), "cabeça, corpo e ponta por faixa");
@@ -794,7 +944,7 @@ mod tests {
             }
             // Nota depois da receptora, no sentido do scroll, e sempre no eixo da faixa.
             out.begin(LOGICAL_HD);
-            render_playfield(&mut out, &g, 500.0, 1.0, &LaneInput::default(), &mut fx, &skin);
+            render_playfield(&mut out, &g, 500.0, 1.0, &LaneInput::default(), &mut fx, &skin, &NoteBook::default());
             for (r, h) in receptors.iter().zip(quads(&out, NOTES_TEX.id)) {
                 let (r, h) = (mid(r), mid(&h));
                 let travel = 500.0 * SCROLL_PX_PER_MS * if downscroll { -1.0 } else { 1.0 };
@@ -803,12 +953,54 @@ mod tests {
         }
     }
 
+    /// O sustain segurado aparecia por cima da receptora acesa, com o corte à vista, e a moldura da barra de vida cobria as notas.
+    #[test]
+    fn a_held_sustain_stays_behind_its_receptor_and_notes_cover_the_health_bar() {
+        let strums = r#"<TextureAtlas><SubTexture name="staticLeft0001" x="0" y="0" width="154" height="157"/></TextureAtlas>"#;
+        let strum_tex = Tex { id: TexId(7), w: 512.0, h: 512.0 };
+        let frame_tex = Tex { id: TexId(8), w: 688.0, h: 150.0 };
+        let skin = NoteSkin2D::from_parts(
+            Some((SparrowAtlas::parse(NOTES_XML).expect("xml"), NOTES_TEX)),
+            Some((SparrowAtlas::parse(strums).expect("xml"), strum_tex)),
+            None,
+            Some(GRID_TEX),
+        );
+        // Um sustain do oponente, e outro que ainda está chegando na mesma faixa.
+        let json = r#"{"song":{"song":"x","bpm":150,"speed":1,"notes":[{"mustHitSection":false,"lengthInSteps":16,"sectionNotes":[[100,0,600],[900,0,300]]}]}}"#;
+        let mut g = Gameplay::new(&Chart::from_json_str(json).expect("chart"));
+        for downscroll in [false, true] {
+            g.update(400.0, &LaneInput::default());
+            let mut fx = PlayfieldFx { layout: Layout { downscroll, ..Default::default() }, ..Default::default() };
+            let mut out = RenderList::default();
+            let input = LaneInput::default();
+            let hud = HudFrame {
+                gameplay: &g, song_ms: 400.0, speed: 1.0, input: &input, skin: &skin, notes: &NoteBook::default(), icons: None,
+                bar_frame: Some((frame_tex, [296.0, 554.0, 688.0, 150.0])), look: Default::default(), theme: None, crochet_ms: 0.0, hud_zoom: 1.0, hud_angle: 0.0, debug: None, over_notes: None,
+            };
+            render_gameplay_hud(&mut out, &Mono, &hud, &mut fx);
+            let order: Vec<u32> = out.cmds().iter().filter_map(|c| if let RenderCmd::Quad { tex, .. } = c { Some(tex.0) } else { None }).filter(|t| [7, 8, GRID_TEX.id.0, NOTES_TEX.id.0].contains(t)).collect();
+            let at = |t: u32| order.iter().position(|o| *o == t).unwrap();
+            assert_eq!(at(8), 0, "a moldura da barra vem antes de tudo: {order:?}");
+            assert!(at(GRID_TEX.id.0) < at(7), "o sustain segurado fica atrás da receptora");
+            assert_eq!(order.last(), Some(&NOTES_TEX.id.0), "a cabeça que chega fica por cima do sustain dela");
+            // O segurado começa no meio da receptora e só anda no sentido do scroll; nada aparece do outro lado.
+            let l = fx.layout;
+            let held = quads(&out, GRID_TEX.id)[0];
+            let ys = held.map(|p| (p[1] - l.strum_y()) * l.scroll_sign());
+            assert!(ys.iter().all(|y| *y > -0.01), "{ys:?}");
+            assert!(ys.iter().any(|y| y.abs() < 0.01), "{ys:?}");
+            let xs = held.map(|p| p[0]);
+            let middle = (xs.iter().copied().fold(f32::MAX, f32::min) + xs.iter().copied().fold(f32::MIN, f32::max)) / 2.0;
+            assert!((middle - strum_x(Side::Opponent, Direction::Left)).abs() < 0.01);
+        }
+    }
+
     #[test]
     fn contract_note_heads_use_the_skin_centered_on_the_strum() {
         let g = gameplay();
         let mut out = RenderList::default();
         let mut fx = PlayfieldFx::default();
-        render_playfield(&mut out, &g, 0.0, 1.1, &LaneInput::default(), &mut fx, &skin());
+        render_playfield(&mut out, &g, 0.0, 1.1, &LaneInput::default(), &mut fx, &skin(), &NoteBook::default());
         let heads = quads(&out, NOTES_TEX.id);
         // Notas em 0, 600 e 1200 ms cabem na tela com speed 1.1 (a de 2400 ainda não).
         assert_eq!(heads.len(), 3);
@@ -826,7 +1018,7 @@ mod tests {
         let (song_ms, speed) = (2000.0, 1.0);
         let mut out = RenderList::default();
         let mut fx = PlayfieldFx::default();
-        render_playfield(&mut out, &g, song_ms, speed, &LaneInput::default(), &mut fx, &skin());
+        render_playfield(&mut out, &g, song_ms, speed, &LaneInput::default(), &mut fx, &skin(), &NoteBook::default());
         let parts = quads(&out, GRID_TEX.id);
         assert_eq!(parts.len(), 2, "corpo + ponta do sustain de 2400 ms");
         let px = SCROLL_PX_PER_MS * speed as f32;
@@ -840,7 +1032,7 @@ mod tests {
 
         out.begin(LOGICAL_HD);
         fx.layout.downscroll = true;
-        render_playfield(&mut out, &g, song_ms, speed, &LaneInput::default(), &mut fx, &skin());
+        render_playfield(&mut out, &g, song_ms, speed, &LaneInput::default(), &mut fx, &skin(), &NoteBook::default());
         let parts = quads(&out, GRID_TEX.id);
         assert_eq!(parts.len(), 2);
         // Downscroll: peça espelhada (flip_y), o canto do topo do recorte fica embaixo.
@@ -861,12 +1053,20 @@ mod tests {
             speed: 1.0,
             input: &LaneInput::default(),
             skin: &NoteSkin2D::fallback(),
+            notes: &NoteBook::default(),
+            bar_frame: None, look: Default::default(), theme: None,
             icons: None,
             crochet_ms: 600.0,
             hud_zoom: 1.03,
             hud_angle: 0.0,
-            debug: None,
+            debug: None, over_notes: None,
         };
+        // O placar segue o idioma das Opções.
+        render_gameplay_hud(&mut out, &Mono, &frame, &mut PlayfieldFx::default());
+        let shows = |out: &RenderList, want: &str| out.cmds().iter().any(|c| matches!(c, RenderCmd::Text { start, len, .. } if out.text_of(*start, *len) == want));
+        assert!(shows(&out, "Pontos: 0 | Erros: 0 | Precisão: 100.00%"));
+        out.begin(LOGICAL_HD);
+        crate::settings::Language::English.apply();
         render_gameplay_hud(&mut out, &Mono, &frame, &mut fx);
         let cmds = out.cmds();
         assert!(matches!(cmds.first(), Some(RenderCmd::SetView(v)) if (v.zoom - 1.03).abs() < 1e-6));
@@ -892,7 +1092,8 @@ mod tests {
         fx.on_event(&GameEvent::PlayerHit { direction: Direction::Up, judgement: Judgement::Sick, diff_ms: 0.0 });
         fx.on_event(&GameEvent::PlayerMiss { direction: Direction::Up });
         let mut out = RenderList::default();
-        render_hud(&mut out, &Mono, &stats, &mut fx, None);
+        render_health(&mut out, &Mono, &stats, &mut fx, None, None, &HudLook::default());
+        render_judgement(&mut out, &Mono, &stats, &mut fx);
         let texts: Vec<&str> = out
             .cmds()
             .iter()
@@ -906,7 +1107,8 @@ mod tests {
         assert!(matches!(out.cmds().last(), Some(RenderCmd::Quad { pos, .. }) if pos[2] == [VIRTUAL_W, VIRTUAL_H]));
         fx.reduce_flashing = true;
         out.begin(LOGICAL_HD);
-        render_hud(&mut out, &Mono, &stats, &mut fx, None);
+        render_health(&mut out, &Mono, &stats, &mut fx, None, None, &HudLook::default());
+        render_judgement(&mut out, &Mono, &stats, &mut fx);
         assert!(!matches!(out.cmds().last(), Some(RenderCmd::Quad { pos, .. }) if pos[2] == [VIRTUAL_W, VIRTUAL_H]));
     }
 

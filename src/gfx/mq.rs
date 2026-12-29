@@ -60,6 +60,55 @@ void main() {
     gl_FragColor = vec4(a, a, a, a);
 }";
 
+/// [`Blend::Shaded`]: `Fx` = os valores de [`crate::screen_fx::SpriteFx::unpack`]. Mantenha igual ao `fs_sprite` do `wgpu_painter`.
+/// Sai com a cor já multiplicada pela opacidade do ponto original, como nos shaders dos mods.
+const FRAG_SPRITE: &str = "#version 100
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+varying highp vec2 uv;
+varying lowp vec4 color;
+uniform sampler2D Texture;
+uniform vec4 Fx;
+uniform float Kind;
+float hash1(float v) { return fract(sin(v) * 43768.5453); }
+float hash2(vec2 v) { return fract(sin(dot(v, vec2(12.9898, 78.233))) * 43768.5453); }
+vec2 hash22(vec2 v) { return vec2(hash2(v + 77.77), hash2(v + 999.999)); }
+vec4 pre(vec2 p) { vec4 c = texture2D(Texture, clamp(p, vec2(0.0), vec2(1.0))); return vec4(c.rgb * c.a, c.a); }
+void main() {
+    vec4 own = pre(uv);
+    vec3 c = own.rgb;
+    if (Kind < 0.5) {
+        c = mix(c, vec3(dot(c, vec3(0.2126, 0.7152, 0.0722))), Fx.x);
+    } else if (Kind < 1.5) {
+        c = pre(uv + vec2(0.05 * Fx.x * sin(Fx.y + uv.y * Fx.z), 0.0)).rgb;
+    } else if (Kind < 2.5) {
+        c = vec3(pre(uv - vec2(Fx.x, 0.0)).r, c.g, pre(uv + vec2(Fx.x, 0.0)).b);
+    } else {
+        vec2 p = uv;
+        float g = -1.0;
+        for (int i = 1; i <= 5; i++) {
+            float fi = float(i);
+            vec2 h2 = hash22(vec2(fi + Fx.x));
+            vec2 iq = floor((p * Fx.w * fi + h2) * (h2 * 2.0 - 1.0));
+            if (hash2(iq) < Fx.y) {
+                p += hash22(iq) * 2.0 - 1.0;
+                g = hash1(fi + Fx.x);
+            }
+        }
+        if (g >= 0.0) {
+            if (Fx.z < 1.5) { c *= g; }
+            else if (Fx.z < 2.5) { c = pre(uv + vec2(0.1 * (g * 2.0 - 1.0), 0.0)).rgb; }
+            else if (Fx.z < 3.5) { c = vec3(own.a) - c; }
+            else if (Fx.z < 4.5) { c = pre(fract(p)).rgb; }
+            else { c = vec3(pre(uv + vec2(0.16 * g, 0.0)).r, pre(uv + vec2(0.04 * g, 0.0)).g, pre(uv - vec2(0.8 * g, 0.0)).b); }
+        }
+    }
+    gl_FragColor = vec4(c * color.rgb * color.a, own.a * color.a);
+}";
+
 /// [`Blend::Backdrop`]: `_ScreenTexture` = cópia da tela que o macroquad tira antes do desenho.
 const VERT_BACKDROP: &str = "#version 100
 attribute vec3 position;
@@ -149,9 +198,94 @@ vec3 adjust(vec3 d, vec4 p) {
     t = 1.0 + (t > 0.0 ? t * 3.0 : t);
     return clamp(mix(vec3(dot(h, vec3(0.2126, 0.7152, 0.0722))), h, t), 0.0, 1.0);
 }
+// ---- Efeitos de tela dos mods (18 a 23): mantenha igual ao WGSL do `wgpu_painter`. ----
+vec3 at_uv(vec2 p) { return texture2D(_ScreenTexture, clamp(p, vec2(0.0), vec2(1.0))).rgb; }
+// A tela copiada tem o zero embaixo.
+vec3 away(vec2 o) { return at_uv(uv_screen + vec2(o.x, -o.y)); }
+float hash1(float v) { return fract(sin(v) * 43768.5453); }
+float hash2(vec2 v) { return fract(sin(dot(v, vec2(12.9898, 78.233))) * 43768.5453); }
+vec2 hash22(vec2 v) { return vec2(hash2(v + 77.77), hash2(v + 999.999)); }
+vec3 effect(vec3 d, vec4 c) {
+    vec4 b = floor(c * 255.0 + 0.5);
+    float wide = b.r * 256.0 + b.g;
+    if (Mode < 18.5) {
+        float r = b.r / 255.0 * 64.0 / 720.0;
+        if (r < 0.0004) { return d * 33.0 / 42.0; }
+        vec3 sum = d;
+        for (int k = 0; k < 8; k++) {
+            float a = float(k) * 0.78539816;
+            vec2 dir = vec2(cos(a) * 0.5625, sin(a)) * r;
+            for (int i = 1; i <= 4; i++) { sum += away(dir * float(i) * 0.25); }
+        }
+        return sum / 42.0;
+    }
+    float phase = wide / 65536.0 * 6.2831853;
+    if (Mode < 19.5) { return away(vec2(0.01 * sin(phase + length(uv) * 10.0 * b.b / 255.0 * 16.0))); }
+    if (Mode < 20.5) { return away(vec2(0.05 * b.b / 255.0 * sin(phase + uv.y * b.a), 0.0)); }
+    if (Mode < 21.5) {
+        float seed = wide / 15.0;
+        float thr = b.b / 255.0 * 0.25;
+        vec2 p = uv;
+        float g = -1.0;
+        for (int i = 1; i <= 5; i++) {
+            float fi = float(i);
+            vec2 h2 = hash22(vec2(fi + seed));
+            vec2 iq = floor((p * 10.0 * fi + h2) * (h2 * 2.0 - 1.0));
+            if (hash2(iq) < thr) {
+                p += hash22(iq) * 2.0 - 1.0;
+                g = hash1(fi + seed);
+            }
+        }
+        if (g < 0.0) { return d; }
+        if (b.a < 1.5) { return d * g; }
+        if (b.a < 2.5) { return away(vec2(0.1 * (g * 2.0 - 1.0), 0.0)); }
+        if (b.a < 3.5) { return 1.0 - d; }
+        if (b.a < 4.5) { return away(fract(p) - uv); }
+        return vec3(away(vec2(0.16 * g, 0.0)).r, away(vec2(0.04 * g, 0.0)).g, away(vec2(-0.8 * g, 0.0)).b);
+    }
+    float t = wide / 100.0;
+    if (Mode < 22.5) {
+        float width = b.a / 50.0;
+        float light = 0.0;
+        for (int i = 0; i < 64; i++) {
+            float fi = float(i);
+            if (fi >= b.b) { break; }
+            vec2 q = vec2(uv.x, uv.y * 0.5625) * (1.0 + fi * 0.6) + 7.0;
+            q += vec2(q.y * (width * fract(fi * 7.238917) - width * 0.5), -t / (1.0 + fi * 0.018));
+            vec2 r = hash22(floor(q) + fi * 3.17);
+            vec2 s = abs(fract(q) - 0.5 + 0.9 * r - 0.45);
+            float far = 0.6 * max(s.x - s.y, s.x + s.y) + max(s.x, s.y) - 0.01;
+            float edge = 0.005 + 0.05 * min(0.5 * abs(fi - 5.0), 1.0);
+            light += (1.0 - smoothstep(-edge, edge, far)) * r.x / (1.0 + 0.02 * fi * 0.6);
+        }
+        return min(d + light, vec3(1.0));
+    }
+    vec2 q = (uv * 2.0 - 1.0) * vec2(1.7777778, 1.0);
+    float glow = 0.0;
+    for (int i = 0; i < 6; i++) {
+        float fi = float(i);
+        vec2 r = hash22(vec2(fi, fi * 2.0));
+        float to = distance(q, vec2(cos(t * r.x + fi) * 2.0, sin(t * r.y + fi)));
+        float size_of = 0.0;
+        if (b.a != 2.0) { size_of = 0.003; }
+        if (b.a >= 2.0 && fi < 2.5) { size_of += 0.01; }
+        glow += size_of / max(to, 0.001) * (sin(t + fi) / 2.5 + 0.7);
+    }
+    return min(d + glow * b.b / 255.0 * vec3(0.5, 0.6, 0.2), vec3(1.0));
+}
 void main() {
     vec4 s = color * texture2D(Texture, uv);
     vec3 d = texture2D(_ScreenTexture, uv_screen).rgb;
+    if (Mode > 17.5) { gl_FragColor = vec4(effect(d, color), 1.0); return; }
+    if (Mode > 16.5) {
+        // 65280 = 255 * 256; a distância inteira vale 0,05 da largura (`color_adjust::MAX_SPLIT`).
+        float away = floor(s.r * 255.0 + 0.5) * 256.0 + floor(s.g * 255.0 + 0.5);
+        vec2 off = vec2(away / 65535.0 * 0.05, 0.0);
+        float r = texture2D(_ScreenTexture, max(uv_screen - off, vec2(0.0))).r;
+        float b = texture2D(_ScreenTexture, min(uv_screen + off, vec2(1.0))).b;
+        gl_FragColor = vec4(r, d.g, b, 1.0);
+        return;
+    }
     if (Mode > 15.5) { gl_FragColor = vec4(adjust(d, s), 1.0); return; }
     gl_FragColor = vec4(mix(d, blend(d, s.rgb), s.a), 1.0);
 }";
@@ -162,6 +296,7 @@ thread_local! {
     static MASKED: std::cell::OnceCell<Option<Material>> = const { std::cell::OnceCell::new() };
     static SILHOUETTE: std::cell::OnceCell<Option<Material>> = const { std::cell::OnceCell::new() };
     static BACKDROP: std::cell::OnceCell<Option<Material>> = const { std::cell::OnceCell::new() };
+    static SPRITE: std::cell::OnceCell<Option<Material>> = const { std::cell::OnceCell::new() };
 }
 
 fn masked_material() -> Option<Material> {
@@ -221,6 +356,28 @@ fn backdrop_material(f: BlendFn) -> Option<Material> {
     Some(m)
 }
 
+/// Material de [`Blend::Shaded`]. Sem ele, o sprite aparece sem o efeito.
+fn sprite_material(effect: u32) -> Option<Material> {
+    let m = SPRITE.with(|c| {
+        c.get_or_init(|| {
+            let over = || BlendState::new(Equation::Add, BlendFactor::One, BlendFactor::OneMinusValue(BlendValue::SourceAlpha));
+            let params = MaterialParams {
+                pipeline_params: PipelineParams { color_blend: Some(over()), alpha_blend: Some(over()), ..Default::default() },
+                uniforms: vec![UniformDesc::new("Fx", UniformType::Float4), UniformDesc::new("Kind", UniformType::Float1)],
+                ..Default::default()
+            };
+            load_material(ShaderSource::Glsl { vertex: VERT_BACKDROP, fragment: FRAG_SPRITE }, params)
+                .map_err(|e| eprintln!("[gfx] shader de sprite indisponível ({e}); os sprites aparecem sem o efeito"))
+                .ok()
+        })
+        .clone()
+    })?;
+    let (kind, values) = crate::screen_fx::SpriteFx::unpack(effect);
+    m.set_uniform("Fx", values);
+    m.set_uniform("Kind", kind as f32);
+    Some(m)
+}
+
 #[inline]
 fn color_of(c: u32) -> Color {
     Color::from_rgba((c >> 24) as u8, (c >> 16) as u8, (c >> 8) as u8, c as u8)
@@ -262,12 +419,26 @@ struct BatchKey {
     blend: Blend,
 }
 
+/// Textura do contrato que só ocupa a placa quando aparece. Um alvo de desenho é o jeito que o macroquad dá de pedir memória sem
+/// ter a imagem inteira na mão.
+struct Reserved {
+    w: u32,
+    h: u32,
+    filter: Filter,
+    coming: Option<RenderTarget>,
+}
+
 /// Backend macroquad. Precisa da janela do macroquad aberta para carregar texturas e desenhar.
 pub struct MqPainter2D {
     /// `slots[0]` é sempre `None` (= branco, `TexId::WHITE`).
     slots: Vec<Option<Texture2D>>,
     free: Vec<u32>,
+    /// Tamanho e memória das reservadas, por id.
+    reserved: std::collections::HashMap<u32, Reserved>,
+    ledger: crate::gfx::stream::Ledger,
     vcr: Option<Font>,
+    /// Fontes do mod da música.
+    mods: [Option<Font>; super::MOD_FONTS],
     mesh: Mesh,
     key: Option<BatchKey>,
     /// Textura que ninguém mais usa (ver [`forget_binding`](Self::forget_binding)).
@@ -286,8 +457,15 @@ impl MqPainter2D {
     pub fn new() -> Self {
         Self {
             slots: vec![None],
+            reserved: Default::default(),
+            ledger: {
+                // A resposta sobre a placa chega antes da primeira música.
+                let _ = crate::gfx::stream::card();
+                crate::gfx::stream::Ledger::from_env()
+            },
             free: Vec::new(),
             vcr: None,
+            mods: Default::default(),
             mesh: Mesh { vertices: Vec::with_capacity(4096), indices: Vec::with_capacity(6144), texture: None },
             key: None,
             spacer: None,
@@ -318,6 +496,7 @@ impl MqPainter2D {
         match font {
             FontId::Ui => None,
             FontId::Vcr => self.vcr.as_ref(),
+            FontId::Mod(i) => self.mods.get(i as usize).and_then(Option::as_ref).or(self.vcr.as_ref()),
         }
     }
 
@@ -368,6 +547,7 @@ impl MqPainter2D {
             Blend::Masked => masked_material(),
             Blend::Silhouette => silhouette_material(),
             Blend::Backdrop(f) => backdrop_material(f),
+            Blend::Shaded(p) => sprite_material(p),
         };
         // Sem o shader, um `overlay` em alfa normal taparia a cena: melhor não desenhar.
         if material.is_none() && matches!(key.blend, Blend::Backdrop(_)) {
@@ -411,6 +591,7 @@ impl TextureStore for MqPainter2D {
         if image.width == 0 || image.height == 0 {
             return Err(GfxError::Size { w: u32::from(image.width), h: u32::from(image.height), reason: "vazia" });
         }
+        self.ledger.add(image.bytes.len() as u64);
         Ok(self.insert(Texture2D::from_image(&image), filter))
     }
 
@@ -424,6 +605,7 @@ impl TextureStore for MqPainter2D {
         if rgba.len() < (w as usize) * (h as usize) * 4 {
             return Err(GfxError::Size { w, h, reason: "poucos bytes para RGBA8" });
         }
+        self.ledger.add(u64::from(w) * u64::from(h) * 4);
         Ok(self.insert(Texture2D::from_rgba8(w16, h16, rgba), filter))
     }
 
@@ -436,9 +618,73 @@ impl TextureStore for MqPainter2D {
         same
     }
 
+    /// Começa como 1x1 transparente. O `Tex` de quem a pediu guarda o tamanho certo.
+    fn reserve(&mut self, w: u32, h: u32, filter: Filter) -> Option<Tex> {
+        let small = self.insert(Texture2D::from_rgba8(1, 1, &[0; 4]), filter);
+        self.reserved.insert(small.id.0, Reserved { w, h, filter, coming: None });
+        Some(Tex { w: w as f32, h: h as f32, ..small })
+    }
+
+    fn fill(&mut self, id: TexId, row: u32, rgba: &[u8]) -> bool {
+        let Some(r) = self.reserved.get_mut(&id.0) else { return false };
+        let (w, h) = (r.w, r.h);
+        if row == 0 {
+            let bytes = u64::from(w) * u64::from(h) * 4;
+            if !self.ledger.fits(bytes) {
+                crate::song::warn_once(format!("[gfx] WARN textura {w}×{h} recusada: teto de MOONLUA_VRAM_MB; fica transparente"));
+                return false;
+            }
+            let t = render_target_ex(w, h, RenderTargetParams { sample_count: 1, depth: false });
+            t.texture.set_filter(if r.filter == Filter::Nearest { FilterMode::Nearest } else { FilterMode::Linear });
+            if r.coming.replace(t).is_none() {
+                self.ledger.add(bytes);
+            }
+        }
+        let Some(t) = &r.coming else { return false };
+        let rows = (rgba.len() / (w as usize * 4)) as u32;
+        // SAFETY: como o resto do macroquad, só na thread da janela, e ninguém guarda o empréstimo.
+        let gl = unsafe { get_internal_gl() };
+        gl.quad_context.texture_update_part(t.texture.raw_miniquad_id(), 0, row as i32, w as i32, rows as i32, rgba);
+        if row + rows >= h
+            && let Some(slot) = self.slots.get_mut(id.0 as usize)
+        {
+            *slot = r.coming.as_ref().map(|t| t.texture.clone());
+        }
+        true
+    }
+
+    fn load_font(&mut self, slot: u8, path: Option<&Path>) -> bool {
+        let Some(place) = self.mods.get_mut(slot as usize) else { return false };
+        *place = path.and_then(|p| {
+            let bytes = std::fs::read(p).map_err(|e| eprintln!("[gfx] WARN fonte {}: {e}", p.display())).ok()?;
+            load_ttf_font_from_bytes(&bytes).map_err(|e| eprintln!("[gfx] WARN fonte {}: {e}", p.display())).ok()
+        });
+        place.is_some()
+    }
+
+    fn evict(&mut self, id: TexId) {
+        let Some(r) = self.reserved.get_mut(&id.0) else { return };
+        if r.coming.take().is_some() {
+            self.ledger.sub(u64::from(r.w) * u64::from(r.h) * 4);
+            if let Some(slot) = self.slots.get_mut(id.0 as usize) {
+                *slot = Some(Texture2D::from_rgba8(1, 1, &[0; 4]));
+            }
+        }
+    }
+
+    fn ledger(&mut self) -> Option<&mut crate::gfx::stream::Ledger> {
+        Some(&mut self.ledger)
+    }
+
     fn release(&mut self, id: TexId) {
         if id == TexId::WHITE {
             return;
+        }
+        if self.reserved.contains_key(&id.0) {
+            self.evict(id);
+            self.reserved.remove(&id.0);
+        } else if let Some(Some(t)) = self.slots.get(id.0 as usize) {
+            self.ledger.sub((t.width() * t.height()) as u64 * 4);
         }
         if let Some(slot) = self.slots.get_mut(id.0 as usize)
             && slot.take().is_some()
@@ -475,6 +721,7 @@ impl MqPainter2D {
         let mut view = View::screen(logical);
         set_camera(&camera_for(view, logical));
 
+        let mut clipped = false;
         for cmd in list.cmds() {
             match *cmd {
                 RenderCmd::Clear { color } => {
@@ -514,18 +761,21 @@ impl MqPainter2D {
                     }
                     self.mesh.indices.extend_from_slice(&[base, base + 1, base + 2]);
                 }
-                RenderCmd::Text { font, size, x, y, color, align, start, len } => {
+                RenderCmd::Text { font, size, x, y, color, align, angle, start, len } => {
                     self.flush();
                     let s = list.text_of(start, len);
-                    let x = match align {
-                        Align::Left => x,
-                        Align::Center => x - self.measure(font, size, s) * 0.5,
-                        Align::Right => x - self.measure(font, size, s),
+                    // O macroquad gira em torno do começo da linha; o contrato, em torno do ponto pedido.
+                    let back = match align {
+                        Align::Left => 0.0,
+                        Align::Center => self.measure(font, size, s) * 0.5,
+                        Align::Right => self.measure(font, size, s),
                     };
+                    let (x, y) = (x - back * angle.cos(), y - back * angle.sin());
                     let params = TextParams {
                         font: self.font(font),
                         font_size: size as u16,
                         font_scale: 1.0,
+                        rotation: angle,
                         color: color_of(color),
                         ..Default::default()
                     };
@@ -542,6 +792,14 @@ impl MqPainter2D {
                         set_camera(&camera_for(view, logical));
                     }
                 }
+                RenderCmd::Clip(r) => {
+                    self.flush();
+                    let screen = camera_for(View::screen(logical), logical);
+                    let px = r.map(|[x0, y0, x1, y1]| crate::select_adapter::painter::scissor_px(Some(&screen), x0, y0, x1, y1, screen_dpi_scale()));
+                    clipped = px.is_some();
+                    let gl = unsafe { get_internal_gl() };
+                    gl.quad_gl.scissor(px);
+                }
                 RenderCmd::Legacy { slot, args } => {
                     self.flush();
                     set_camera(&camera_for(View::screen(logical), logical));
@@ -552,6 +810,10 @@ impl MqPainter2D {
             }
         }
         self.flush();
+        if clipped {
+            let gl = unsafe { get_internal_gl() };
+            gl.quad_gl.scissor(None);
+        }
         set_default_camera();
     }
 }

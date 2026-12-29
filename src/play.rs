@@ -11,6 +11,7 @@
 //! Sem alocação por frame depois do aquecimento: eventos, sons e textos (FPS, Story, debug) vivem em buffers
 //! reaproveitados.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -18,20 +19,26 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use macroquad::prelude::{is_key_down, is_key_pressed, Color, KeyCode, WHITE};
 
+use crate::encounter::{Encounter, Flash, Hands};
 use crate::dialogue::{Cue, DialogueScreen, SongDialogues};
 use crate::video::{SongVideos, VideoScreen};
 use crate::audio::{ClockSource, SongAudio, Stems};
 use crate::character::CharacterData;
-use crate::chart::{Chart, Direction, SongEvent};
+use crate::chart::{Chart, Direction, Side, SongEvent};
+use crate::game_over::{DeathPhase, DeathStep, Front, GameOver};
 use crate::gfx::{RenderList, TextMetrics, TextureStore};
+use crate::mechanics::{ActionKey, Mechanics, Slot, Taps};
 use crate::menu;
 use crate::noteskin::NoteSkin2D;
+use crate::gimmicks::{self, Typed};
 use crate::render::{self, PlayfieldFx};
 use crate::results::{ResultsParams, Tallies};
-use crate::rhythm::{Conductor, GameEvent, Gameplay, LaneInput};
-use crate::scene::{Ease, PlayScene};
-use crate::settings::{PlayDetails, SaveData, Settings};
+use crate::rhythm::{Conductor, GameEvent, Gameplay, Handicap, LaneInput};
+use crate::scene::{self, Ease, PlayScene};
+use crate::settings::{tr, PlayDetails, SaveData, Settings};
 use crate::song::{find_song, Difficulty};
+use crate::note_kinds::{Magazine, Spent};
+use crate::stage_setup::{Change, Effect, Timed};
 use crate::story::StoryRun;
 
 /// Teclas por direção: A/S/W/D e setas (padrão do FNF).
@@ -52,7 +59,7 @@ pub const RESULTS_FADE: f32 = 0.6;
 pub const CLEAR_COLOR: Color = Color { r: 20.0 / 255.0, g: 20.0 / 255.0, b: 30.0 / 255.0, a: 1.0 };
 
 /// Linhas do painel de depuração (F1).
-const DEBUG_LINES: usize = 7;
+const DEBUG_LINES: usize = 11;
 
 // ---------------------------------------------------------------------------------------------- carga
 
@@ -216,6 +223,7 @@ pub fn load_song_pick(arg: &Path, difficulty: Option<&str>, pick: &SongPick) -> 
                     }
                     chart.files.difficulty = Some(played);
                 }
+                crate::song_cast::apply(&mut chart, &audio_dir);
                 if let Some(p) = &pick.player {
                     p.apply(&mut chart, |c| CharacterData::find_json(c).or_else(|| CharacterData::builtin(c)).is_some());
                 }
@@ -236,6 +244,21 @@ pub fn load_song_pick(arg: &Path, difficulty: Option<&str>, pick: &SongPick) -> 
         eprintln!("[chart] nenhum chart em {}: usando demo", arg.display());
     }
     SongSource { chart: demo_chart(), audio_dir: arg.to_path_buf(), label: "demo embutido".into() }
+}
+
+thread_local! {
+    static RIVAL_NEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A próxima música a abrir é uma partida contra outra pessoa: as regras são as padrão, para os dois lados.
+pub fn rival_is_next() {
+    RIVAL_NEXT.set(true);
+}
+
+/// Põe na música as regras escolhidas nas opções. Chame antes de montar a cena.
+pub fn set_modifiers(src: &mut SongSource, settings: &Settings) {
+    src.chart.files.calm = !settings.flashing_lights;
+    src.chart.files.modifiers = if RIVAL_NEXT.take() { Default::default() } else { settings.modifiers.sanitized() };
 }
 
 /// Preenche o que a metadata de uma variação (`erect`...) não diz com o da música comum, e troca o cenário dela pelo comum
@@ -294,11 +317,15 @@ fn with_stems<R>(chart: &Chart, dir: &Path, f: impl FnOnce(&Stems) -> R) -> R {
     let voices = variation.or(inst);
     // `playerVocals`/`opponentVocals` só vencem o nome do personagem se o arquivo existir.
     let suffix = voices.map(|v| format!("-{v}")).unwrap_or_default();
-    let owner = |listed: &[String], other: String| {
+    let owner = |listed: &[String], other: String, role: &str| {
         let exists = |id: &&String| !id.contains('/') && crate::audio::audio_file(dir, &format!("Voices-{id}{suffix}.ogg")).is_some();
-        listed.iter().find(exists).cloned().unwrap_or(other)
+        // `vocals_file` do personagem da Psych 0.7.
+        let own = crate::character::vocals_file(&other);
+        // Cada lado procura o seu: um personagem com voz própria não pode deixar o outro sem o `Voices-Player`/`-Opponent`.
+        let role = role.to_owned();
+        listed.iter().chain(&own).chain([&other, &role]).find(exists).unwrap_or(&other).clone()
     };
-    let (p1, p2) = (owner(&files.player_voices, p1), owner(&files.opponent_voices, p2));
+    let (p1, p2) = (owner(&files.player_voices, p1, "Player"), owner(&files.opponent_voices, p2, "Opponent"));
     let stems = Stems { player: Some(&p1), opponent: Some(&p2), inst, voices, common_voices: inst.is_none() };
     f(&stems)
 }
@@ -362,6 +389,12 @@ pub struct KeyFrame {
     pub pause: bool,
     /// Esc ou Backspace: sai da música.
     pub back: bool,
+    /// Teclas que podem ser as da esquiva e do ataque: as opções dizem quais são.
+    pub taps: Taps,
+    /// Letras digitadas, para as mecânicas que pedem uma palavra.
+    pub typed: Typed,
+    /// O teclado para os scripts do mod, que só recebem o que perguntam ([`crate::script_keys`]).
+    pub script: crate::script_keys::Taps,
 }
 
 impl KeyFrame {
@@ -373,8 +406,19 @@ impl KeyFrame {
             lanes.held[dir.index()] = keys.iter().any(|k| is_key_down(*k));
             lanes.pressed[dir.index()] = keys.iter().any(|k| is_key_pressed(*k));
         }
+        let mut taps = Taps::default();
+        for k in ActionKey::ALL.into_iter().filter(|k| is_key_pressed(k.macroquad())) {
+            taps.add(k);
+        }
+        let mut typed = Typed::default();
+        while let Some(c) = macroquad::prelude::get_char_pressed() {
+            typed.push(c);
+        }
         Self {
             lanes,
+            taps,
+            typed,
+            script: crate::script_keys::from_macroquad(),
             restart: is_key_pressed(KeyCode::R),
             toggle_debug: is_key_pressed(KeyCode::F1),
             pause: is_key_pressed(KeyCode::Enter),
@@ -455,6 +499,13 @@ struct ScrollChange {
 fn scroll_changes(chart: &Chart) -> Vec<ScrollChange> {
     let conductor = Conductor::new(chart);
     let change = |ev: &SongEvent| {
+        if ev.kind == "Change Scroll Speed" {
+            // Psych: multiplicador e segundos (vazios = 1 e 0).
+            let (v1, v2) = crate::lua_runtime::event_values(ev);
+            let num = |s: &str, empty: f64| s.trim().parse::<f64>().ok().filter(|n| n.is_finite()).unwrap_or(empty);
+            let to = chart.speed * num(&v1, 1.0);
+            return (to > 0.0).then(|| ScrollChange { start_ms: ev.time_ms, duration_ms: num(&v2, 0.0).max(0.0) * 1000.0, to, ease: Ease::Linear });
+        }
         let num = |k: &str| ev.value.get(k).and_then(|v| v.as_f64().or_else(|| v.as_str()?.trim().parse().ok()));
         let text = |k: &str| ev.value.get(k).and_then(|v| v.as_str());
         let absolute = ev.value.get("absolute").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -467,7 +518,7 @@ fn scroll_changes(chart: &Chart) -> Vec<ScrollChange> {
             ease: Ease::parse(text("ease").unwrap_or("linear"), text("easeDir").unwrap_or("")),
         })
     };
-    chart.events.iter().filter(|e| e.kind == "ScrollSpeed").filter_map(change).collect()
+    chart.events.iter().filter(|e| ["ScrollSpeed", "Change Scroll Speed"].contains(&e.kind.as_str())).filter_map(change).collect()
 }
 
 /// Velocidade do chart em `song_ms`. Só depende do tempo: reiniciar e pausar não precisam de nada. Não aloca.
@@ -497,6 +548,27 @@ const MIN_LEAD_IN_MS: f64 = 1000.0;
 /// Tempo para confirmar a desistência.
 const QUIT_CONFIRM: f32 = 2.5;
 
+/// Uma nota de `kind` passou: gasta a munição dela e põe em `out` o que isso faz. `false` = o tipo não tem munição.
+fn spend_ammo(ammo: &mut Magazine, scene: &PlayScene, kind: &str, song: &str, song_ms: f64, out: &mut Vec<Effect>) -> bool {
+    if !ammo.has(kind) {
+        return false;
+    }
+    match ammo.spend(kind, song, song_ms) {
+        Some(Spent::Over) => out.push(Effect::Kill),
+        Some(Spent::Left(left)) => {
+            // O sprite do cenário que mostra as balas, se ele tem um.
+            let props = scene.stage.data.setup.as_ref().map(|s| &s.props[..]).unwrap_or_default();
+            if let Some((image, anim)) = scene.notes.ammo_look(kind, left)
+                && let Some(i) = props.iter().position(|p| p.image == image && p.anims.iter().any(|a| a.0 == anim))
+            {
+                out.push(Effect::Look(Change::PropPlay(i, anim, 0)));
+            }
+        }
+        None => {}
+    }
+    true
+}
+
 /// Uma música em andamento: chart, relógio, julgamentos, áudio, cena e HUD.
 pub struct PlayState {
     pub chart: Chart,
@@ -519,18 +591,36 @@ pub struct PlayState {
     pub custom_difficulty: Option<String>,
     /// Recorde da música já registrado nesta partida.
     pub score_saved: bool,
+    /// O multiplicador do nível de mecânica já entrou na pontuação.
+    scored: bool,
     /// Segundos do fade para preto antes da tela de resultados.
     pub ending: Option<f32>,
+    /// O jogador morreu: a tela de Game Over ([`crate::game_over`]).
+    over: Option<GameOver>,
     /// Partida contra outra pessoa ([`start_rival`](Self::start_rival)).
     rival: Option<RivalRules>,
     /// Vídeo antes ou depois da música (Story Mode).
     video: VideoScreen,
+    /// Esquiva e ataque desta partida, e os efeitos que saem num quadro.
+    mechanics: Mechanics,
+    struck: Vec<Timed>,
+    /// Balas que restam dos tipos de nota com munição, e o texto delas.
+    ammo: Magazine,
+    ammo_text: String,
+    rings: crate::rings::Rings,
+    /// O que as mecânicas de [`Encounter`] fizeram neste quadro, e o tempo da música no último passo delas.
+    met: Vec<Effect>,
+    met_ms: f64,
+    /// Sons dos efeitos, já procurados.
+    move_sounds: HashMap<String, Option<PathBuf>>,
     /// Conversa antes ou depois da música.
     talk: DialogueScreen,
     /// Conversas que faltam: a de antes (depois do vídeo) e a de depois.
     cues: [Option<Cue>; 2],
     /// A próxima música da semana já começou a carregar.
     next_prepared: bool,
+    /// Um script mandou fechar o jogo depois de um vídeo de derrota.
+    quit: bool,
     /// Vídeo que falta tocar no fim.
     outro: Option<PathBuf>,
     /// O vídeo do fim já passou: sai sem mostrar a cena de novo.
@@ -539,7 +629,8 @@ pub struct PlayState {
     global_icons: bool,
     events: Vec<GameEvent>,
     sounds: Vec<PathBuf>,
-    fps_text: (i32, String),
+    overlay: crate::debug_overlay::DebugOverlay,
+    overlay_at: Instant,
     story_text: (Option<StoryProgress>, String),
     debug_text: [String; DEBUG_LINES],
 }
@@ -562,12 +653,14 @@ impl Drop for PlayState {
 impl PlayState {
     /// Carrega áudio e cena (painter global do macroquad: precisa da janela) e começa a contagem.
     pub fn new(src: SongSource, difficulty: Option<Difficulty>, settings: &Settings) -> Self {
+        let mut src = src;
+        set_modifiers(&mut src, settings);
         // O áudio decodifica nas outras threads enquanto esta monta a cena.
         preload_song(&src);
         let scene = PlayScene::load(&src.chart);
         let audio = load_audio(&src.chart, &src.audio_dir);
         for w in audio.warnings() {
-            eprintln!("[audio] {w}");
+            eprintln!("[audio] WARN: {w}");
         }
         crate::preload::end();
         let mut s = Self::from_parts(src, difficulty, settings, scene, audio);
@@ -599,25 +692,89 @@ impl PlayState {
             difficulty,
             custom_difficulty: None,
             score_saved: false,
+            scored: false,
             ending: None,
+            over: None,
             rival: None,
             video: VideoScreen::default(),
+            mechanics: Mechanics::default(),
+            struck: Vec::new(),
+            ammo: Magazine::default(),
+            ammo_text: String::new(),
+            rings: Default::default(),
+            met: Vec::new(),
+            met_ms: 0.0,
+            move_sounds: HashMap::new(),
             talk: DialogueScreen::default(),
             cues: [None, None],
             next_prepared: false,
+            quit: false,
             outro: None,
             after_outro: false,
             global_icons: false,
             events: Vec::with_capacity(32),
             sounds: Vec::with_capacity(8),
-            fps_text: (-1, String::with_capacity(16)),
+            overlay: Default::default(),
+            overlay_at: Instant::now(),
             story_text: (None, String::with_capacity(64)),
             debug_text: std::array::from_fn(|_| String::with_capacity(160)),
         };
+        s.start_gameplay();
         s.apply_settings(settings);
         let lead_in = s.conductor.crochet_at(0.0) * COUNTDOWN_BEATS;
         s.audio.start(lead_in);
         s
+    }
+
+    /// Notas do começo, com as regras dos tipos delas e as da partida.
+    fn start_gameplay(&mut self) {
+        self.gameplay = Gameplay::new(&self.chart);
+        let m = self.chart.files.modifiers;
+        self.scene.notes.mark(&mut self.gameplay, m.special_notes);
+        self.gameplay.stats.handicap =
+            Handicap { gain: m.health_gain.into(), loss: m.health_loss.into(), no_fail: m.no_fail, sudden_death: m.sudden_death };
+        self.scored = false;
+        self.ammo = if m.special_notes { self.scene.notes.magazine() } else { Magazine::default() };
+        self.write_ammo();
+        self.rings = Default::default();
+    }
+
+    /// Munição na tela, refeita só quando muda.
+    /// Com anéis, a vida fica onde estava (`before`) e só acaba num erro sem nenhum.
+    fn count_rings(&mut self, song_ms: f64, before: f64) {
+        use crate::rings::Blow;
+        let Some(rules) = &self.scene.rings else { return };
+        let mut health = before;
+        for ev in &self.events {
+            let blow = match ev {
+                GameEvent::PlayerHit { .. } if crate::note_anims::kind_of(&self.gameplay, ev, song_ms) == Some(rules.note.as_str()) => {
+                    self.rings.gain();
+                    self.met.push(Effect::Sound(format!("sounds/{}.ogg", rules.hit_sound), 1.0));
+                    continue;
+                }
+                GameEvent::PlayerMiss { .. } | GameEvent::SustainDropped { .. } => self.rings.blow(song_ms, rules.safe_ms, false),
+                GameEvent::GhostMiss { .. } => self.rings.blow(song_ms, rules.safe_ms, true),
+                _ => continue,
+            };
+            match blow {
+                Blow::Safe => {}
+                Blow::Over => health = 0.0,
+                Blow::Lost => {
+                    self.met.push(Effect::Sound(format!("sounds/{}.ogg", rules.loss_sound), 1.0));
+                    self.scene.boyfriend.special(&rules.anim);
+                }
+            }
+        }
+        self.gameplay.stats.health = health;
+        self.scene.boyfriend.alpha = self.rings.blink(song_ms);
+    }
+
+    fn write_ammo(&mut self) {
+        self.ammo_text.clear();
+        for r in self.ammo.rounds() {
+            let sep = if self.ammo_text.is_empty() { "" } else { "  " };
+            let _ = write!(self.ammo_text, "{sep}{} {}/{}", tr("MUNICAO", "AMMO"), r.left, r.limit);
+        }
     }
 
     /// Partida Rival: a contagem da música começa daqui a `wait_ms`. Negativo = atrasado: encurta a contagem para alcançar o
@@ -651,13 +808,14 @@ impl PlayState {
         self.scene.release(store);
         self.video.release(store);
         self.talk.release(store, true);
+        store.flush();
     }
 
     /// Story Mode: os vídeos que o script da música toca antes e depois dela. A contagem espera o primeiro acabar.
     pub fn with_story_videos(mut self) -> Self {
         let videos = self.chart.files.song.as_deref().map(SongVideos::of_song).unwrap_or_default();
         self.outro = videos.outro;
-        let playing = videos.intro.is_some_and(|p| self.video.start(&p));
+        let playing = videos.intro.is_some_and(|p| self.video.cutscene(&p));
         self.find_dialogues(true, !playing);
         self
     }
@@ -705,6 +863,11 @@ impl PlayState {
     /// Leva o quadro do vídeo para a textura: o host chama uma vez por frame, antes de [`render`](Self::render).
     pub fn sync_video(&mut self, store: &mut dyn TextureStore) {
         self.video.sync(store);
+        if self.scene.stream(store, self.over.is_some()) {
+            // O relógio não anda enquanto a cena espera a placa.
+            self.audio.start(self.conductor.crochet_at(0.0) * COUNTDOWN_BEATS);
+        }
+        self.scene.stage.sync_clips(store);
         self.talk.release(store, false);
         self.talk.sync(store);
     }
@@ -753,7 +916,7 @@ impl PlayState {
 
     /// Contagem da partida para a tela de resultados.
     pub fn tallies(&self) -> Tallies {
-        Tallies::from_stats(&self.gameplay.stats, self.chart.player_notes().count() as u32)
+        Tallies::from_stats(&self.gameplay.stats, self.gameplay.notes.iter().filter(|n| n.note.side == Side::Player && !n.traits.avoid).count() as u32)
     }
 
     /// "Música by Artista" (como o título do `ResultState`).
@@ -784,7 +947,13 @@ impl PlayState {
             return false;
         }
         self.score_saved = true;
-        if self.rival.is_some_and(|r| r.failed) {
+        // Os menus do mod pagam qualquer partida que chega ao fim, com ajuda ou sem.
+        if let Some(c) = self.chart.codename.as_ref().filter(|_| save.is_live() && self.rival.is_none()) {
+            let dir = crate::assets::find_song_dir(&crate::assets::songs_dir(), &c.folder);
+            crate::mod_hub::data::song_finished(&dir, self.gameplay.stats.codename_accuracy().unwrap_or(0.0));
+        }
+        if self.rival.is_some_and(|r| r.failed) || !self.chart.files.modifiers.ranked() {
+            crate::save::played_with_help();
             return false;
         }
         let Some(name) = self.custom_difficulty.as_deref().or(self.difficulty.map(Difficulty::as_str)) else { return false };
@@ -793,17 +962,32 @@ impl PlayState {
         let full_combo = stats.misses == 0 && stats.total_judged() > 0;
         crate::newgrounds::song_finished(&self.song_id(), name, stats.score, full_combo);
         let details = PlayDetails { accuracy: stats.accuracy(), misses: stats.misses };
-        let new = save.submit_play(&self.song_id(), name, stats.score, details);
-        if new {
-            save.save();
-        }
-        new
+        let song = self.song_id();
+        let rank = crate::results::Rank::calculate(&self.tallies());
+        save.submit_song_play(crate::save::Play {
+            song: &song,
+            difficulty: name,
+            score: stats.score,
+            details: Some(details),
+            rank: Some(rank.id().into()),
+            chart: Some(crate::save::chart_print(&self.chart)),
+        })
     }
 
     /// Recomeça a música sem recarregar texturas do stage/personagens.
     pub fn restart(&mut self, settings: &Settings) {
+        // Antes do áudio: a música do Game Over para na mesma saída em que tocava.
+        self.over = None;
+        self.quit = false;
+        self.video.cancel();
+        self.talk.cancel();
+        self.mechanics.reset();
+        self.struck.clear();
+        self.met.clear();
+        self.events.clear();
+        self.sounds.clear();
         self.audio = load_audio(&self.chart, &self.audio_dir);
-        self.gameplay = Gameplay::new(&self.chart);
+        self.start_gameplay();
         self.fx = PlayfieldFx::default();
         self.hit_offset = (0.0, 0);
         self.score_saved = false;
@@ -819,6 +1003,9 @@ impl PlayState {
     /// (a música acabou de ser abandonada).
     pub fn step(&mut self, dt: f32, input: &KeyFrame, ctx: &PlayCtx, out: &mut PlayFrame) -> PlayExit {
         *out = PlayFrame::default();
+        if self.over.is_some() && (self.video.is_playing() || self.talk.is_playing()) {
+            return self.step_over_front(dt, input, out);
+        }
         if self.video.is_playing() {
             return self.step_video(dt, input, out);
         }
@@ -838,11 +1025,17 @@ impl PlayState {
             out.exit = PlayExit::Back;
             return PlayExit::Back;
         }
-        if input.restart && solo && self.ending.is_none() {
+        if self.over.is_some() {
+            if self.step_game_over(dt, input, out) {
+                return out.exit;
+            }
+            out.restarted = true;
+            self.restart(ctx.settings);
+        } else if input.restart && solo && self.ending.is_none() && !self.is_typing() {
             out.restarted = true;
             self.restart(ctx.settings);
         }
-        if input.pause && solo && !self.gameplay.stats.is_dead() && self.ending.is_none() {
+        if input.pause && !out.restarted && solo && !self.gameplay.stats.is_dead() && self.ending.is_none() {
             self.audio.toggle_pause();
         }
         out.toggle_debug = input.toggle_debug;
@@ -859,8 +1052,21 @@ impl PlayState {
         let dead = self.gameplay.stats.is_dead();
 
         if !self.audio.is_paused() && !dead {
+            // Com o coração na arena, as teclas das notas o movem: apertar sem nota não é erro.
+            let (ghost, health) = (self.gameplay.ghost_tapping, self.gameplay.stats.health);
+            // Digitando, uma letra que também é seta não é um erro.
+            self.gameplay.ghost_tapping |= self.is_typing();
+            self.gameplay.ghost_tapping |= self.scene.encounter.as_ref().is_some_and(Encounter::in_arena);
             self.gameplay.update_into(song_ms, &lanes, &mut self.events);
-            for ev in &self.events {
+            self.gameplay.ghost_tapping = ghost;
+            if self.scene.encounter.as_ref().is_some_and(Encounter::stops_healing) {
+                self.gameplay.stats.health = self.gameplay.stats.health.min(health);
+            }
+            let cast = self.scene.encounter_cast();
+            let mut shot = false;
+            for (i, ev) in self.events.iter().enumerate() {
+                let usual = if matches!(ev, GameEvent::OpponentHit { .. }) { Side::Opponent } else { Side::Player };
+                let side = self.gameplay.side_of(i).unwrap_or(usual);
                 if ev.mutes_voices() {
                     self.audio.set_voices_muted(true);
                 } else if ev.unmutes_voices() {
@@ -870,26 +1076,102 @@ impl PlayState {
                     self.hit_offset.0 += diff_ms;
                     self.hit_offset.1 += 1;
                 }
-                self.fx.on_event(ev);
-                let kind = crate::note_anims::kind_of(&self.gameplay, ev, song_ms);
-                let hurt = self.scene.on_note(ev, kind, self.gameplay.stats.health);
-                self.gameplay.stats.health = (self.gameplay.stats.health - hurt).clamp(0.0, crate::rhythm::MAX_HEALTH);
+                self.fx.on_event_at(ev, side);
+                let kind = crate::note_anims::kind_on(&self.gameplay, ev, side, song_ms);
+                // Com munição, quem pune a nota perdida é a contagem, não a vida extra que ela tiraria.
+                let counted = matches!(ev, GameEvent::PlayerMiss { .. })
+                    && kind.is_some_and(|k| spend_ammo(&mut self.ammo, &self.scene, k, &self.chart.name, song_ms, &mut self.met));
+                shot |= counted;
+                if let Some(rule) = kind.and_then(|k| self.scene.notes.rule(k)) {
+                    // Uma nota que enche a carta já toca o som dela.
+                    let charges = self.scene.encounter.as_ref().and_then(|e| e.rules.charge.as_ref()).is_some_and(|c| kind.is_some_and(|k| c.kinds.contains_key(k)));
+                    match ev {
+                        GameEvent::PlayerHit { .. } | GameEvent::TrapHit { .. } => {
+                            self.met.extend(rule.hit.iter().filter(|e| !(charges && matches!(e, Effect::Sound(..)))).cloned());
+                            if rule.harm != Default::default() {
+                                match &mut self.scene.encounter {
+                                    Some(e) => e.hurt(&rule.harm, 1.0, song_ms, &mut self.met),
+                                    None => crate::note_kinds::harm_alone(&rule.harm, &mut self.met),
+                                }
+                            }
+                        }
+                        GameEvent::PlayerMiss { .. } => {
+                            let from = self.met.len();
+                            self.met.extend(rule.miss.iter().cloned());
+                            if rule.miss_harm != Default::default() {
+                                match &mut self.scene.encounter {
+                                    Some(e) => e.hurt(&rule.miss_harm, 1.0, song_ms, &mut self.met),
+                                    None => crate::note_kinds::harm_alone(&rule.miss_harm, &mut self.met),
+                                }
+                            }
+                            if counted {
+                                let mut i = 0;
+                                self.met.retain(|e| {
+                                    i += 1;
+                                    i <= from || !matches!(e, Effect::Health(_))
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(e) = &mut self.scene.encounter {
+                    e.on_note(ev, kind, song_ms, &cast, &mut self.met);
+                }
+                // Com os lados trocados, canta quem é dono da nota, e não quem a tocou.
+                let shown = match *ev {
+                    _ if side == usual => Some(ev.clone()),
+                    GameEvent::PlayerHit { direction, .. } => Some(GameEvent::OpponentHit { direction }),
+                    GameEvent::OpponentHit { direction } => Some(GameEvent::PlayerHit { direction, judgement: crate::rhythm::Judgement::Sick, diff_ms: 0.0 }),
+                    _ => None,
+                };
+                let hurt = shown.map_or(0.0, |ev| self.scene.on_note(&ev, kind, self.gameplay.stats.health));
+                self.gameplay.stats.add_health(-hurt);
+            }
+            if shot {
+                self.write_ammo();
+            }
+            self.count_rings(song_ms, health);
+            self.step_mechanics(song_ms, input, ctx.settings);
+            self.step_gimmicks(song_ms, input, ctx.settings);
+            if self.step_scripts(song_ms, input) {
+                self.gameplay.stats.kill();
             }
             if let Some(r) = self.rival.as_mut().filter(|_| self.gameplay.stats.is_dead()) {
                 r.failed = true;
                 self.gameplay.stats.health = RIVAL_MIN_HEALTH;
             }
-            if self.gameplay.stats.is_dead() {
+        }
+        if self.gameplay.stats.is_dead() {
+            if !self.audio.is_paused() {
                 self.audio.toggle_pause();
             }
+            self.over = Some(GameOver::start(&mut self.scene, &self.audio));
         }
         self.fx.tick(dt);
         if !self.audio.is_paused() {
-            let player_holding = lanes.held.iter().any(|h| *h);
+            if let Some(p) = &mut self.scene.pause {
+                p.rewind();
+            }
+            let auto = self.gameplay.auto();
+            self.fx.swapped = std::array::from_fn(|i| auto[i] != crate::rhythm::USUAL_HANDS[i]);
+            let player_holding = if auto[1] { PlayScene::holding(&self.gameplay, Side::Player, song_ms) } else { lanes.held.iter().any(|h| *h) };
             let opponent_holding = PlayScene::opponent_holding(&self.gameplay, song_ms);
+            self.scene.lua.set_health(self.gameplay.stats.health);
             self.scene.update(dt, song_ms, &self.conductor, &self.chart, player_holding, opponent_holding);
+            if let Some(h) = self.scene.take_health() {
+                let delta = h - self.gameplay.stats.health;
+                self.gameplay.stats.add_health(delta);
+            }
+            let (now, rules) = (self.gameplay.stats.health, self.scene.drain_life(self.gameplay.stats.health));
+            if rules != now {
+                self.gameplay.stats.add_health(rules - now);
+            }
             if !self.scene.fx.is_empty() {
                 self.fx.strums = self.scene.fx.strums(song_ms, self.conductor.bpm_at(song_ms));
+            }
+            if let Some(m) = &self.scene.modchart {
+                self.fx.lanes = m.lanes(song_ms, self.conductor.beat_at(song_ms), !ctx.settings.flashing_lights);
             }
             if self.scene.has_visualizer() {
                 let t = Instant::now();
@@ -920,11 +1202,18 @@ impl PlayState {
         // O que vai por cima do HUD (a saída só acontece depois do quadro desenhado).
         let finished =
             self.audio.is_finished() || (self.gameplay.is_finished() && song_ms > self.audio.length_ms());
-        if self.gameplay.stats.is_dead() {
-            out.banner = Some(("Game Over", "R para tentar de novo | Esc para voltar"));
+        if finished && self.over.is_none() && !std::mem::replace(&mut self.scored, true) {
+            let stats = &mut self.gameplay.stats;
+            stats.score = (stats.score as f64 * self.scene.score_scale) as i64;
+        }
+        if self.over.is_some() {
+            // A tela começa no próximo quadro.
         } else if self.audio.is_paused() {
             out.banner = Some(("Pausado", "Enter para continuar | Esc para voltar"));
-        } else if finished && self.outro.as_deref().is_some_and(|p| self.video.start(p)) {
+            if let Some(p) = &mut self.scene.pause {
+                p.tick(dt);
+            }
+        } else if finished && self.outro.as_deref().is_some_and(|p| self.video.cutscene(p)) {
             (self.outro, self.after_outro) = (None, true);
         } else if finished && let Some(c) = self.cues[1].take() {
             self.talk.start(c, true);
@@ -947,6 +1236,203 @@ impl PlayState {
         out.exit
     }
 
+    /// Uma mecânica espera letras agora?
+    /// Os scripts da Codename com a partida andando: a vida, o teclado, e de que lado se joga. `true` = um deles encerrou a música.
+    fn step_scripts(&mut self, song_ms: f64, input: &KeyFrame) -> bool {
+        // Digitando uma palavra, as letras são dela.
+        let keys = if self.is_typing() { Default::default() } else { input.script };
+        let amplitude = if self.scene.wants_amplitude() { self.audio.amplitude() } else { 0.0 };
+        let over = self.scene.step_live(song_ms, &self.gameplay.stats, keys, amplitude);
+        // Numa partida Online cada um joga do seu lado.
+        if self.rival.is_none() {
+            self.gameplay.take_sides(self.scene.hands);
+            self.gameplay.stats.handicap.no_fail = self.chart.files.modifiers.no_fail || self.scene.immortal;
+        }
+        over
+    }
+
+    fn is_typing(&self) -> bool {
+        self.scene.gimmicks.as_ref().is_some_and(|g| g.wants_letters())
+    }
+
+    /// Pêndulo, palavras, frio e vida mínima deste quadro ([`crate::gimmicks`]).
+    fn step_gimmicks(&mut self, song_ms: f64, input: &KeyFrame, settings: &Settings) {
+        let Some(mut g) = self.scene.gimmicks.take() else { return };
+        let keys = gimmicks::Input { key: input.taps.has(settings.dodge_key), typed: input.typed };
+        let asked = g.step(song_ms, self.conductor.beat_at(song_ms), self.gameplay.stats.health, keys);
+        if asked.health != 0.0 {
+            self.gameplay.stats.add_health(asked.health);
+        }
+        if asked.kill {
+            self.gameplay.stats.kill();
+        }
+        let (miss, help, anim) = g.cues();
+        for (on, name) in [(asked.missed, miss), (asked.helped, help)] {
+            if on && !name.is_empty() {
+                self.apply_effect(&Effect::Sound(format!("sounds/{name}.ogg"), 1.0), song_ms);
+            }
+        }
+        if asked.helped && let Some(gf) = &mut self.scene.girlfriend {
+            gf.special(anim);
+        }
+        self.scene.gimmicks = Some(g);
+    }
+
+    /// Esquiva e ataque deste quadro, e o que eles fazem com a vida, o som e a cena.
+    fn step_mechanics(&mut self, song_ms: f64, input: &KeyFrame, settings: &Settings) {
+        let (dodge, attack) = (input.taps.has(settings.dodge_key), input.taps.has(settings.attack_key));
+        if let Some(moves) = self.scene.stage.data.setup.as_ref().and_then(|s| s.moves.as_ref()) {
+            let mut struck = std::mem::take(&mut self.struck);
+            let before = (self.mechanics.strikes, self.mechanics.fired, self.mechanics.dodged);
+            self.mechanics.step(moves, song_ms, dodge, attack, &mut struck);
+            if let Some(e) = &mut self.scene.encounter {
+                if self.mechanics.strikes > before.0 {
+                    e.on_strike(song_ms);
+                    e.flash(Flash::Strike, song_ms);
+                }
+                if self.mechanics.fired > before.1 {
+                    e.flash(Flash::Attack, song_ms);
+                }
+                if self.mechanics.dodged > before.2 {
+                    e.flash(Flash::Dodge, song_ms);
+                }
+            }
+            for t in struck.drain(..) {
+                self.apply_effect(&t.effect, t.ms);
+            }
+            self.struck = struck;
+        }
+        let cast = self.scene.encounter_cast();
+        let mut met = std::mem::take(&mut self.met);
+        let Some(e) = &mut self.scene.encounter else {
+            for effect in met.drain(..) {
+                self.apply_effect(&effect, song_ms);
+            }
+            self.met = met;
+            return;
+        };
+        let hands = Hands { dodge, attack, held: input.lanes.held };
+        // O passo é o da música, para o que anda não depender dos quadros nem da velocidade dela.
+        let dt = (song_ms - self.met_ms).clamp(0.0, 100.0) / 1000.0;
+        self.met_ms = song_ms;
+        e.step(song_ms, dt as f32, hands, &cast, self.gameplay.stats.score != 0, &mut met);
+        if e.takes_route(song_ms) {
+            self.scene.take_turn();
+            self.mechanics.disarmed = true;
+        }
+        for effect in met.drain(..) {
+            self.apply_effect(&effect, song_ms);
+        }
+        self.met = met;
+    }
+
+    /// O que uma mecânica faz com a vida, o som e a cena.
+    fn apply_effect(&mut self, effect: &Effect, ms: f64) {
+        match effect {
+            Effect::Health(h) => {
+                self.gameplay.stats.add_health(f64::from(*h));
+            }
+            Effect::Kill => self.gameplay.stats.kill(),
+            Effect::Sound(p, _) => {
+                if !self.move_sounds.contains_key(p) {
+                    self.move_sounds.insert(p.clone(), crate::assets::find_asset(p).or_else(|| crate::assets::find_asset(&format!("shared/{p}"))));
+                }
+                if let Some(Some(file)) = self.move_sounds.get(p) {
+                    self.audio.play_sound(file);
+                }
+            }
+            Effect::Shake(force, seconds) => self.scene.camera.shake(*force, *seconds),
+            Effect::Look(change) => self.scene.apply_look(change, ms),
+            Effect::Music(_) => {}
+        }
+    }
+
+    /// Um frame do vídeo ou da conversa na frente do Game Over. Esc sai da música; Enter pula o vídeo ou passa a frase.
+    fn step_over_front(&mut self, dt: f32, input: &KeyFrame, out: &mut PlayFrame) -> PlayExit {
+        if input.back {
+            self.video.cancel();
+            self.talk.cancel();
+            out.exit = PlayExit::Back;
+            return out.exit;
+        }
+        self.audio.update();
+        out.song_ms = self.audio.position_ms();
+        out.speed = self.chart.speed;
+        let audio = &mut self.audio;
+        let (on, retry) = if self.video.is_playing() {
+            let skip = input.pause || input.restart;
+            let on = self.video.update(dt, skip, |d| audio.play_clip(d));
+            if !on {
+                self.defeat_video_over(skip);
+            }
+            (on, false)
+        } else {
+            // Uma conversa que não abre não conta como lida: volta para a tela comum.
+            let open = self.talk.is_open();
+            (self.talk.update(dt, input.pause, input.restart, &mut |d| audio.play_clip(d)), open)
+        };
+        if let Some(over) = self.over.as_mut().filter(|_| !on) {
+            over.front_ended(retry, &mut self.scene);
+        }
+        out.exit
+    }
+
+    /// O vídeo de derrota acabou. Pulado pelo jogador, ele não fecha nada: vem a tela comum.
+    fn defeat_video_over(&mut self, skipped: bool) {
+        if skipped || !self.over.as_ref().is_some_and(|o| o.quits(&self.scene)) {
+            return;
+        }
+        self.quit = true;
+        // Só há o que fechar com a janela do macroquad; o host wgpu olha `wants_quit`.
+        if self.global_icons {
+            macroquad::miniquad::window::quit();
+        }
+    }
+
+    /// O jogo deve fechar: o vídeo de derrota que pede isso acabou. Quem tem a janela decide; sem uma (testes), a partida segue no
+    /// Game Over comum.
+    pub fn wants_quit(&self) -> bool {
+        self.quit
+    }
+
+    /// Fase da tela de Game Over, se o jogador morreu.
+    pub fn death_phase(&self) -> Option<DeathPhase> {
+        self.over.as_ref().map(GameOver::phase)
+    }
+
+    /// Um frame de Game Over (Esc já saiu antes daqui). `false` = é hora de recomeçar a música.
+    fn step_game_over(&mut self, dt: f32, input: &KeyFrame, out: &mut PlayFrame) -> bool {
+        let Some(over) = &mut self.over else { return false };
+        out.toggle_debug = input.toggle_debug;
+        self.audio.update();
+        out.song_ms = self.audio.position_ms();
+        out.speed = self.chart.speed;
+        self.fx.tick(dt);
+        if [Direction::Up, Direction::Down].iter().any(|d| input.lanes.pressed[d.index()]) {
+            over.turn(&mut self.scene);
+        }
+        match over.step(dt, input.restart || input.pause, &mut self.scene, &mut self.audio) {
+            DeathStep::Stay => {}
+            DeathStep::Retry => return false,
+            DeathStep::Leave => {
+                out.exit = PlayExit::Back;
+                return true;
+            }
+        }
+        match over.take_front() {
+            // Sem o vídeo ou a conversa, a tela comum segue sozinha.
+            Some(Front::Video(p)) => drop(self.video.start(&p)),
+            Some(Front::Talk(id)) => self.talk.start(Cue { id, opening: false, hides_hud: true }, true),
+            None => {}
+        }
+        if !over.shows_scene() {
+            // Só aparece se não houver arte para a tela própria.
+            out.banner = Some(("Game Over", "R para tentar de novo | Esc para voltar"));
+        }
+        out.end_fade = Some(over.fade(&self.scene)).filter(|f| *f > 0.0);
+        true
+    }
+
     /// Desenho do frame no contrato: mundo (câmera do mundo) + HUD + FPS + linha do Story + banner + fade.
     /// Termina com a câmera da tela. Não aloca depois do aquecimento (textos em cache).
     pub fn render(&mut self, out: &mut RenderList, m: &dyn TextMetrics, frame: &PlayFrame, ctx: &PlayCtx) {
@@ -955,50 +1441,107 @@ impl PlayState {
             self.video.render(out);
             return self.talk.render(out, m);
         }
+        if self.over.is_some() && self.talk.is_playing() {
+            out.view(crate::gfx::View::screen(out.logical()));
+            return self.talk.render(out, m);
+        }
+        if let Some(over) = self.over.as_ref().filter(|o| !o.shows_scene())
+            && over.render(out, &self.scene)
+        {
+            if let Some(alpha) = frame.end_fade {
+                out.fade(menu::c32(Color::new(0.0, 0.0, 0.0, alpha)));
+            }
+            return;
+        }
+        self.scene.stage.downscroll = self.fx.layout.downscroll;
+        // As margens da janela são o que a limpeza pinta: a área do jogo volta à cor de sempre por cima.
+        if let Some([r, g, b]) = self.scene.hud_look.margin_at(frame.song_ms).filter(|_| self.over.is_none()) {
+            out.clear(u32::from_be_bytes([r, g, b, 255]));
+            out.view(crate::gfx::View::screen(out.logical()));
+            out.rect(0.0, 0.0, render::VIRTUAL_W, render::VIRTUAL_H, menu::c32(CLEAR_COLOR));
+        }
         self.scene.render_world(out);
         if frame.talking && self.talk.hides_hud() {
             return self.talk.render(out, m);
         }
         if ctx.show_debug {
+            self.scene.render_guides(out);
             self.write_debug(frame, ctx);
         }
+        let over_notes = |out: &mut RenderList| self.scene.stage.render_on_screen(out, &self.scene.camera, true);
+        let covered = self.scene.stage.covers_notes() && self.over.is_none();
         let hud = render::HudFrame {
             gameplay: &self.gameplay,
             song_ms: frame.song_ms,
             speed: frame.speed,
             input: &frame.lanes,
             skin: self.scene.skin_or(ctx.skin),
+            notes: &self.scene.notes,
             icons: Some(&self.scene.icons),
+            bar_frame: self.scene.bar_frame,
+            look: self.scene.hud_look,
+            theme: self.scene.themed(frame.song_ms, self.audio.length_ms()).map(|t| crate::hud_theme::Themed { rings: self.rings.count, ..t }),
             crochet_ms: if frame.talking { 0.0 } else { self.conductor.crochet_at(0.0) },
-            hud_zoom: self.scene.hud_zoom(),
+            hud_zoom: self.scene.hud_zoom() * self.scene.hud.as_ref().map_or(1.0, |h| h.zoom),
             hud_angle: self.scene.camera.hud_angle,
             debug: ctx.show_debug.then_some(&self.debug_text[..]),
+            over_notes: if covered { Some(&over_notes) } else { None },
         };
+        // A tinta cobre a cena, não as notas.
+        if let Some(e) = self.scene.encounter.as_ref().filter(|_| self.over.is_none()) {
+            out.view(crate::gfx::View::screen(out.logical()));
+            e.render_under(out, frame.song_ms, self.fx.layout.downscroll);
+        }
+        let hud_start = out.len();
         render::render_gameplay_hud(out, m, &hud, &mut self.fx);
+        let (keys, calm, slot) = ([ctx.settings.dodge_key, ctx.settings.attack_key], !ctx.settings.flashing_lights, Slot::of(self.fx.layout));
+        if let Some(e) = self.scene.encounter.as_ref().filter(|_| self.over.is_none() && !frame.talking) {
+            e.render_hud(out, frame.song_ms, keys, calm, slot);
+        }
+        if let Some(moves) = self.scene.stage.data.setup.as_ref().and_then(|s| s.moves.as_ref()).filter(|_| self.over.is_none() && !frame.talking) {
+            self.mechanics.render(out, moves, frame.song_ms, keys, calm, slot);
+        }
+        if let Some(g) = self.scene.gimmicks.as_mut().filter(|_| self.over.is_none() && !frame.talking) {
+            g.render(out, frame.song_ms, self.conductor.beat_at(frame.song_ms), self.fx.layout.downscroll, ctx.settings.dodge_key.label());
+        }
+        if !self.ammo_text.is_empty() && self.over.is_none() && !frame.talking {
+            let color = if self.ammo.rounds().iter().any(|r| r.left == 0) { crate::mechanics::RED } else { crate::mechanics::GOLD };
+            let (x, y) = (render::VIRTUAL_W - 14.0, self.fx.layout.health_bar_y() + 14.0);
+            for (d, c) in [(2.0, 0x0000_00C0), (0.0, color)] {
+                out.text(crate::gfx::FontId::Ui, &self.ammo_text, x + d, y + d, 24.0, c, crate::gfx::Align::Right);
+            }
+        }
+        out.dim_since(hud_start, self.scene.hud_alpha);
+        if let Some(theme) = &self.scene.hud {
+            theme.render_border(out);
+        }
+        self.scene.render_screen_fade(out);
+        if self.over.is_none() {
+            self.scene.render_over_hud(out);
+        }
         if frame.talking {
             return self.talk.render(out, m);
         }
-        if ctx.settings.show_fps {
-            let (cached, text) = &mut self.fps_text;
-            if *cached != ctx.fps {
-                *cached = ctx.fps;
-                text.clear();
-                let _ = write!(text, "FPS: {}", ctx.fps);
-            }
-            menu::text_outlined(out, text, 10.0, 24.0, 22.0, WHITE, 0.0);
-        }
+        let since = std::mem::replace(&mut self.overlay_at, Instant::now());
+        self.overlay.set(since.elapsed().as_secs_f32(), ctx.fps, ctx.settings);
+        self.overlay.render(out);
         if let Some(progress) = frame.story {
             let (cached, text) = &mut self.story_text;
             if *cached != Some(progress) {
                 *cached = Some(progress);
                 text.clear();
                 let (i, n, total) = progress;
-                let _ = write!(text, "Semana: {i}/{n}  |  Total: {total}");
+                let _ = write!(text, "{}: {i}/{n}  |  Total: {total}", tr("Semana", "Week"));
             }
             menu::text_outlined(out, text, render::VIRTUAL_W - 12.0, 28.0, 22.0, WHITE, 1.0);
         }
         if let Some((title, subtitle)) = frame.banner {
-            render::render_banner(out, title, subtitle);
+            // A pausa do mod traz o próprio escuro.
+            let own = self.scene.pause.as_ref().filter(|_| self.over.is_none());
+            if let Some(p) = own {
+                p.render(out);
+            }
+            render::render_banner(out, title, subtitle, own.is_none());
         }
         if let Some(alpha) = frame.end_fade {
             out.fade(menu::c32(Color::new(0.0, 0.0, 0.0, alpha)));
@@ -1019,8 +1562,8 @@ impl PlayState {
         } else {
             "ok"
         };
-        let [l0, l1, l2, l3, l4, l5, l6] = &mut self.debug_text;
-        for l in [&mut *l0, &mut *l1, &mut *l2, &mut *l3, &mut *l4, &mut *l5, &mut *l6] {
+        let [l0, l1, l2, l3, l4, l5, l6, who @ ..] = &mut self.debug_text;
+        for l in [&mut *l0, &mut *l1, &mut *l2, &mut *l3, &mut *l4, &mut *l5, &mut *l6].into_iter().chain(who.iter_mut()) {
             l.clear();
         }
         let _ = write!(l0, "{} | {}", self.chart.name, self.label);
@@ -1043,8 +1586,9 @@ impl PlayState {
         }
         let _ = write!(
             l5,
-            "stage {} | {} x {} | foco {:?}",
+            "stage {} ({}) | {} x {} | foco {:?}",
             self.scene.stage.name,
+            self.scene.layout_source(),
             self.scene.boyfriend.current_anim(),
             self.scene.opponent.current_anim(),
             self.scene.focus
@@ -1054,6 +1598,25 @@ impl PlayState {
         } else {
             "Enter: pausar | R: reiniciar | F1: debug | Esc: voltar ao Freeplay"
         });
+        let s = &self.scene;
+        let cast = [
+            ("BF", Some(&s.boyfriend), scene::Focus::Player),
+            ("OP", Some(&s.opponent), scene::Focus::Opponent),
+            ("GF", s.girlfriend.as_ref(), scene::Focus::Girlfriend),
+        ];
+        for (l, (tag, c, focus)) in who.iter_mut().zip(cast) {
+            let Some(c) = c else {
+                let _ = write!(l, "{tag} -");
+                continue;
+            };
+            let (off, cam) = (c.data.offset_of(c.current_anim()), s.focus_point(focus));
+            let _ = write!(
+                l,
+                "{tag} {} pos {:.0},{:.0} x{:.2} | {} off {:.0},{:.0} | cam {:.0},{:.0}",
+                c.name, c.pos.x, c.pos.y, c.data.scale, c.current_anim(), off.x, off.y, cam.x, cam.y
+            );
+        }
+        let _ = write!(who[3], "zoom {:.3} (base {:.3}) | câmera {:.0},{:.0}", s.camera.zoom, s.camera.default_zoom, s.camera.pos.x, s.camera.pos.y);
     }
 }
 
@@ -1114,6 +1677,11 @@ mod tests {
         let mid = at(&c, 60_300.0);
         assert!(mid > 2.0 && mid < 2.05, "expoIn: quase tudo no fim ({mid})");
         assert_eq!(at(&chart(""), 90_000.0), 2.0);
+        let psych = Chart::from_json_str(
+            r#"{"song":{"song":"T","bpm":100,"speed":2,"notes":[],"events":[[1000,[["Change Scroll Speed","1.5","2"]]],[5000,[["Change Scroll Speed","",""]]]]}}"#,
+        )
+        .unwrap();
+        assert_eq!((at(&psych, 999.0), at(&psych, 2000.0), at(&psych, 4000.0), at(&psych, 5000.0)), (2.0, 2.5, 3.0, 2.0));
     }
 
     /// 1200 BPM: contagem de 200 ms, notas a cada 50 ms (o relógio de fallback é o tempo real).
@@ -1207,6 +1775,121 @@ mod tests {
         assert_eq!(s.step(0.016, &esc, &c, &mut f), PlayExit::Back);
     }
 
+    /// Morrer, esperar, tentar de novo: a música recomeça como se nada tivesse acontecido. Sem arte nem som, o ciclo é o mesmo.
+    #[test]
+    fn dying_leads_to_the_loop_and_a_retry_starts_clean() {
+        use crate::game_over::{Death, DeathConfig, DeathPhase};
+        let (settings, skin) = (Settings::default(), NoteSkin2D::fallback());
+        let c = ctx(&skin, &settings);
+        let mut s = headless(&settings);
+        let config = DeathConfig { delay: 0.2, camera_offset: [10.0, -40.0], camera_zoom: 0.5, ..Default::default() };
+        s.scene.deaths.push(Death::new("bf", config));
+        let (none, mut f) = (KeyFrame::default(), PlayFrame::default());
+        let die = |s: &mut PlayState, f: &mut PlayFrame| {
+            let start = Instant::now();
+            while s.audio.position_ms() < 50.0 && start.elapsed().as_secs() < 5 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                s.step(0.005, &none, &c, f);
+            }
+            s.gameplay.stats.health = 0.0;
+            s.step(0.005, &none, &c, f);
+        };
+        let phase = |s: &PlayState| s.over.as_ref().map(GameOver::phase);
+        let clean = |s: &PlayState| {
+            let g = &s.scene;
+            assert!(s.over.is_none() && !s.audio.is_paused() && !s.gameplay.stats.is_dead());
+            assert!(s.audio.position_ms() < 0.0, "volta para a contagem");
+            assert_eq!((s.gameplay.stats.misses, s.hit_offset, s.ending), (0, (0.0, 0), None));
+            assert_eq!((g.camera.zoom, g.camera.default_zoom, g.camera.hud_zoom), (g.stage.data.default_zoom, g.stage.data.default_zoom, 1.0));
+            assert!(!g.boyfriend.current_anim().contains("eath"));
+        };
+        for round in 0..2 {
+            die(&mut s, &mut f);
+            assert_eq!(phase(&s), Some(DeathPhase::Wait), "morte {round}: a cena espera parada");
+            assert!(s.audio.is_paused() && f.banner.is_none());
+            let (target, zoom) = s.over.as_ref().unwrap().view_of();
+            assert_eq!(target, s.scene.boyfriend.midpoint() + macroquad::prelude::vec2(10.0, -40.0));
+            assert_eq!(zoom, s.scene.stage.data.default_zoom * 0.5);
+            // R durante a espera não atropela a morte.
+            s.step(0.1, &KeyFrame { restart: true, ..Default::default() }, &c, &mut f);
+            assert!(phase(&s) == Some(DeathPhase::Wait) && !f.restarted);
+            s.step(0.15, &none, &c, &mut f);
+            assert_eq!(phase(&s), Some(DeathPhase::First));
+            s.step(1.0, &none, &c, &mut f);
+            assert_eq!(phase(&s), Some(DeathPhase::Loop));
+            // Sem arte: o aviso de texto por cima da cena.
+            let mut out = RenderList::default();
+            out.begin(crate::gfx::LOGICAL_HD);
+            assert_eq!(f.banner.map(|b| b.0), Some("Game Over"));
+            assert!(!s.over.as_ref().unwrap().render(&mut out, &s.scene) && out.is_empty());
+            for _ in 0..50 {
+                s.step(0.1, &none, &c, &mut f);
+            }
+            assert!(phase(&s) == Some(DeathPhase::Loop) && !f.restarted, "espera o jogador o quanto for");
+            s.step(0.016, &KeyFrame { pause: true, ..Default::default() }, &c, &mut f);
+            assert!(phase(&s) == Some(DeathPhase::Confirm) && !f.restarted);
+            if round == 0 {
+                // Escurece sozinho e recomeça.
+                s.step(1.6, &none, &c, &mut f);
+                assert!(f.end_fade.is_some_and(|a| a > 0.3 && a < 0.7), "{:?}", f.end_fade);
+                s.step(1.2, &none, &c, &mut f);
+            } else {
+                // Apertar de novo não espera.
+                s.step(0.016, &KeyFrame { restart: true, pause: true, ..Default::default() }, &c, &mut f);
+            }
+            assert!(f.restarted && f.end_fade.is_none() && f.banner.is_none());
+            clean(&s);
+        }
+        // Esc sai na hora, em qualquer fase.
+        die(&mut s, &mut f);
+        let esc = KeyFrame { back: true, restart: true, ..Default::default() };
+        assert_eq!(s.step(0.016, &esc, &c, &mut f), PlayExit::Back);
+        assert!(!f.restarted);
+    }
+
+    /// Morrer com a tela escurecendo: nem o fade nem o que ele ia fazer passam para a tentativa seguinte ou para outra partida.
+    #[test]
+    fn dying_during_a_fade_leaves_nothing_behind() {
+        use crate::character::{Character, CharacterData};
+        let (settings, skin) = (Settings::default(), NoteSkin2D::fallback());
+        let c = ctx(&skin, &settings);
+        let start = || {
+            let mut s = headless(&settings);
+            let ch = |n: &str, p: bool| Character::placeholder(n, CharacterData::generic(n), p);
+            let mut setup = crate::stage_setup::tests::changing();
+            // A música do teste é curta: a transformação cai no começo dela.
+            setup.cues.iter_mut().for_each(|q| q.at_ms -= 7000.0);
+            s.scene = PlayScene::assemble(crate::stage::Stage::of_setup(setup, 6), ch("bf", true), ch("gf", false), ch("gelado", false));
+            s
+        };
+        let dark = |s: &PlayState| {
+            let mut out = RenderList::default();
+            s.scene.render_screen_fade(&mut out);
+            !out.is_empty()
+        };
+        let (mut s, none, mut f) = (start(), KeyFrame::default(), PlayFrame::default());
+        let y = s.scene.opponent.pos.y;
+        let t = Instant::now();
+        while s.audio.position_ms() < 60.0 && t.elapsed().as_secs() < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            s.step(0.005, &none, &c, &mut f);
+        }
+        assert!(dark(&s));
+        s.gameplay.stats.health = 0.0;
+        s.step(0.005, &none, &c, &mut f);
+        // O Game Over dura mais que o fade: a música parada segura a função dele.
+        for _ in 0..30 {
+            s.step(0.1, &none, &c, &mut f);
+        }
+        assert!(s.over.is_some() && s.scene.opponent.pos.y == y);
+        s.step(0.016, &KeyFrame { restart: true, ..Default::default() }, &c, &mut f);
+        s.step(0.0, &KeyFrame { restart: true, ..Default::default() }, &c, &mut f);
+        assert!(f.restarted && !dark(&s) && s.scene.opponent.pos.y == y);
+        // Sair larga a partida inteira; a próxima começa clara.
+        assert_eq!(s.step(0.016, &KeyFrame { back: true, ..Default::default() }, &c, &mut f), PlayExit::Back);
+        assert!(!dark(&start()));
+    }
+
     #[test]
     fn misses_reach_the_scene_and_story_line() {
         let (settings, skin) = (Settings::default(), NoteSkin2D::fallback());
@@ -1234,5 +1917,166 @@ mod tests {
         assert_eq!(p.title, "Rápida");
         assert_eq!(p.character_id, "bf");
         assert_eq!(s.song_id(), "rápida");
+    }
+
+    /// Partida sem arquivos com uma janela de esquiva de 60 a 260 ms que tira 0,5 de vida e outra que mata.
+    fn dodging(kill: bool) -> PlayState {
+        use crate::stage_setup::{Moves, StageSetup, Window};
+        let chart = Chart::from_json_str(r#"{"song":{"song":"T","bpm":1200,"notes":[{"sectionNotes":[[60000,0,0]],"mustHitSection":true}]}}"#).unwrap();
+        let mut scene = PlayScene::placeholder(&chart);
+        let hit = if kill { Effect::Kill } else { Effect::Health(-0.5) };
+        let window = Window { open_ms: 60.0, close_ms: 260.0, fail: vec![Timed { ms: 260.0, effect: hit }], ..Default::default() };
+        let setup = StageSetup { zoom: 1.0, moves: Some(Moves { windows: vec![window], strike: None }), ..Default::default() };
+        scene.stage.data.setup = Some(Box::new(setup));
+        let audio = SongAudio::silent(60_000.0);
+        PlayState::from_parts(SongSource { chart, audio_dir: PathBuf::new(), label: String::new() }, None, &Settings::default(), scene, audio)
+    }
+
+    /// Joga até `ms` da música apertando a esquiva quando `press` manda.
+    fn until(p: &mut PlayState, ms: f64, press: impl Fn(f64) -> bool) -> PlayFrame {
+        let (settings, skin, mut out) = (Settings::default(), NoteSkin2D::default(), PlayFrame::default());
+        let ctx = PlayCtx { skin: &skin, settings: &settings, story: None, fps: 60, show_debug: false };
+        for _ in 0..4000 {
+            let mut key = KeyFrame::default();
+            if press(out.song_ms) {
+                key.taps.add(settings.dodge_key);
+            }
+            p.step(0.004, &key, &ctx, &mut out);
+            if out.song_ms >= ms || p.over.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+        out
+    }
+
+    #[test]
+    fn dodging_decides_the_health_and_a_retry_starts_clean() {
+        let mut p = dodging(false);
+        let full = p.gameplay.stats.health;
+        until(&mut p, 320.0, |ms| ms > 80.0);
+        assert_eq!(p.gameplay.stats.health, full);
+        p.restart(&Settings::default());
+        assert_eq!(p.mechanics, Mechanics::default());
+        until(&mut p, 320.0, |_| false);
+        assert_eq!(p.gameplay.stats.health, full - 0.5);
+        // Morrer de uma esquiva perdida abre a tela de derrota; o retry volta com a vida e a janela inteiras.
+        let mut p = dodging(true);
+        until(&mut p, 600.0, |_| false);
+        assert!(p.death_phase().is_some() && p.audio.is_paused());
+        p.restart(&Settings::default());
+        assert!(p.death_phase().is_none() && !p.video.is_playing() && !p.talk.is_playing());
+        assert_eq!((p.gameplay.stats.health, &p.mechanics), (full, &Mechanics::default()));
+    }
+
+    /// Partida com três notas `Bullet` que ninguém toca, e as regras de `file`.
+    fn bullets(song: &str, file: &str, settings: &Settings) -> PlayState {
+        let notes: Vec<String> = (0..3).map(|i| format!(r#"[{},{i},0,"Bullet"]"#, 20 + i * 10)).collect();
+        let chart = Chart::from_json_str(&format!(r#"{{"song":{{"song":"T","bpm":1200,{song}"notes":[{{"mustHitSection":true,"sectionNotes":[{},[60000,0,0]]}}]}}}}"#, notes.join(","))).unwrap();
+        let mut scene = PlayScene::placeholder(&chart);
+        let file = crate::note_kinds::KindsFile::parse(file).unwrap();
+        scene.notes = crate::note_kinds::NoteBook::load(&mut NoImages, &chart, &file, &[], &|_, _| None);
+        let mut src = SongSource { chart, audio_dir: PathBuf::new(), label: String::new() };
+        set_modifiers(&mut src, settings);
+        PlayState::from_parts(src, None, settings, scene, SongAudio::silent(60_000.0))
+    }
+
+    struct NoImages;
+    impl TextureStore for NoImages {
+        fn load_image(&mut self, _: &Path, _: crate::gfx::Filter) -> Result<crate::gfx::Tex, crate::gfx::GfxError> {
+            Err(crate::gfx::GfxError::Size { w: 0, h: 0, reason: "sem imagens" })
+        }
+        fn upload_rgba(&mut self, w: u32, h: u32, _: &[u8], _: crate::gfx::Filter) -> Result<crate::gfx::Tex, crate::gfx::GfxError> {
+            Err(crate::gfx::GfxError::Size { w, h, reason: "sem imagens" })
+        }
+        fn release(&mut self, _: crate::gfx::TexId) {}
+    }
+
+    #[test]
+    fn ammo_replaces_the_extra_damage_and_kills_after_the_last_round() {
+        const FILE: &str = r#"{"kinds":{"Bullet":{"miss":{"health":0.6},"ammo":{"limit":3}}}}"#;
+        const NO_LIMIT: &str = r#"{"kinds":{"Bullet":{"miss":{"health":0.1}}}}"#;
+        let common = Settings::default();
+        let left = |p: &PlayState| p.ammo.rounds().iter().map(|r| (r.left, r.limit)).collect::<Vec<_>>();
+        let per_miss = crate::rhythm::MISS_HEALTH;
+        // Três balas: três perdas só custam o erro comum.
+        let mut p = bullets("", FILE, &common);
+        assert_eq!((left(&p), p.ammo_text.as_str()), (vec![(3, 3)], "MUNICAO 3/3"));
+        until(&mut p, 400.0, |_| false);
+        assert_eq!((left(&p), p.death_phase()), (vec![(0, 3)], None));
+        assert!((p.gameplay.stats.health - (1.0 - 3.0 * per_miss)).abs() < 1e-5, "{}", p.gameplay.stats.health);
+        p.restart(&common);
+        assert_eq!((left(&p), p.ammo_text.as_str()), (vec![(3, 3)], "MUNICAO 3/3"), "o retry recarrega");
+        // O limite do chart vale mais que o do mod: a terceira perda passa dele.
+        let mut p = bullets(r#""ammo":{"Bullet":2},"#, FILE, &common);
+        until(&mut p, 400.0, |_| false);
+        assert!(p.death_phase().is_some());
+        // Sem limite em lugar nenhum, a regra antiga.
+        let mut p = bullets("", NO_LIMIT, &common);
+        until(&mut p, 400.0, |_| false);
+        assert!(p.ammo.rounds().is_empty() && p.ammo_text.is_empty() && p.death_phase().is_none());
+        assert!((p.gameplay.stats.health - (1.0 - 3.0 * (per_miss + 0.1))).abs() < 1e-5, "{}", p.gameplay.stats.health);
+        // Notas especiais desligadas: a munição não existe.
+        let mut off = Settings::default();
+        off.modifiers.special_notes = false;
+        assert!(bullets("", FILE, &off).ammo.rounds().is_empty());
+    }
+
+    /// O vídeo de derrota que fecha o jogo só avisa quem tem a janela; sem uma, a partida cai no Game Over comum.
+    #[test]
+    fn a_defeat_video_asks_to_close_only_when_the_script_says_so_and_it_was_watched() {
+        use crate::game_over::{Death, DeathConfig, DeathPhase};
+        let settings = Settings::default();
+        for (quits, skipped, want) in [(true, false, true), (true, true, false), (false, false, false)] {
+            let mut s = headless(&settings);
+            s.scene.deaths.push(Death::new("bf", DeathConfig { camera_zoom: 1.0, quits, ..Default::default() }));
+            s.defeat_video_over(false);
+            assert!(!s.wants_quit(), "ninguém morreu");
+            s.over = Some(GameOver::start(&mut s.scene, &s.audio));
+            s.defeat_video_over(skipped);
+            assert_eq!(s.wants_quit(), want, "{quits} {skipped}");
+            s.over.as_mut().unwrap().front_ended(false, &mut s.scene);
+            assert_eq!(s.death_phase(), Some(DeathPhase::Loop), "o Game Over comum continua lá");
+            s.restart(&settings);
+            assert!(!s.wants_quit() && s.death_phase().is_none());
+        }
+    }
+
+    /// Tiros, dano e carta acabam com a partida: tentar de novo começa do zero.
+    #[test]
+    fn a_retry_clears_what_the_encounter_left() {
+        let (settings, skin) = (Settings::default(), NoteSkin2D::fallback());
+        let c = ctx(&skin, &settings);
+        let mut s = headless(&settings);
+        s.scene.encounter = crate::encounter::tests::build(r#"{"guns":[{"startSteps":[0.2],"everyMs":60,"shot":{"image":"tiro","clips":[{"prefix":"a","fps":2}],"at":[[0,0]],"hitMs":50,"harm":{"health":0.1}}}]}"#);
+        assert!(s.scene.encounter.is_some());
+        let clean = format!("{:?}", s.scene.encounter.as_ref().unwrap().state());
+        let mut f = PlayFrame::default();
+        for _ in 0..2 {
+            // Só atira em quem já pontuou.
+            s.gameplay.stats.score = 1;
+            let start = Instant::now();
+            while s.gameplay.stats.health > 0.85 && start.elapsed().as_secs() < 5 {
+                std::thread::sleep(std::time::Duration::from_millis(4));
+                s.step(0.004, &KeyFrame::default(), &c, &mut f);
+            }
+            assert!(s.gameplay.stats.health <= 0.9, "os tiros acertam");
+            let mut out = RenderList::default();
+            out.begin(crate::gfx::LOGICAL_HD);
+            s.render(&mut out, &Wide, &f, &c);
+            s.restart(&settings);
+            assert_eq!(format!("{:?}", s.scene.encounter.as_ref().unwrap().state()), clean);
+            assert!(s.met.is_empty() && s.gameplay.stats.health == 1.0);
+        }
+    }
+}
+
+#[cfg(test)]
+struct Wide;
+
+#[cfg(test)]
+impl TextMetrics for Wide {
+    fn measure(&self, _: crate::gfx::FontId, size: f32, s: &str) -> f32 {
+        s.len() as f32 * size * 0.5
     }
 }

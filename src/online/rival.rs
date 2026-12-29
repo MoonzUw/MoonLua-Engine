@@ -4,7 +4,9 @@
 //! A rede nunca muda o andamento da música: sem resposta, o placar do rival fica marcado como sem sinal e a partida segue.
 
 use super::protocol::{Progress, RivalState, RivalStatus};
+use crate::i18n::t;
 use crate::play::PlayState;
+use crate::settings::tr;
 use std::cmp::Ordering;
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
@@ -186,21 +188,21 @@ impl Match {
 
     fn write(&mut self) {
         let (stale, verdict) = (self.is_stale(), self.verdict());
-        let (t, r, me) = (&mut self.text, &self.rival.progress, &self.me);
-        for s in [&mut t.score, &mut t.detail, &mut t.lead, &mut t.result] {
+        let (x, r, me) = (&mut self.text, &self.rival.progress, &self.me);
+        for s in [&mut x.score, &mut x.detail, &mut x.lead, &mut x.result] {
             s.clear();
         }
-        let _ = write!(t.score, "{} | {:.2}%", r.score, r.accuracy);
+        let _ = write!(x.score, "{} | {:.2}%", r.score, r.accuracy);
         let _ = match self.rival.status {
-            RivalStatus::Left => write!(t.detail, "saiu da partida"),
-            RivalStatus::Done => write!(t.detail, "terminou | erros {}", r.misses),
-            RivalStatus::Playing if self.gone => write!(t.detail, "partida encerrada no servidor"),
-            RivalStatus::Playing if stale => write!(t.detail, "sem sinal"),
-            RivalStatus::Playing => write!(t.detail, "combo {} | erros {}", r.combo, r.misses),
+            RivalStatus::Left => write!(x.detail, "{}", t("saiu da partida")),
+            RivalStatus::Done => write!(x.detail, "{} {}", tr("terminou | erros", "finished | misses"), r.misses),
+            RivalStatus::Playing if self.gone => write!(x.detail, "{}", t("partida encerrada no servidor")),
+            RivalStatus::Playing if stale => write!(x.detail, "{}", t("sem sinal")),
+            RivalStatus::Playing => write!(x.detail, "combo {} | {} {}", r.combo, tr("erros", "misses"), r.misses),
         };
-        let _ = write!(t.lead, "{:+}", me.score - r.score);
-        t.title = title(verdict);
-        write_result(&mut t.result, verdict, me, r, &self.nick);
+        let _ = write!(x.lead, "{:+}", me.score - r.score);
+        x.title = title(verdict);
+        write_result(&mut x.result, verdict, me, r, &self.nick);
     }
 }
 
@@ -217,12 +219,12 @@ pub fn title(v: Verdict) -> &'static str {
 
 /// `voce 12345 x 12000 ana`, com o critério de desempate quando ele decidiu.
 pub fn write_result(out: &mut String, v: Verdict, me: &Progress, rival: &Progress, nick: &str) {
-    let _ = write!(out, "voce {} x {} {nick}", me.score, rival.score);
+    let _ = write!(out, "{} {} x {} {nick}", tr("voce", "you"), me.score, rival.score);
     if matches!(v, Verdict::Win | Verdict::Lose) && me.score == rival.score {
         let _ = if me.accuracy != rival.accuracy {
-            write!(out, " | precisao {:.2}% x {:.2}%", me.accuracy, rival.accuracy)
+            write!(out, " | {} {:.2}% x {:.2}%", tr("precisao", "accuracy"), me.accuracy, rival.accuracy)
         } else {
-            write!(out, " | erros {} x {}", me.misses, rival.misses)
+            write!(out, " | {} {} x {}", tr("erros", "misses"), me.misses, rival.misses)
         };
     }
 }

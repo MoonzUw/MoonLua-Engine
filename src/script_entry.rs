@@ -10,9 +10,10 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::assets;
+use crate::stage_setup::live::Pack;
 
 /// Tamanho máximo aceito para um script (o resto é recusado sem ler).
 pub const MAX_SCRIPT_BYTES: u64 = 1 << 20;
@@ -118,12 +119,84 @@ pub(crate) fn character_script(character: &str) -> Option<String> {
 
 /// Texto do script (`.hxc`/`.hx`) de um cenário (mods ativos e depois a base), para ler as constantes dele ([`crate::stage_look`]).
 pub(crate) fn stage_script(stage: &str) -> Option<String> {
+    read_script(&stage_script_path(stage)?.0)
+}
+
+/// Caminho do script de um cenário e a raiz (mod ou base) em que ele está.
+fn stage_script_path(stage: &str) -> Option<(PathBuf, PathBuf)> {
     if !safe_name(stage) {
         return None;
     }
-    let dirs = ["scripts/stages", "data/stages", "stages"];
-    let path = dirs.iter().find_map(|d| ["hxc", "hx"].iter().find_map(|ext| assets::find_asset(&format!("{d}/{stage}.{ext}"))))?;
-    read_script(&path)
+    ["scripts/stages", "data/stages", "stages"].iter().find_map(|d| {
+        let path = ["hxc", "hx"].iter().find_map(|ext| assets::find_asset(&format!("{d}/{stage}.{ext}")))?;
+        let root = path.ancestors().nth(1 + d.split('/').count())?.to_path_buf();
+        Some((path, root))
+    })
+}
+
+/// Raiz do mod dono do cenário `stage` (o que tem o script dele).
+pub fn stage_mod(stage: &str) -> Option<PathBuf> {
+    stage_script_path(stage).map(|p| p.1)
+}
+
+/// `.hxc` soltos na raiz de um mod e em `scripts/modules/`.
+fn module_files(root: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = [root.to_path_buf(), root.join("scripts/modules")]
+        .iter()
+        .filter_map(|d| std::fs::read_dir(d).ok())
+        .flat_map(|d| d.flatten().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "hxc"))
+        .collect();
+    files.sort();
+    files
+}
+
+/// Textos dos módulos com `mark` do mod dono do cenário e do dono do personagem.
+pub(crate) fn mod_modules(stage: &str, character: &str, mark: &str) -> Vec<String> {
+    let own = safe_name(character).then(|| assets::find_asset(&format!("scripts/characters/{character}.hxc"))).flatten();
+    let own = own.and_then(|p| p.ancestors().nth(3).map(Path::to_path_buf));
+    let mut roots: Vec<PathBuf> = stage_script_path(stage).map(|p| p.1).into_iter().chain(own).collect();
+    roots.dedup();
+    let texts = roots.iter().flat_map(|r| module_files(r)).filter_map(|p| read_script(&p));
+    texts.filter(|t| t.contains("Module") && t.contains(mark)).collect()
+}
+
+/// Módulos com `mark` de cada mod ativo, na ordem de prioridade.
+pub(crate) fn modules_by_mod(mark: &str) -> Vec<Vec<String>> {
+    let texts = |root: &Path| module_files(root).into_iter().filter_map(|p| read_script(&p)).filter(|t| t.contains("Module") && t.contains(mark)).collect::<Vec<_>>();
+    assets::mods().roots().iter().map(|r| texts(r)).filter(|t| !t.is_empty()).collect()
+}
+
+/// Módulos (`extends ...Module`) do mod dono do cenário que escrevem o ponto da câmera dos personagens: `(nome, texto)`. Eles
+/// ficam na raiz do mod ou em `scripts/modules/`.
+pub(crate) fn camera_modules(stage: &str) -> Vec<(String, String)> {
+    let Some((_, root)) = stage_script_path(stage) else { return Vec::new() };
+    let files = module_files(&root);
+    let module = |t: &String| t.contains("Module") && t.contains(".cameraFocusPoint.x = ");
+    files
+        .iter()
+        .filter_map(|p| Some((p.file_stem()?.to_str()?.to_owned(), read_script(p).filter(module)?)))
+        .map(|(file, t)| {
+            // O nome com que ele se registra (`super('X')`) ou, sem um, o do arquivo.
+            let name = t.split_once("super(").and_then(|(_, r)| quoted(r.trim_start())).map(|q| q.0.to_owned());
+            (name.unwrap_or(file), t)
+        })
+        .collect()
+}
+
+/// Todos os `.hxc` soltos do mod dono do cenário, `(nome, texto)`: as telas (`class X extends MusicBeat...`) pelo nome da
+/// classe, os módulos pelo nome com que se registram.
+pub(crate) fn loose_scripts(stage: &str) -> Vec<(String, String)> {
+    let Some((_, root)) = stage_script_path(stage) else { return Vec::new() };
+    let texts = module_files(&root).into_iter().filter_map(|p| read_script(&p));
+    texts
+        .filter_map(|t| {
+            let head = t.lines().find_map(|l| l.trim_start().strip_prefix("class "))?.to_owned();
+            let class = head.split_whitespace().next()?.to_owned();
+            let module = head.contains("Module").then(|| t.split_once("super(").and_then(|(_, r)| quoted(r.trim_start())).map(|q| q.0.to_owned())).flatten();
+            Some((module.unwrap_or(class), t))
+        })
+        .collect()
 }
 
 /// Texto do script (`.hxc`) de uma música: `<id>.hxc` ou, com outro nome de arquivo, o que se registra com `super('<id>')`.
@@ -172,6 +245,196 @@ fn scripts_in(dir: &str) -> Vec<PathBuf> {
         .collect();
     files.sort();
     files
+}
+
+/// Scripts da Codename em `root` que falam da biblioteca nativa `library`, pelo caminho dentro do mod.
+pub(crate) fn callers(root: &Path, library: &str) -> Vec<String> {
+    /// Pastas de scripts são rasas, e um mod não tem milhares deles.
+    const DEEP: usize = 6;
+    const MANY: usize = 2000;
+    let mut out = Vec::new();
+    let mut open = vec![(root.join("data"), 0), (root.join("songs"), 0), (root.join("scripts"), 0), (root.join("source"), 0)];
+    let mut seen = 0;
+    while let Some((dir, depth)) = open.pop() {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                if depth < DEEP {
+                    open.push((p, depth + 1));
+                }
+                continue;
+            }
+            let script = p.extension().is_some_and(|x| ["hx", "hxs", "hsc", "lua"].iter().any(|k| x.eq_ignore_ascii_case(k)));
+            seen += usize::from(script);
+            if script && seen <= MANY && !library.is_empty() && read_script(&p).is_some_and(|t| t.contains("getFunction") && t.contains(library)) {
+                out.push(p.strip_prefix(root).unwrap_or(&p).to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// As bibliotecas nativas que `source` pede: `NdllUtil.getFunction("biblioteca", "função", ...)`.
+fn native_calls(source: &str) -> Vec<(String, String)> {
+    let quoted = |s: &str| s.split(['"', '\'']).skip(1).step_by(2).take(2).map(str::to_owned).collect::<Vec<_>>();
+    source.match_indices("NdllUtil.getFunction(").filter_map(|(i, _)| <[String; 2]>::try_from(quoted(source[i..].lines().next()?)).ok()).map(|[a, b]| (a, b)).collect()
+}
+
+/// A música da Codename percorrida com os scripts do mod dono dela ([`crate::stage_setup::codename`]). `None` = o cenário não é da
+/// Codename.
+///
+/// Na ordem em que ela os carrega: os soltos em `songs/`, os da música, o do cenário, os dos eventos e os dos tipos de nota.
+pub fn codename_scene(chart: &crate::chart::Chart, stage: &str, mechanics: bool, rules: &crate::gimmicks::GimmickFile) -> Option<(crate::stage_setup::codename::Output, Arc<Pack>)> {
+    let info = chart.codename.as_ref()?;
+    let mut data = crate::codename_xml::find_stage(stage)?;
+    if let Some(s) = info.spots {
+        data.reseat(s);
+    }
+    let song_dir = assets::find_song_dir(&assets::songs_dir(), &info.folder);
+    let root = assets::owner_of(&song_dir).and_then(|i| Some(crate::mods::content_root(&assets::mod_owners().get(i)?.dir)));
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut folder = |dir: PathBuf| {
+        let mut found: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "hx")).collect();
+        found.sort();
+        files.extend(found);
+    };
+    if let Some(r) = &root {
+        folder(r.join("songs"));
+        folder(song_dir.join("scripts"));
+    }
+    let named = |dir: &str, name: &str| safe_name(name).then(|| assets::find_asset(&format!("{dir}/{name}.hx"))).flatten();
+    files.extend(named("data/stages", stage));
+    let mut names: Vec<&str> = Vec::new();
+    for e in &chart.events {
+        let name = e.value.get("psych").and_then(|v| v.as_str()).unwrap_or(&e.kind);
+        // As trocas de personagem são da cena.
+        if name != crate::scene::CHANGE_CHARACTER && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    files.extend(names.iter().filter_map(|n| named("data/events", n)));
+    let kinds: std::collections::BTreeSet<&str> = chart.notes.iter().filter_map(|n| n.kind.as_deref()).collect();
+    files.extend(kinds.into_iter().filter_map(|k| named("data/notes", k)));
+    let label = |p: &Path| root.as_ref().and_then(|r| p.strip_prefix(r).ok()).unwrap_or(p).to_string_lossy().replace('\\', "/").trim_end_matches(".hx").to_owned();
+    files.iter().for_each(|p| log_once(p, || format!("[hx] {}: acompanhado na carga", p.display())));
+    let scripts: Vec<(String, String)> = files.iter().filter_map(|p| {
+        let name = label(p);
+        let fixes = rules.fixes.get(&name).into_iter().flatten();
+        let text = fixes.fold(read_script(p)?, |t, [from, to]| if from.is_empty() { t } else { t.replace(from, to) });
+        Some((name, text))
+    }).collect();
+    let global = root.as_ref().and_then(|r| read_script(&r.join("data/global.hx")));
+    // `API_VERSION` do `modpack.ini`: sem ele, o mod é antigo.
+    let ini = root.as_ref().and_then(|r| read_script(&r.join("data/config/modpack.ini"))).unwrap_or_default();
+    let api = ini.lines().find_map(|l| l.trim().strip_prefix("API_VERSION")?.trim_start_matches(['=', ' ']).trim().parse::<u32>().ok());
+    let crowd = api.is_none_or(|v| v < 4);
+    for (library, function) in global.iter().flat_map(|g| native_calls(g)) {
+        let of = root.as_ref().and_then(|r| r.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        crate::song::warn_once(format!("[mods] WARN mod=\"{of}\" biblioteca nativa=\"{library}\" função=\"{function}\" onde=\"data/global.hx\" motivo=\"código de máquina de terceiros não é executado\" ação=\"a música segue sem ela\""));
+    }
+    let screens = root.as_ref().map(|r| own_states(r)).unwrap_or_default();
+    let own = root.as_ref().is_some_and(|r| crate::mod_hub::exists(r));
+    if let (false, Some(of)) = (screens.is_empty(), root.as_ref().and_then(|r| r.file_name())) {
+        crate::song::warn_once(format!("[mods] mod=\"{}\" telas próprias=\"{}\" onde=\"data/states\" motivo=\"são estados inteiros da Codename e não são executados\" ação=\"{}\"", of.to_string_lossy(), screens.join(", "), if own { "semanas, loja, músicas e fichas em Mods, tecla M" } else { "valem os menus da engine; as músicas estão no Freeplay" }));
+    }
+    let song = rules.song(&info.folder);
+    let (keys, own) = scripts_by_keys(&chart.name, &scripts, rules, song);
+    let started = std::time::Instant::now();
+    let pack = Pack {
+        chart: chart.clone(),
+        stage_name: stage.to_owned(),
+        stage: data,
+        scripts,
+        global,
+        library: |path| path.split('/').all(safe_name).then(|| assets::find_asset(&format!("{path}.hx"))).flatten().and_then(|p| read_script(&p)),
+        shader: |name| safe_name(name).then(|| assets::find_asset(&format!("shaders/{name}.frag"))).flatten().and_then(|p| read_script(&p)),
+        character: crate::character::CharacterData::find_json,
+        mechanics,
+        crowd,
+        replaced: rules.replaces.clone(),
+        hud: rules.hud.clone(),
+        still: rules.still.clone(),
+        statics: info.statics.clone(),
+        keys,
+        own,
+    };
+    // Avaliar é recursivo: pilha de sobra, e um script estragado não derruba o jogo.
+    let follow = |frames: bool| {
+        let run = || crate::stage_setup::codename::run(&pack.input(frames), &crate::stage_setup::disk_art());
+        std::thread::scope(|s| std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(s, run).ok()?.join().ok()?)
+    };
+    let mut out = follow(true);
+    if out.is_none() {
+        out = follow(false);
+        if out.is_some() {
+            crate::song::warn_once(format!("[codename] WARN música=\"{}\" hook=\"update/postUpdate\" motivo=\"um script caiu num quadro\" ação=\"a música é acompanhada sem eles\"", chart.name));
+        }
+    }
+    if out.is_none() {
+        crate::song::warn_once(format!("[codename] WARN música=\"{}\": os scripts não puderam ser acompanhados; vale só o XML do cenário", chart.name));
+    } else if crate::gfx::stream::debug_on() {
+        eprintln!("[codename] {}: scripts acompanhados em {:.0} ms", chart.name, started.elapsed().as_secs_f64() * 1000.0);
+    }
+    if let Some(o) = &mut out {
+        o.over = own_screen(&pack, "GameOverSubstate", true);
+        o.pause = own_screen(&pack, "PauseSubState", false).map(|s| s.0);
+    }
+    out.map(|o| (o, Arc::new(pack)))
+}
+
+/// A tela que algum script troca com `<classe>.script = "caminho"`, percorrida até ficar parada.
+fn own_screen(pack: &Pack, class: &str, accepts: bool) -> Option<(crate::stage_setup::DefeatScreen, Option<String>)> {
+    let path = pack.scripts.iter().find_map(|(_, t)| {
+        let (_, rest) = t.split_once(&format!("{class}.script"))?;
+        let line = rest.lines().next()?;
+        Some(line.split(['"', '\'']).nth(1)?.trim_end_matches(".hx").to_owned())
+    })?;
+    let text = (pack.library)(&path)?;
+    let run = || crate::stage_setup::codename::screen(&pack.input(true), &path, &text, accepts, &crate::stage_setup::disk_art());
+    let screen = std::thread::scope(|s| std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(s, run).ok()?.join().ok()?);
+    if screen.is_none() {
+        crate::song::warn_once(format!("[codename] WARN música=\"{}\" tela=\"{path}\" motivo=\"não sobrou nada para mostrar\" ação=\"a tela comum\"", pack.chart.name));
+    }
+    screen
+}
+
+/// Os `ModState` do mod, pelo nome.
+fn own_states(root: &Path) -> Vec<String> {
+    let mut all: Vec<String> = std::fs::read_dir(root.join("data/states")).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "hx")).filter_map(|p| Some(p.file_stem()?.to_string_lossy().into_owned())).collect();
+    all.sort();
+    all
+}
+
+/// Scripts que perguntam teclas, com o que cada um recebe, e os ganchos deles que dependem delas.
+///
+/// O que uma mecânica da engine já faz não conta: as funções de `replaces` e, com a de escrever palavras, a função que lê a letra
+/// digitada. Só uma tecla que não se conhece é um `WARN`, uma vez por script.
+#[allow(clippy::type_complexity)]
+fn scripts_by_keys(title: &str, scripts: &[(String, String)], rules: &crate::gimmicks::GimmickFile, song: Option<&crate::gimmicks::SongRules>) -> (Vec<(String, crate::script_keys::Keys)>, Vec<(String, &'static str)>) {
+    use crate::script_keys::{hooks_of_keys, Asked, Keys};
+    let types = song.is_some_and(|s| s.typing.is_some());
+    let covered = |name: &str, body: &str| rules.replaces.contains(name) || types && body.contains("firstJustPressed");
+    let (mut keys, mut own) = (Vec::new(), Vec::new());
+    for (path, text) in scripts.iter().filter(|(p, _)| !rules.replaces.contains(p)) {
+        let asked = Asked::of(text, &covered);
+        if !asked.unknown.is_empty() {
+            let names: Vec<&str> = asked.unknown.iter().map(String::as_str).collect();
+            crate::song::warn_once(format!("[codename] WARN música=\"{title}\" script=\"{path}\" teclas=\"{}\" motivo=\"nome desconhecido\" ação=\"nunca apertadas\"", names.join(", ")));
+        }
+        let given = asked.keys.only(Keys::shared());
+        if given.is_empty() {
+            continue;
+        }
+        let kept = asked.keys.only(Keys::engine());
+        let names = |k: Keys| k.names().collect::<Vec<_>>().join(", ");
+        let rest = if kept.is_empty() { String::new() } else { format!(" da_engine=\"{}\"", names(kept)) };
+        let given_names = if given == Keys::shared() { "todas".to_owned() } else { names(given) };
+        crate::song::warn_once(format!("[codename] música=\"{title}\" script=\"{path}\" teclas=\"{given_names}\"{rest} ação=repassadas"));
+        own.extend(hooks_of_keys(text).into_iter().map(|h| (path.clone(), h)));
+        keys.push((path.clone(), given));
+    }
+    (keys, own)
 }
 
 fn read_script(path: &Path) -> Option<String> {
@@ -300,5 +563,11 @@ mod tests {
             assert!(stage_scripts(n).is_empty());
         }
         assert!(safe_name("phillyTrain"));
+    }
+
+    #[test]
+    fn native_functions_are_read_from_the_call() {
+        let src = "static var a = NdllUtil.getFunction('lib', \"fn_a\", 4);\nNdllUtil.getFunction(nome, outro);\nNdllUtil.getFunction(\"b\", \"c\")(1);";
+        assert_eq!(native_calls(src), [("lib".to_owned(), "fn_a".to_owned()), ("b".to_owned(), "c".to_owned())]);
     }
 }

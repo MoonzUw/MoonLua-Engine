@@ -86,6 +86,7 @@ fn gameplay_hud_zero_alloc_per_frame_after_warmup() {
         player: HealthIcon2D::placeholder("bf", Color::new(0.2, 0.7, 0.8, 1.0)),
         opponent: HealthIcon2D::placeholder("dad", Color::new(0.7, 0.4, 0.8, 1.0)),
     };
+    let notes = moonlua_engine::note_kinds::NoteBook::default();
     let mut fx = PlayfieldFx::default();
     let mut out = RenderList::default();
     let mut input = LaneInput::default();
@@ -110,15 +111,17 @@ fn gameplay_hud_zero_alloc_per_frame_after_warmup() {
             speed: 1.1,
             input,
             skin: &skin,
+            notes: &notes,
+            look: Default::default(), bar_frame: None, theme: None,
             icons: Some(&icons),
             crochet_ms: 600.0,
             hud_zoom: 1.0 + (i % 8) as f32 * 0.005,
             hud_angle: 0.0,
-            debug: None,
+            debug: None, over_notes: None,
         };
         render_gameplay_hud(out, &Mono, &f, fx);
         if i % 100 == 50 {
-            render_banner(out, "Pausado", "Enter para continuar | Esc para voltar");
+            render_banner(out, "Pausado", "Enter para continuar | Esc para voltar", true);
         }
     };
 

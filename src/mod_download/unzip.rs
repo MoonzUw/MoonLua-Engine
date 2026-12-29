@@ -143,8 +143,16 @@ fn zip64_sizes(mut extra: &[u8], e: &mut Entry) -> Result<()> {
 
 /// Extrai `zip` em `dest` (pasta nova e vazia). `progress(feito, total)` em bytes descomprimidos.
 pub fn extract(zip: &Path, dest: &Path, cancel: &Cancel, progress: &mut dyn FnMut(u64, u64)) -> Result<()> {
+    extract_some(zip, dest, &|_| true, cancel, progress).map(|_| ())
+}
+
+/// Como [`extract`], só com os arquivos que `keep` aceita: os outros nem chegam ao disco. Devolve quantos ficaram de fora.
+pub fn extract_some(zip: &Path, dest: &Path, keep: &dyn Fn(&Path) -> bool, cancel: &Cancel, progress: &mut dyn FnMut(u64, u64)) -> Result<usize> {
     let mut f = File::open(zip)?;
-    let entries = read_entries(&mut f)?;
+    let mut entries = read_entries(&mut f)?;
+    let before = entries.len();
+    entries.retain(|e| e.dir || keep(&e.path));
+    let left_out = before - entries.len();
     let total = entries.iter().fold(0u64, |t, e| t.saturating_add(e.size));
     if total > MAX_TOTAL {
         return Err(DlError::TooBig);
@@ -199,7 +207,7 @@ pub fn extract(zip: &Path, dest: &Path, cancel: &Cancel, progress: &mut dyn FnMu
             return Err(DlError::BadZip("arquivo corrompido (CRC)"));
         }
     }
-    Ok(())
+    Ok(left_out)
 }
 
 struct Crc(u32);

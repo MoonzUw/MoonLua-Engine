@@ -45,6 +45,7 @@
 //! macroquad (`gfx::mq::with_global`).
 
 use crate::note_anims::NoteAnim;
+use crate::stage_setup::Voice;
 use crate::animate::{Affine, AnimateSprite2D};
 use crate::assets;
 use crate::chart::Direction;
@@ -191,6 +192,12 @@ pub struct CharacterData {
     /// Ícone de vida em pixel art (`healthIcon.isPixel` do v0.8).
     #[serde(skip)]
     pub icon_pixel: bool,
+    /// Bloco `death` do v0.8: câmera e espera do Game Over.
+    #[serde(skip)]
+    pub death: crate::game_over::DeathJson,
+    /// Veio de um XML da Codename ([`crate::codename_xml`]).
+    #[serde(skip)]
+    pub codename: Option<crate::codename_xml::CneCharacter>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -209,11 +216,11 @@ struct VSliceCharacter {
     asset_path: String,
     #[serde(default)]
     flip_x: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_offset")]
     offsets: [f32; 2],
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_offset")]
     camera_offsets: [f32; 2],
-    #[serde(default = "one")]
+    #[serde(default = "one", deserialize_with = "de_scale")]
     scale: f32,
     #[serde(default)]
     sing_time: Option<f32>,
@@ -228,6 +235,8 @@ struct VSliceCharacter {
     health_icon: Option<VSliceIcon>,
     #[serde(default)]
     is_pixel: bool,
+    #[serde(default)]
+    death: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -243,7 +252,7 @@ struct VSliceIcon {
 struct VSliceAnim {
     name: String,
     prefix: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_offset")]
     offsets: [f32; 2],
     #[serde(default)]
     looped: bool,
@@ -254,6 +263,18 @@ struct VSliceAnim {
     /// Animação em outra folha (morte, gestos de um mod...).
     #[serde(default)]
     asset_path: Option<String>,
+}
+
+/// `[x, y]`. `null`, texto, lista curta ou número inválido = zero: um offset estragado não derruba o personagem.
+fn de_offset<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[f32; 2], D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok([0, 1].map(|i| v.get(i).and_then(serde_json::Value::as_f64).map_or(0.0, |n| n as f32)).map(|n| if n.is_finite() { n } else { 0.0 }))
+}
+
+/// Escala: `null`, zero, negativa ou inválida = 1.
+fn de_scale<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(v.as_f64().map(|n| n as f32).filter(|n| n.is_finite() && *n > 0.0).unwrap_or(1.0))
 }
 
 /// `name` e as versões mais genéricas dele, cortando um `-sufixo` por vez:
@@ -267,9 +288,16 @@ pub fn strip_library(path: &str) -> &str {
     path.split_once(':').map_or(path, |(_, p)| p)
 }
 
+/// `vocals_file` do JSON de um personagem da Psych: o dono da voz dele (`Voices-<x>.ogg`), quando não é o próprio nome.
+pub fn vocals_file(id: &str) -> Option<String> {
+    let path = assets::find_asset(&format!("characters/{id}.json"))?;
+    let v: serde_json::Value = crate::json::read(&assets::read_text(&path).ok()?, &path.display()).ok()?;
+    v.get("vocals_file")?.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
 impl CharacterData {
     pub fn from_json_str(text: &str) -> Result<Self, serde_json::Error> {
-        serde_json::from_str(text)
+        crate::json::from_str(text)
     }
 
     fn base(image: &str, icon: &str, bar: [u8; 3], animations: Vec<AnimDef>) -> Self {
@@ -291,12 +319,19 @@ impl CharacterData {
             dance_every: None,
             starting_animation: None,
             icon_pixel: false,
+            death: Default::default(),
+            codename: None,
         }
+    }
+
+    /// Base de um personagem da Codename, sem animações.
+    pub(crate) fn of_codename(image: &str, icon: &str) -> Self {
+        Self::base(image, icon, default_bar(), Vec::new())
     }
 
     /// Lê o JSON do FNF v0.8 (`renderType`/`assetPath`).
     pub fn from_vslice_str(name: &str, text: &str) -> Result<Self, serde_json::Error> {
-        Self::from_vslice_value(name, &serde_json::from_str(text.trim_start_matches('\u{feff}'))?)
+        Self::from_vslice_value(name, &crate::json::from_str(text.trim_start_matches('\u{feff}'))?)
     }
 
     fn from_vslice_value(name: &str, json: &serde_json::Value) -> Result<Self, serde_json::Error> {
@@ -338,6 +373,7 @@ impl CharacterData {
         d.sing_duration = v.sing_time.unwrap_or(8.0) / 1.1;
         d.dance_every = Some(v.dance_every.map_or(1, |e| e.round().max(1.0) as i64));
         d.starting_animation = v.starting_animation;
+        d.death = crate::game_over::DeathJson::parse(v.death.as_ref());
         d.no_antialiasing = v.is_pixel;
         d.icon_pixel = v.health_icon.as_ref().is_some_and(|i| i.is_pixel);
         if let Some(id) = v.health_icon.and_then(|i| i.id).filter(|i| !i.is_empty()) {
@@ -362,7 +398,7 @@ impl CharacterData {
 
     /// Detecta o formato (v0.8 tem `assetPath`).
     pub fn from_any_str(name: &str, text: &str) -> Result<Self, serde_json::Error> {
-        Self::from_any_value(name, &serde_json::from_str(text.trim_start_matches('\u{feff}'))?)
+        Self::from_any_value(name, &crate::json::from_str(text.trim_start_matches('\u{feff}'))?)
     }
 
     fn from_any_value(name: &str, v: &serde_json::Value) -> Result<Self, serde_json::Error> {
@@ -450,8 +486,8 @@ impl CharacterData {
     pub fn find_json(name: &str) -> Option<Self> {
         for rel in [format!("data/characters/{name}.json"), format!("characters/{name}.json")] {
             let Some(path) = assets::find_asset(&rel) else { continue };
-            match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| {
-                let json = serde_json::from_str(t.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
+            match crate::assets::read_text(&path).map_err(|e| e.to_string()).and_then(|t| {
+                let json = crate::json::from_str(t.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
                 merge::merge_json(json, &assets::mods().merge_files(&rel), |v| Self::from_any_value(name, v))
                     .map_err(|e| e.to_string())
             }) {
@@ -459,7 +495,7 @@ impl CharacterData {
                 Err(e) => eprintln!("[character] {}: {e}", path.display()),
             }
         }
-        None
+        crate::codename_xml::find_character(name)
     }
 
     /// JSON dos assets; senão embutido; senão genérico.
@@ -620,6 +656,27 @@ impl CharSprite {
         }
     }
 
+    /// Quadro da animação atual, e pular para um (dá a volta se passar do fim).
+    fn cursor(&self) -> usize {
+        match self {
+            Self::Sparrow(sp) => sp.player.cursor(),
+            Self::Animate(_) => 0,
+            Self::Multi(m) => m.current().map_or(0, Self::cursor),
+        }
+    }
+
+    fn go_to(&mut self, frame: usize) {
+        match self {
+            Self::Sparrow(sp) => sp.player.go_to(frame),
+            Self::Animate(_) => {}
+            Self::Multi(m) => {
+                if let Some((_, sp)) = m.sheets.get_mut(m.active) {
+                    sp.go_to(frame);
+                }
+            }
+        }
+    }
+
     fn is_finished(&self) -> bool {
         match self {
             Self::Sparrow(sp) => sp.player.is_finished(),
@@ -685,6 +742,8 @@ pub struct Character {
     pub sprite: Option<CharSprite>,
     /// Canto superior esquerdo da caixa do personagem no mundo.
     pub pos: Vec2,
+    /// Do canto da caixa ao canto do desenho ([`scale_anchor`](Self::scale_anchor)).
+    anchor: Vec2,
     /// Caixa local (sem escala) usada para posicionar/centralizar.
     bounds: (Vec2, Vec2),
     /// v0.8: caixa local de cada animação (o canto dela fica em `pos`, menos os offsets).
@@ -723,6 +782,10 @@ pub struct Character {
     /// Nomes prontos das danças e poses de canto com sufixo ([`set_suffix`](Self::set_suffix)). `None` = os comuns.
     dance_names: Option<[String; 3]>,
     sing_names: Option<[String; 4]>,
+    /// O que o `playAnimation` do script dele troca ([`crate::stage_setup::Voice`]): agora, e no começo da música.
+    voice: Voice,
+    own_voice: Voice,
+    step: usize,
 }
 
 /// Duração que um boneco de fallback considera uma animação "terminada".
@@ -739,6 +802,7 @@ impl Character {
             data,
             sprite: None,
             pos: Vec2::ZERO,
+            anchor: Vec2::ZERO,
             bounds: (Vec2::ZERO, kind.size()),
             anim_boxes: HashMap::new(),
             draw_box: (Vec2::ZERO, kind.size()),
@@ -763,6 +827,9 @@ impl Character {
             note_anims: Vec::new(),
             dance_names: None,
             sing_names: None,
+            voice: Voice::default(),
+            own_voice: Voice::default(),
+            step: 0,
         };
         c.finish_setup();
         c
@@ -782,6 +849,9 @@ impl Character {
     /// tiver gráfico, o boneco. Em cada nome o mod vence a base, então uma variante do mod nunca perde para o
     /// personagem comum da base. Texturas de uma tentativa descartada são devolvidas.
     pub fn load_with(store: &mut dyn TextureStore, name: &str, is_player: bool) -> Self {
+        if crate::chart::is_nobody(name) && CharacterData::find_json(name).is_none() {
+            return Self::placeholder(name, CharacterData::generic("none"), is_player);
+        }
         let _scope = crate::preload::scope(format!("char:{name}"));
         // JSON do próprio personagem sem o gráfico: o ícone que ele pede continua valendo.
         let mut own_icon = None;
@@ -948,12 +1018,21 @@ impl Character {
         if let Some(mut sp) = sprite {
             // Nome repetido (`_merge/` por cima da base): fica a última definição que carregou, com os offsets dela.
             let mut loaded: Vec<AnimDef> = Vec::with_capacity(c.data.animations.len());
+            let mut lost: Vec<&AnimDef> = Vec::new();
             for a in &c.data.animations {
                 if sp.add(a) {
                     loaded.retain(|b| b.anim != a.anim);
                     loaded.push(a.clone());
                 } else {
-                    eprintln!("[character] {name}: animação `{}` (prefixo `{}`) não encontrada", a.anim, a.name);
+                    lost.push(a);
+                }
+            }
+            // Só faz falta a que ninguém define direito: numa repetida (a esquiva do BF em Despair), vale a que carregou.
+            for a in lost {
+                if loaded.iter().any(|b| b.anim == a.anim) {
+                    eprintln!("[character] {name}: `{}` repetida, a do prefixo `{}` não está na folha: vale a outra", a.anim, a.name);
+                } else {
+                    eprintln!("[character] WARN: {name}: animação `{}` (prefixo `{}`) não encontrada", a.anim, a.name);
                 }
             }
             let names: HashSet<String> = loaded.iter().map(|a| a.anim.clone()).collect();
@@ -974,6 +1053,9 @@ impl Character {
                     }
                 }
                 c.data.animations = loaded;
+                if c.data.codename.is_some_and(|k| k.for_player != is_player) {
+                    c.mirror_offsets(&sp, &first);
+                }
                 c.available = names;
                 c.sprite = Some(sp);
                 c.note_anims = crate::note_anims::of_character(name);
@@ -981,12 +1063,27 @@ impl Character {
                     NoteAnim::Play(anim) => c.available.contains(anim),
                     NoteAnim::Suffix(_) => true,
                 });
+                c.own_voice = crate::stage_setup::voice_named(name, is_player);
+                c.set_voice(None);
                 c.finish_setup();
             } else {
                 sp.release(store);
             }
         }
         c
+    }
+
+    /// Codename: no lado para o qual não foi feito, o personagem é desenhado de trás para a frente. O offset troca de sinal, e o
+    /// quadro passa a encostar pela direita.
+    fn mirror_offsets(&mut self, sp: &CharSprite, first: &str) {
+        let width = |a: &str| {
+            let (min, max) = sp.bounds(a);
+            max.x - min.x
+        };
+        let home = width(first);
+        for a in &mut self.data.animations {
+            a.offsets[0] = -a.offsets[0] + (width(&a.anim) - home) * self.data.scale;
+        }
     }
 
     /// Devolve as texturas ao `store` de onde vieram; o personagem passa a desenhar o boneco
@@ -1004,7 +1101,7 @@ impl Character {
     }
 
     fn finish_setup(&mut self) {
-        self.dance_every = self.data.dance_every.unwrap_or(if self.dances_left_right() { 1 } else { 2 });
+        self.dance_every = self.own_dance_every();
         self.anim.clear();
         self.dance();
     }
@@ -1047,6 +1144,17 @@ impl Character {
 
     /// Toca uma animação se ela existir. Retorna `false` se não existir.
     pub fn play_anim(&mut self, anim: &str, force: bool) -> bool {
+        let voice = std::mem::take(&mut self.voice);
+        // Nome trocado que não existe no personagem não vale: fica o pedido.
+        let played = Some(voice.played(anim)).filter(|p| self.has_anim(p)).unwrap_or(anim);
+        let carried = voice.carries(anim) && self.anim != played;
+        let ok = self.start_anim(played, force, carried);
+        self.voice = voice;
+        ok
+    }
+
+    /// `carried`: a animação nova segue do quadro em que a anterior estava.
+    fn start_anim(&mut self, anim: &str, force: bool, carried: bool) -> bool {
         if !self.has_anim(anim) {
             return false;
         }
@@ -1060,7 +1168,11 @@ impl Character {
         self.anim_time = 0.0;
         self.miss_tint = false;
         if let Some(sp) = self.sprite.as_mut() {
+            let next = sp.cursor() + 1;
             sp.play(anim);
+            if carried {
+                sp.go_to(next);
+            }
         }
         if let Some(n) = self.normal.as_mut() {
             n.play_anim(anim, true);
@@ -1081,6 +1193,17 @@ impl Character {
         self.hold_timer = 0.0;
         let names = self.dance_names.take();
         let name = |i: usize, common: &'static str| names.as_ref().map_or(common, |n| n[i].as_str());
+        // Quem dança pelo próprio script: os passos dele, um por vez.
+        let own = std::mem::take(&mut self.voice.dances);
+        let danced = !own.is_empty() && {
+            self.step = (self.step + 1) % own.len();
+            self.start_anim(&own[self.step], true, false)
+        };
+        self.voice.dances = own;
+        if danced {
+            self.dance_names = names;
+            return self.sway_support();
+        }
         if self.dances_left_right() {
             self.dance_left = !self.dance_left;
             let a = if self.dance_left { name(0, "danceLeft") } else { name(1, "danceRight") };
@@ -1089,34 +1212,68 @@ impl Character {
             self.play_anim(name(2, "idle"), true);
         }
         self.dance_names = names;
+        self.sway_support();
+    }
+
+    fn sway_support(&mut self) {
         let right = !self.dance_left;
         self.supports().for_each(|s| s.dance(right));
     }
 
+    /// O script do personagem (`None` = o de sempre) decide que animação cada pedido toca.
+    pub fn set_voice(&mut self, voice: Option<&Voice>) {
+        self.voice.clone_from(voice.unwrap_or(&self.own_voice));
+    }
+
     fn is_dance_anim(&self) -> bool {
-        matches!(self.anim.as_str(), "idle" | "danceLeft" | "danceRight" | "idle-hold" | "")
+        matches!(self.voice.asked(&self.anim), "idle" | "danceLeft" | "danceRight" | "idle-hold" | "")
             || self.dance_names.as_ref().is_some_and(|n| n.contains(&self.anim))
+            || self.voice.dances.contains(&self.anim)
     }
 
     /// Sufixo das danças e/ou das poses de canto (`-alt`), do evento de sufixo e do "Alt Idle Animation" da Psych. Vazio =
     /// os nomes comuns. Animação que não existe com o sufixo continua a comum.
     pub fn set_suffix(&mut self, suffix: &str, on_idle: bool, on_sing: bool) {
-        let named = |base: &str| {
-            let full = format!("{base}{suffix}");
-            if self.has_anim(&full) { full } else { base.to_owned() }
-        };
-        let some = !suffix.is_empty();
-        let dances = (some && on_idle).then(|| ["danceLeft", "danceRight", "idle"].map(named));
-        let sings = (some && on_sing).then(|| Direction::ALL.map(|d| named(sing_anim_str(d, false))));
-        if on_idle || !some {
-            self.dance_names = dances;
+        if on_idle || suffix.is_empty() {
+            self.set_idle_suffix(suffix);
         }
-        if on_sing || !some {
-            self.sing_names = sings;
+        if on_sing || suffix.is_empty() {
+            self.set_sing_suffix(suffix);
         }
     }
 
+    /// Só as danças (`idleSuffix`).
+    pub fn set_idle_suffix(&mut self, suffix: &str) {
+        self.dance_names = (!suffix.is_empty()).then(|| ["danceLeft", "danceRight", "idle"].map(|n| self.suffixed(n, suffix)));
+    }
+
+    /// Só as poses de canto.
+    pub fn set_sing_suffix(&mut self, suffix: &str) {
+        self.sing_names = (!suffix.is_empty()).then(|| Direction::ALL.map(|d| self.suffixed(sing_anim_str(d, false), suffix)));
+    }
+
+    fn suffixed(&self, base: &str, suffix: &str) -> String {
+        let full = format!("{base}{suffix}");
+        if self.has_anim(&full) { full } else { base.to_owned() }
+    }
+
+    /// Volta à dança comum: sem sufixo e no compasso dele (começo e reinício da música).
+    pub fn rest(&mut self) {
+        self.set_suffix("", true, true);
+        self.set_voice(None);
+        self.dance_every = self.own_dance_every();
+        self.dance();
+    }
+
+    fn own_dance_every(&self) -> i64 {
+        self.data.dance_every.unwrap_or(if self.dances_left_right() { 1 } else { 2 })
+    }
+
     /// Multiplica o personagem, a camada normal e o apoio por esta cor.
+    pub fn tint(&self) -> [f32; 3] {
+        self.tint
+    }
+
     pub fn set_tint(&mut self, rgb: [f32; 3]) {
         self.tint = rgb;
         if let Some(n) = self.normal.as_mut() {
@@ -1159,7 +1316,8 @@ impl Character {
 
     /// Chamado a cada beat da música.
     pub fn on_beat(&mut self, beat: i64) {
-        if self.singing || self.still {
+        // `danceEvery` 0: um script o deixou parado na última pose.
+        if self.singing || self.still || self.dance_every <= 0 {
             return;
         }
         // Animação especial (hey, sad, cheer) tocando: deixa terminar.
@@ -1174,7 +1332,11 @@ impl Character {
     /// Canta numa direção (com ou sem miss). Sem animação de miss, usa a
     /// normal com tinta roxa (como a Psych). Só na Psych/embutido o jogador que não é um `bf*` troca esquerda/direita.
     pub fn sing(&mut self, dir: Direction, miss: bool) {
-        let dir = if self.is_player && !self.data.vslice && self.kind != PlaceholderKind::Boyfriend && !self.name.starts_with("bf") {
+        let swaps = match self.data.codename {
+            Some(c) => c.for_player != self.is_player,
+            None => self.is_player && !self.data.vslice && self.kind != PlaceholderKind::Boyfriend && !self.name.starts_with("bf"),
+        };
+        let dir = if swaps {
             match dir {
                 Direction::Left => Direction::Right,
                 Direction::Right => Direction::Left,
@@ -1251,6 +1413,28 @@ impl Character {
         }
     }
 
+    /// Só avança a animação atual, sem voltar a dançar (Game Over). `true` = ela acabou.
+    pub fn step_anim(&mut self, dt: f32) -> bool {
+        self.anim_time += dt;
+        if let Some(sp) = self.sprite.as_mut() {
+            sp.update(dt);
+        }
+        self.anim_finished()
+    }
+
+    /// O quadro da pose parada, para quem a tem conduzida por um prop.
+    pub fn show_idle_frame(&mut self, frame: usize) {
+        match &mut self.sprite {
+            Some(CharSprite::Sparrow(sp)) => sp.player.go_to(frame),
+            Some(CharSprite::Multi(m)) => {
+                if let Some((_, CharSprite::Sparrow(sp))) = m.sheets.get_mut(m.active) {
+                    sp.player.go_to(frame);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Passa para `<animação>-hold`, se existir.
     fn play_hold(&mut self) {
         let mut hold = std::mem::take(&mut self.scratch);
@@ -1270,6 +1454,16 @@ impl Character {
         (self.bounds.1 - self.bounds.0) * self.data.scale
     }
 
+    /// Onde a animação atual é desenhada com a caixa do personagem em `pos`: `(canto, tamanho)`, com os offsets e a escala.
+    pub fn anim_rect(&self, pos: Vec2) -> (Vec2, Vec2) {
+        let off = self.data.offset_of(&self.anim);
+        if self.data.vslice && !self.anim_boxes.is_empty() {
+            let global = vec2(self.data.global_offset[0], self.data.global_offset[1]);
+            return (pos - (off - global) * self.data.scale, (self.draw_box.1 - self.draw_box.0) * self.data.scale);
+        }
+        (pos + self.anchor - off, self.size())
+    }
+
     pub fn midpoint(&self) -> Vec2 {
         self.pos + self.size() / 2.0
     }
@@ -1284,6 +1478,37 @@ impl Character {
         } else {
             point + vec2(d.position[0], d.position[1])
         };
+        self.anchor = self.scale_anchor();
+    }
+
+    /// Muda a escala no meio da música: o desenho cresce em volta do meio, no mesmo lugar.
+    pub fn rescale(&mut self, scale: f32) {
+        self.data.scale = scale;
+        self.anchor = self.scale_anchor();
+    }
+
+    /// Põe o canto do desenho, já escalado, em `corner`.
+    pub fn put(&mut self, corner: Vec2) {
+        (self.pos, self.anchor) = (corner, Vec2::ZERO);
+    }
+
+    /// Na Psych, o `offset` de cada animação apaga o que o `updateHitbox()` calculou para a escala: o desenho cresce em volta do
+    /// meio do primeiro quadro da folha, e não do canto. Sem isto, quem tem escala menor que 1 flutua e quem tem maior afunda.
+    /// A caixa (e a câmera, que sai dela) não muda. Só as folhas Sparrow, com medidas certas.
+    fn scale_anchor(&self) -> Vec2 {
+        let sheet = match &self.sprite {
+            Some(CharSprite::Multi(m)) => m.sheets.first().is_some_and(|s| matches!(s.1, CharSprite::Sparrow(_))),
+            s => matches!(s, Some(CharSprite::Sparrow(_))),
+        };
+        if self.data.vslice || !sheet || !self.data.scale.is_finite() {
+            return Vec2::ZERO;
+        }
+        (self.bounds.1 - self.bounds.0) * (1.0 - self.data.scale) / 2.0
+    }
+
+    /// Quanto o desenho está longe de `pos`, no mundo.
+    pub fn anchor(&self) -> Vec2 {
+        self.anchor
     }
 
     /// Ponto que a câmera segue. v0.8: meio + `cameraOffsets` + offsets do stage;
@@ -1293,6 +1518,10 @@ impl Character {
         let m = self.midpoint();
         if self.data.vslice {
             return m + cam + stage_offset;
+        }
+        // A Codename só separa quem é o jogador; o deslocamento do personagem não espelha.
+        if self.data.codename.is_some() {
+            return m + vec2(if self.is_player { -100.0 } else { 150.0 }, -100.0) + cam + stage_offset;
         }
         match (self.is_player, self.kind) {
             (true, _) => m + vec2(-100.0 - cam.x, -100.0 + cam.y) + stage_offset,
@@ -1343,7 +1572,7 @@ impl Character {
         let [r, g, b] = self.tint;
         let tint = if self.miss_tint { Color::new(0.76 * r, 0.64 * g, 0.83 * b, alpha) } else { Color::new(r, g, b, alpha) };
         let tint = color_u32(tint);
-        let off = self.data.offset_of(&self.anim) * extra_scale;
+        let off = (self.data.offset_of(&self.anim) - self.anchor) * extra_scale;
         if self.data.vslice && !self.anim_boxes.is_empty() {
             let global = vec2(self.data.global_offset[0], self.data.global_offset[1]) * extra_scale;
             let origin = pos - (off - global) * self.data.scale;
@@ -1690,6 +1919,21 @@ mod tests {
     }
 
     #[test]
+    fn bad_offsets_and_scale_fall_back_without_losing_the_character() {
+        let c = CharacterData::from_vslice_str(
+            "x",
+            r#"{"assetPath": "a", "scale": null, "offsets": null, "cameraOffsets": [5], "animations": [
+                {"name": "idle", "prefix": "i"}, {"name": "singLEFT", "prefix": "l", "offsets": null},
+                {"name": "singUP", "prefix": "u", "offsets": ["a", 7]}, {"name": "singDOWN", "prefix": "d", "offsets": [3, 4]}]}"#,
+        )
+        .unwrap();
+        assert_eq!((c.scale, c.global_offset, c.camera_position), (1.0, [0.0; 2], [5.0, 0.0]));
+        let off = |a: &str| c.offset_of(a).to_array();
+        assert_eq!([off("idle"), off("singLEFT"), off("singUP"), off("singDOWN"), off("nada")], [[0.0; 2], [0.0; 2], [0.0, 7.0], [3.0, 4.0], [0.0; 2]]);
+        assert_eq!(CharacterData::from_vslice_str("x", r#"{"assetPath": "a", "scale": 0}"#).unwrap().scale, 1.0);
+    }
+
+    #[test]
     fn vslice_health_icon_id() {
         let d = CharacterData::from_any_str("bf", r#"{"assetPath": "shared:characters/bf", "animations": []}"#).unwrap();
         assert_eq!(d.healthicon, "bf");
@@ -2018,5 +2262,42 @@ mod tests {
         assert!(placeholder_pose("singRIGHTmiss", 0.0).sad);
         assert!(placeholder_pose("singUP", 1.0).stretch > 1.0);
         assert_eq!(placeholder_pose("idle", 1.0).lean, Vec2::ZERO);
+    }
+
+    /// O Boyfriend ficava parado na música toda: as poses dele têm outro nome, que só o script conhece.
+    #[test]
+    fn the_names_the_script_asks_for_are_the_ones_that_play() {
+        let anims = ["idle", "singLEFTA", "singDOWNA", "singUPA", "singRIGHTA", "singLEFTmiss", "brava"];
+        let mut data = CharacterData::generic("x");
+        data.vslice = true;
+        data.animations = anims.iter().map(|a| AnimDef::new(a, a, [0.0; 2])).collect();
+        let mut c = Character::placeholder("x", data, true);
+        c.available = anims.iter().map(|a| a.to_string()).collect();
+        let names = |l: &[(&str, &str)]| l.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+        c.sing(Direction::Up, false);
+        assert!(!c.is_singing(), "sem o script não há pose com esse nome");
+        c.own_voice = Voice { names: names(&[("singLEFT", "singLEFTA"), ("singDOWN", "singDOWNA"), ("singUP", "singUPA"), ("singRIGHT", "singRIGHTA"), ("idle", "nao-existe")]), ..Default::default() };
+        c.rest();
+        assert_eq!(c.current_anim(), "idle", "nome trocado que não existe fica com o pedido");
+        for d in Direction::ALL {
+            c.sing(d, false);
+            assert_eq!((c.current_anim(), c.is_singing()), (format!("{}A", sing_anim(d, false)).as_str(), true));
+        }
+        // Volta a dançar sozinho, e dança no beat.
+        for _ in 0..120 {
+            c.update(1.0 / 60.0, 150.0, false);
+        }
+        assert_eq!((c.current_anim(), c.is_singing()), ("idle", false));
+        c.on_beat(2);
+        assert!(c.is_dance_anim());
+        // A música muda a voz no meio; tentar de novo devolve a do começo.
+        c.set_voice(Some(&Voice { names: names(&[("singLEFT", "brava")]), ..Default::default() }));
+        c.sing(Direction::Left, false);
+        assert_eq!(c.current_anim(), "brava");
+        c.rest();
+        c.sing(Direction::Left, false);
+        assert_eq!(c.current_anim(), "singLEFTA");
+        c.sing(Direction::Left, true);
+        assert_eq!(c.current_anim(), "singLEFTmiss");
     }
 }

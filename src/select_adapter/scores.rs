@@ -3,7 +3,7 @@
 //! O módulo só consulta scores ao trocar de seleção/dificuldade; por isso o espelho é um
 //! `HashMap` reconstruído **fora do hot path** (ao abrir a tela e depois de cada música).
 
-use moonz_select::state::data::{Catalog, MemScores, ScoreKey, ScoreRecord, ScoreStore};
+use moonz_select::state::data::{Catalog, MemScores, Rank, ScoreKey, ScoreRecord, ScoreStore};
 use moonz_select::ids::{CharId, DiffId, SongId, VariationId};
 
 use crate::play::{PlayerChoice, SongPick};
@@ -23,13 +23,27 @@ impl SaveScores {
                 let id = crate::play::song_score_id(&song.key, Some(cat.variation_name(e.variation)));
                 let score = save.song_score_named(&id, cat.diff_name(e.diff));
                 let accuracy = save.song_details(&id, cat.diff_name(e.diff)).map_or(0.0, |d| d.accuracy);
+                let rank = save.song_rank(&id, cat.diff_name(e.diff)).and_then(rank_of);
                 if score > 0 {
                     let key = ScoreKey { song: song.id, variation: e.variation, diff: e.diff };
-                    self.mem.set(key, ScoreRecord { score: score.clamp(0, u32::MAX as i64) as u32, completion: (accuracy / 100.0).clamp(0.0, 1.0) as f32, rank: None });
+                    self.mem.set(key, ScoreRecord { score: score.clamp(0, u32::MAX as i64) as u32, completion: (accuracy / 100.0).clamp(0.0, 1.0) as f32, rank });
                 }
             }
         }
     }
+}
+
+/// O rank gravado ([`crate::results::Rank::id`]) no Freeplay.
+fn rank_of(id: &str) -> Option<Rank> {
+    Some(match id {
+        "loss" => Rank::Shit,
+        "good" => Rank::Good,
+        "great" => Rank::Great,
+        "excellent" => Rank::Excellent,
+        "perfect" => Rank::Perfect,
+        "perfect-gold" => Rank::PerfectGold,
+        _ => return None,
+    })
 }
 
 impl ScoreStore for SaveScores {

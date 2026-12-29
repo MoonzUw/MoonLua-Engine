@@ -3,6 +3,7 @@
 
 use super::browser::safe_link;
 use super::medals::{on_login, Account, Board};
+use super::session::{clean_name, Saved, SessionFile};
 use super::{icons, parse, parse_scores, parse_signed, request, sign_request, Call, Cmd, Config, Gateway, NgError, QUEUE, SECURE};
 use crate::mod_download::{Cancel, DlError};
 use serde_json::{json, Value};
@@ -58,7 +59,7 @@ struct Job {
 pub(super) struct Worker {
     cfg: Config,
     gateway: Box<dyn Gateway>,
-    file: Option<PathBuf>,
+    file: Option<SessionFile>,
     cancel: Cancel,
     session: Session,
     session_at: Instant,
@@ -81,11 +82,15 @@ impl Worker {
         opener: Opener,
         fetch: Fetch,
     ) -> Self {
-        let saved = file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).map(|s| s.trim().to_string());
-        let session = saved.filter(|s| !s.is_empty()).map_or(Session::Off, Session::Check);
-        if session != Session::Off {
-            board.lock().unwrap_or_else(PoisonError::into_inner).set_account(Account::Connecting, "Conectando ao Newgrounds...");
-        }
+        let file = file.map(|f| SessionFile::new(f, &cfg.app_id));
+        let session = match file.as_ref().and_then(SessionFile::load) {
+            Some(s) => {
+                let who = if s.user.is_empty() { "ao Newgrounds".into() } else { format!("como @{}", s.user) };
+                board.lock().unwrap_or_else(PoisonError::into_inner).set_account(Account::Connecting, format!("Conectando {who}..."));
+                Session::Check(s.session_id)
+            }
+            None => Session::Off,
+        };
         let session_at = Instant::now();
         Self { cfg, gateway, file, cancel, session, session_at, session_fails: 0, queue: VecDeque::new(), board, listed: false, opener, fetch }
     }
@@ -304,7 +309,8 @@ impl Worker {
     /// Sai da conta, ou desiste do login pendente. Aqui vale na hora, mesmo sem rede; no site, se der.
     fn logout(&mut self, now: Instant) {
         let id = match std::mem::replace(&mut self.session, Session::Off) {
-            Session::Off => return,
+            // Uma sessão que não pôde ser conferida pode ter ficado no disco.
+            Session::Off => return self.forget(),
             Session::Start => None,
             Session::Waiting { id, .. } => Some(id),
             Session::Check(id) | Session::Ready(id) => {
@@ -371,13 +377,12 @@ impl Worker {
             Ok(d) if d["session"]["expired"] != json!(true) && d["session"]["user"].is_object() => {
                 let s = &d["session"];
                 eprintln!("[newgrounds] conectado como {:?}", s["user"]["name"].as_str().unwrap_or("?"));
-                if s["remember"] == json!(true) {
-                    self.remember(&id);
-                }
+                let name = clean_name(s["user"]["name"].as_str().unwrap_or("?"));
+                // Também sem "lembrar de mim": aí o site a encerra logo, e a próxima abertura só volta deslogada.
+                self.remember(&id, &name);
                 {
                     let mut b = self.board();
                     b.set_user(s["user"]["id"].as_i64().unwrap_or(0));
-                    let name: String = s["user"]["name"].as_str().unwrap_or("?").chars().filter(|c| !c.is_control()).collect();
                     let status = format!("Conectado como @{name}");
                     b.set_account(Account::Online(name), status);
                 }
@@ -429,27 +434,25 @@ impl Worker {
         eprintln!("[newgrounds] sem login: {why}");
     }
 
-    /// O id vale como uma senha temporária: no Unix, só o dono lê.
-    fn remember(&self, id: &str) {
+    /// Guarda a sessão, se ainda não for a que está no disco.
+    fn remember(&self, id: &str, user: &str) {
         let Some(file) = &self.file else { return };
-        let mut open = std::fs::OpenOptions::new();
-        open.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
-        if let Err(e) = open.open(file).and_then(|mut f| std::io::Write::write_all(&mut f, id.as_bytes())) {
-            eprintln!("[newgrounds] sessão não salva: {e}");
+        let now = Saved { session_id: id.into(), user: user.into() };
+        if file.load().as_ref() != Some(&now) {
+            file.save(&now);
         }
     }
 
     fn forget(&self) {
         if let Some(f) = &self.file {
-            let _ = std::fs::remove_file(f);
+            f.forget();
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::session::tests::Dir;
     use super::*;
     use std::sync::mpsc;
 
@@ -664,23 +667,34 @@ mod tests {
         assert!(w.board().account_view(&mut 0).expect("mudou").status.contains("terminal"));
     }
 
+    /// Como o jogo abre: lê o arquivo e, com ele, confere a sessão.
+    fn opened(f: &Fake, dir: &Dir) -> Worker {
+        let cfg = Config { enabled: true, app_id: "1:a".into(), ..Default::default() };
+        let mut w = Worker::new(cfg, Box::new(f.clone()), Some(dir.file()), Cancel::default(), board(), opener(f), no_icons());
+        w.listed = true;
+        w
+    }
+
     #[test]
     fn logout_clears_the_account_even_offline() {
-        let dir = std::env::temp_dir();
-        let [session, medals] = ["sessao", "medalhas"].map(|n| dir.join(format!("moonlua-ng-sair-{n}-{}", std::process::id())));
+        let dir = Dir::new("sair");
+        let medals = dir.0.join("medalhas");
+        std::fs::create_dir_all(&dir.0).expect("pasta");
         let (mut w, f, now) = worker(Session::Check("s".into()));
-        w.file = Some(session.clone());
+        w.file = Some(SessionFile::new(dir.file(), "1:a"));
         w.board = Arc::new(Mutex::new(Board::new(&Config::default(), Some(medals.clone()))));
         f.reply(user());
         w.step(now);
         w.board().unlocked(1);
         w.push(Call::Medal(2), now);
-        assert!(session.exists() && medals.exists());
+        assert!(dir.file().exists() && medals.exists());
         w.logout(now); // sem resposta sobrando = sem rede
         assert_eq!(f.sent().last().map(String::as_str), Some("App.endSession"));
-        assert!(!session.exists() && !medals.exists() && !w.board().has(1));
+        assert!(!dir.file().exists() && !medals.exists() && !w.board().has(1));
         assert!(w.queue.is_empty() && !w.listed && w.session == Session::Off);
         assert_eq!(w.board().account, Account::Off);
+        // Abrir de novo não traz a conta de volta.
+        assert_eq!(opened(&f, &dir).session, Session::Off);
     }
 
     #[test]
@@ -810,26 +824,70 @@ mod tests {
         assert_eq!(rx.try_recv().expect("resposta").expect("ok")[0].value, 9);
     }
 
+    /// Entrar, fechar o jogo e abrir de novo, com e sem o "lembrar de mim" do site.
     #[test]
-    fn saved_session_is_reused_and_a_dead_one_is_forgotten() {
-        let file = std::env::temp_dir().join(format!("moonlua-ng-{}", std::process::id()));
-        let (mut w, f, now) = worker(Session::Check("s".into()));
-        w.file = Some(file.clone());
-        f.reply(user());
-        w.step(now);
-        assert_eq!(std::fs::read_to_string(&file).expect("salva"), "s");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&file).expect("meta").permissions().mode() & 0o777, 0o600);
+    fn the_login_survives_closing_the_game() {
+        for remember in [true, false] {
+            let dir = Dir::new(&format!("volta-{remember}"));
+            let entered = || ok(json!({"session":{"id":"s","expired":false,"remember":remember,"user":{"name":"moonz"}}}));
+            let f = Fake::default();
+            let mut w = opened(&f, &dir);
+            assert_eq!(w.session, Session::Off);
+            let now = Instant::now();
+            f.reply(started()).reply(entered());
+            w.login(now);
+            w.step(now);
+            assert!(!dir.file().exists(), "nada é guardado antes de o jogador entrar");
+            w.step(now + secs(6));
+            drop(w);
+            let mut w = opened(&f, &dir);
+            assert_eq!(w.session, Session::Check("s".into()));
+            assert_eq!(w.board().account, Account::Connecting);
+            assert!(w.board().account_view(&mut 0).expect("mudou").status.contains("@moonz"));
+            f.reply(entered());
+            w.step(Instant::now());
+            assert_eq!(w.board().account, Account::Online("moonz".into()));
+            assert_eq!(f.1.lock().expect("lock").len(), 1, "o navegador só abriu no primeiro login");
         }
-        let again = Worker::new(Config::default(), Box::new(f.clone()), Some(file.clone()), Cancel::default(), board(), opener(&f), no_icons());
-        assert_eq!(again.session, Session::Check("s".into()));
-        w.go(Session::Check("s".into()), now);
-        f.reply(refused());
+    }
+
+    #[test]
+    fn an_expired_or_refused_session_is_forgotten_quietly() {
+        for (i, reply) in [refused(), ok(json!({"session":{"id":"s","expired":true,"user":null}})), ok(json!({}))].into_iter().enumerate() {
+            let dir = Dir::new(&format!("vencida-{i}"));
+            let f = Fake::default();
+            assert!(SessionFile::new(dir.file(), "1:a").save(&Saved { session_id: "s".into(), user: "moonz".into() }));
+            let mut w = opened(&f, &dir);
+            f.reply(reply);
+            w.step(Instant::now());
+            assert!(w.session == Session::Off && w.board().account == Account::Off && !dir.file().exists(), "caso {i}");
+            assert!(w.wake_at().is_none() && f.1.lock().expect("lock").is_empty(), "não abre o navegador sozinho");
+        }
+    }
+
+    /// Sem internet na abertura, a sessão ainda pode valer: fica guardada e é conferida quando a rede voltar.
+    #[test]
+    fn being_offline_does_not_log_the_player_out() {
+        let dir = Dir::new("sem-rede");
+        let f = Fake::default();
+        assert!(SessionFile::new(dir.file(), "1:a").save(&Saved { session_id: "s".into(), user: "moonz".into() }));
+        let mut w = opened(&f, &dir);
+        let now = Instant::now();
         w.step(now);
-        assert!(w.session == Session::Off && !file.exists());
-        assert!(f.1.lock().expect("lock").is_empty(), "não abre o navegador sozinho");
+        assert!(w.session == Session::Check("s".into()) && dir.file().exists());
+        f.reply(user());
+        w.step(now + secs(600));
+        assert_eq!(w.session, Session::Ready("s".into()));
+    }
+
+    #[test]
+    fn a_broken_session_file_opens_logged_out() {
+        let dir = Dir::new("lixo");
+        std::fs::create_dir_all(dir.file().parent().expect("pai")).expect("pasta");
+        std::fs::write(dir.file(), "{\"version\":1,").expect("escreve");
+        let f = Fake::default();
+        let w = opened(&f, &dir);
+        assert!(w.session == Session::Off && w.board().account == Account::Off && f.sent().is_empty());
     }
 
     #[test]

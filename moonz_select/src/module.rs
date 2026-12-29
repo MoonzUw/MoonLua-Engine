@@ -54,6 +54,14 @@ impl SelectModule {
         self.fp_view.reset();
     }
 
+    /// [`start_at_freeplay`](Self::start_at_freeplay) na volta de uma música: sem a animação de entrada.
+    pub fn resume_freeplay(&mut self, ch: CharId, skin: u8, scores: &dyn ScoreStore, favs: &mut Favorites, audio: &mut dyn AudioPreview, clock: &dyn AudioClock) {
+        let mut cx = FpCtx { cat: &self.cat, scores, favs, audio, clock };
+        self.flow.resume_freeplay(&mut cx, ch, skin);
+        self.last_screen = Screen::Freeplay;
+        self.fp_view.reset();
+    }
+
     /// Eventos de UI (SFX, música, haptic) pendentes; o host consome e chama `clear_events`.
     pub fn events(&self) -> &EventQueue { &self.flow.events }
     pub fn clear_events(&mut self) { self.flow.events.clear(); }

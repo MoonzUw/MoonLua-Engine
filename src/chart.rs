@@ -183,6 +183,60 @@ pub struct SongFiles {
     /// `playerVocals`/`opponentVocals`: donos das vozes, em ordem.
     pub player_voices: Vec<String>,
     pub opponent_voices: Vec<String>,
+    /// O que o chart pede para o Game Over (`gameOverChar`... da Psych).
+    pub death: DeathFiles,
+    /// Limites de munição que o chart declara (`"ammo"`).
+    pub ammo: AmmoLimits,
+    /// Folha de setas que o chart pede (`arrowSkin`).
+    pub arrow_skin: Option<String>,
+    /// Luzes piscantes desligadas nas opções: os scripts da Psych perguntam. Também é de quem abre a música.
+    pub calm: bool,
+    /// As regras com que a partida é montada. Não vem do chart: quem abre a música põe.
+    pub modifiers: crate::modifiers::ModifierSet,
+}
+
+/// `"ammo": 3` (todo tipo de nota que tem munição) ou `"ammo": {"Bullet": 3}`: quantas notas do tipo podem passar.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AmmoLimits {
+    pub all: Option<u32>,
+    pub kinds: std::collections::BTreeMap<String, u32>,
+}
+
+impl AmmoLimits {
+    /// Mais que isto é o mesmo que não ter limite.
+    pub const MAX: u32 = 999;
+
+    /// Um valor que não é um número inteiro de 0 a [`MAX`](Self::MAX) é ignorado, com aviso: vale o limite do mod.
+    fn parse(v: Option<&Value>, song: &str) -> Self {
+        let mut out = Self::default();
+        let count = |v: &Value| v.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n <= Self::MAX);
+        let bad = |what: &str, v: &Value| eprintln!("[chart] WARN: ammo{what} inválido em {song}: {v}; vale o limite do mod");
+        match v {
+            None | Some(Value::Null) => {}
+            Some(Value::Object(map)) => {
+                for (kind, v) in map {
+                    match count(v) {
+                        Some(n) => drop(out.kinds.insert(kind.clone(), n)),
+                        None => bad(&format!(".{kind}"), v),
+                    }
+                }
+            }
+            Some(v) => match count(v) {
+                Some(n) => out.all = Some(n),
+                None => bad("", v),
+            },
+        }
+        out
+    }
+}
+
+/// Campos `gameOver*` de um chart da Psych. Vazios = os comuns.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DeathFiles {
+    pub character: Option<String>,
+    pub sound: Option<String>,
+    pub music: Option<String>,
+    pub end: Option<String>,
 }
 
 /// O que uma música da Codename tem a mais que os outros formatos.
@@ -193,6 +247,47 @@ pub struct CodenameInfo {
     /// `vocalsSuffix` da strumline do jogador, sem o `-` (`Voices-<voz>.ogg`).
     pub player_voice: Option<String>,
     pub opponent_voice: Option<String>,
+    /// As strumlines, na ordem do chart: os scripts as chamam pelo número.
+    pub lines: Vec<Strumline>,
+    /// Notas de uma quinta tecla do jogador, a de mecânica (barra de espaço): tempos, em ordem.
+    pub extra_key: Vec<f64>,
+    /// Mudanças de compasso: `(step em que começa, beats por compasso)`, em ordem. Vazio = 4/4 do começo ao fim.
+    pub measures: Vec<(f64, f64)>,
+    /// O que a escolha de personagem do mod deixa nos scripts: `(variável, valor)`.
+    pub statics: Vec<(String, bool)>,
+    /// Com o jogador noutra linha: o ponto do cenário em que fica quem ocupa cada lugar.
+    pub spots: Option<[usize; 3]>,
+}
+
+impl CodenameInfo {
+    /// Compasso em que `step` está, com fração, e em que step ele começa.
+    pub fn measure_at(&self, step: f64) -> (f64, f64) {
+        let (mut done, mut from, mut beats) = (0.0, 0.0, 4.0);
+        for &(at, next) in self.measures.iter().take_while(|m| m.0 <= step) {
+            // Um compasso cortado pela mudança conta inteiro.
+            done += ((at - from) / (beats * 4.0)).ceil().max(0.0);
+            (from, beats) = (at, next);
+        }
+        let k = (step - from) / (beats * 4.0);
+        (done + k, from + k.floor() * beats * 4.0)
+    }
+}
+
+/// Uma strumline da Codename: quem está nela e as notas que não couberam no playfield de dois lados.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Strumline {
+    /// Lugar do primeiro personagem: [`PLAYER`](crate::stage_setup::PLAYER), `OPPONENT`, `GIRLFRIEND` ou
+    /// [`EXTRA`](crate::codename_xml::EXTRA).
+    pub seat: usize,
+    /// Ponto do cenário em que os personagens dela ficam (os mesmos números).
+    pub spot: usize,
+    pub characters: Vec<String>,
+    /// Onde o meio das setas dela fica na largura da tela, 0..=1.
+    pub across: f32,
+    /// Quem joga é o jogador.
+    pub player: bool,
+    /// `(ms, coluna, duração, tipo)` das linhas adicionais.
+    pub notes: Vec<(f64, u8, f64, Option<String>)>,
 }
 
 // ----------------------------------------------------------------------------
@@ -224,10 +319,24 @@ struct RawSong {
     player1: Option<String>,
     #[serde(default)]
     player2: Option<String>,
+    #[serde(default, rename = "arrowSkin")]
+    arrow_skin: Option<Value>,
     #[serde(default, alias = "player3")]
     gf_version: Option<String>,
     #[serde(default)]
     stage: Option<String>,
+    /// `gameOverChar`, `gameOverSound`, `gameOverLoop` e `gameOverEnd`: opcionais, e um valor estragado não derruba a música.
+    #[serde(default)]
+    game_over_char: Option<Value>,
+    #[serde(default)]
+    game_over_sound: Option<Value>,
+    #[serde(default)]
+    game_over_loop: Option<Value>,
+    #[serde(default)]
+    game_over_end: Option<Value>,
+    /// [`AmmoLimits`].
+    #[serde(default)]
+    ammo: Option<Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -363,11 +472,17 @@ impl RawSection {
 // API pública
 // ----------------------------------------------------------------------------
 
+/// Personagem que o chart diz que não existe: vazio ou `none`. Não é arte faltando: o lugar fica vazio de propósito.
+pub fn is_nobody(name: &str) -> bool {
+    let n = name.trim();
+    n.is_empty() || n.eq_ignore_ascii_case("none")
+}
+
 impl Chart {
     /// Formato antigo/Psych. Junta o `events.json` da Psych ao lado, se houver.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, ChartError> {
         let path = path.as_ref();
-        let root = parse_root(&std::fs::read_to_string(path)?)?;
+        let root = crate::json::read(&crate::assets::read_text(path)?, &path.display())?;
         Self::from_legacy_file(path, root)
     }
 
@@ -375,7 +490,7 @@ impl Chart {
         let mut chart = Self::from_legacy_value(root)?;
         let events_path = path.with_file_name("events.json");
         if events_path != path {
-            if let Ok(t) = std::fs::read_to_string(&events_path) {
+            if let Ok(t) = crate::assets::read_text(&events_path) {
                 match Self::psych_events_file(&t) {
                     Some(evs) => {
                         chart.events.extend(evs);
@@ -390,7 +505,7 @@ impl Chart {
 
     /// `events.json` da Psych (`{"song": {"events": [...]}}` ou `{"events": [...]}`).
     pub fn psych_events_file(text: &str) -> Option<Vec<SongEvent>> {
-        let root: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+        let root: Value = crate::json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
         let song = match root.get("song") {
             Some(s @ Value::Object(_)) => s,
             _ => &root,
@@ -420,6 +535,12 @@ impl Chart {
             _ => root.get("format"),
         };
         let absolute_lanes = format.and_then(Value::as_str).is_some_and(|f| f.starts_with("psych_v1"));
+        // Só um objeto com cara de música é consertado: um diálogo continua a não ser um chart.
+        let mut root = root;
+        let song = root.get("song").filter(|s| s.is_object()).unwrap_or(&root);
+        if song.get("notes").is_some_and(Value::is_array) {
+            crate::compat::repair_song(&mut root);
+        }
         let raw: RawSong = match root.get("song") {
             Some(Value::Object(_)) => serde_json::from_value::<RawWrapper>(root)?.song,
             _ => serde_json::from_value(root)?,
@@ -481,6 +602,17 @@ impl Chart {
         events.extend(raw.events.iter().flat_map(psych_events));
         events.sort_by(|a, b| a.time_ms.total_cmp(&b.time_ms));
 
+        let text = |v: Option<Value>| v.and_then(|v| v.as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned));
+        let death = DeathFiles {
+            character: text(raw.game_over_char),
+            sound: text(raw.game_over_sound),
+            music: text(raw.game_over_loop),
+            end: text(raw.game_over_end),
+        };
+
+        let ammo = AmmoLimits::parse(raw.ammo.as_ref(), &raw.song);
+        let arrow_skin = raw.arrow_skin.as_ref().and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+
         Ok(Chart {
             name: raw.song,
             artist: None,
@@ -499,7 +631,7 @@ impl Chart {
             player_voice: None,
             note_style: None,
             codename: None,
-            files: SongFiles::default(),
+            files: SongFiles { death, ammo, arrow_skin, ..Default::default() },
         })
     }
 
@@ -512,8 +644,8 @@ impl Chart {
         let file = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
         if let Some((meta_file, variation)) = vslice_meta_name(&file) {
             let (meta, merges) = song::vslice_meta(path).unwrap_or_else(|| (path.with_file_name(meta_file), Vec::new()));
-            let chart_text = std::fs::read_to_string(path)?;
-            let meta_text = std::fs::read_to_string(&meta)?;
+            let chart_text = crate::assets::read_text(path)?;
+            let meta_text = crate::assets::read_text(&meta)?;
             let mut c = if merges.is_empty() {
                 Self::from_vslice(&chart_text, &meta_text, difficulty)?
             } else {
@@ -525,28 +657,32 @@ impl Chart {
             c.variation = variation;
             return Ok(c);
         }
-        let root = parse_root(&std::fs::read_to_string(path)?)?;
+        let root = crate::json::read(&crate::assets::read_text(path)?, &path.display())?;
         let is_codename = is_codename_chart(&root);
         match CodenameSite::of(path).filter(|s| is_codename || s.is_confirmed()) {
-            Some(site) => Self::from_codename_site(root, &site),
-            None if is_codename => Self::from_codename_value(root, SongMeta::default(), "", None),
+            Some(site) => {
+                let rules = crate::gimmicks::GimmickFile::of_song(&site.song_dir);
+                let role = rules.as_ref().and_then(|r| r.song(&site.folder())?.role(&difficulty.unwrap_or(&site.difficulty).to_lowercase()));
+                Self::from_codename_site(root, &site, role)
+            }
+            None if is_codename => Self::from_codename_value(root, SongMeta::default(), "", None, None),
             None => Self::from_legacy_file(path, root),
         }
     }
 
     /// Chart numa música da Codename, com o `meta*.json`, o `events*.json` e o áudio dela.
-    fn from_codename_site(root: Value, site: &CodenameSite) -> Result<Self, ChartError> {
+    fn from_codename_site(root: Value, site: &CodenameSite, role: Option<(&str, &crate::gimmicks::Role)>) -> Result<Self, ChartError> {
         let (variant, dif) = (site.variant.as_deref(), site.difficulty.as_str());
         let inline = root.get("meta").map(SongMeta::from_value).unwrap_or_default();
         let meta = inline.or(song::codename_meta(&site.song_dir, variant, Some(dif)).unwrap_or_default());
         let events = site.events_file().and_then(|p| {
-            let v = std::fs::read_to_string(&p).ok().and_then(|t| parse_root(&t).ok());
+            let v = crate::assets::read_text(&p).ok().and_then(|t| parse_root(&t).ok());
             if v.is_none() {
                 eprintln!("[chart] {} inválido; ignorado", p.display());
             }
             v
         });
-        let mut chart = Self::from_codename_value(root, meta.clone(), &site.folder(), events.as_ref())?;
+        let mut chart = Self::from_codename_value(root, meta.clone(), &site.folder(), events.as_ref(), role)?;
         let info = chart.codename.clone().unwrap_or_default();
         let stems: Vec<&str> = [&info.player_voice, &info.opponent_voice].into_iter().flatten().map(String::as_str).collect();
         chart.variation = song::codename_audio_variation(&song::codename_audio_dir(&site.song_dir), &meta, dif, &stems);
@@ -560,10 +696,10 @@ impl Chart {
         let inline = root.get("meta").map(SongMeta::from_value).unwrap_or_default();
         let file = meta.map(parse_root).transpose()?.map(|v| SongMeta::from_value(&v)).unwrap_or_default();
         let events = events.map(parse_root).transpose()?;
-        Self::from_codename_value(root, inline.or(file), folder, events.as_ref())
+        Self::from_codename_value(root, inline.or(file), folder, events.as_ref(), None)
     }
 
-    fn from_codename_value(root: Value, meta: SongMeta, folder: &str, extra: Option<&Value>) -> Result<Self, ChartError> {
+    fn from_codename_value(root: Value, meta: SongMeta, folder: &str, extra: Option<&Value>, role: Option<(&str, &crate::gimmicks::Role)>) -> Result<Self, ChartError> {
         let extra = extra.and_then(|v| v.get("events").or_else(|| v.get("song")?.get("events")));
         let extra = extra.and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
         let display = meta.display_name.clone().filter(|n| !n.trim().is_empty());
@@ -573,7 +709,13 @@ impl Chart {
             }
             return Self::from_codename_legacy(root, display, folder, extra);
         }
-        let raw: CneChart = serde_json::from_value(root)?;
+        let mut raw: CneChart = serde_json::from_value(root)?;
+        // Outra linha passa a ser a do jogador, e a dele é da CPU.
+        let chosen = role.and_then(|r| r.1.line).filter(|l| raw.strum_lines.get(*l).is_some_and(|l| l.kind != LINE_PLAYER));
+        if let Some(chosen) = chosen {
+            raw.strum_lines.iter_mut().filter(|l| l.kind == LINE_PLAYER).for_each(|l| l.kind = LINE_OPPONENT);
+            raw.strum_lines[chosen].kind = LINE_PLAYER;
+        }
         let roles = CneRoles::new(&raw.strum_lines);
 
         let mut bpm = BpmMap::new(meta.bpm.unwrap_or(100.0));
@@ -588,38 +730,62 @@ impl Chart {
         }
         events.sort_by(|a, b| a.time_ms.total_cmp(&b.time_ms));
         let bpm_changes = bpm.build();
+        let measures = cne_measures(&mut events, &bpm_changes);
         let sections = focus_sections(&events, &bpm_changes);
 
         let mut notes = Vec::new();
-        let (mut skipped, mut folded) = (0usize, 0usize);
-        for line in &raw.strum_lines {
+        let spots = chosen.map(|_| roles.spots(&raw.strum_lines));
+        let (mut folded, mut extra_key, mut lines) = (0usize, Vec::new(), Vec::new());
+        for (i, line) in raw.strum_lines.iter().enumerate() {
             let side = match line.kind {
-                LINE_OPPONENT => Side::Opponent,
-                LINE_PLAYER => Side::Player,
+                // Com o jogador noutra linha, podem sobrar duas da CPU no mesmo lado: a que não tem lugar só canta.
+                LINE_OPPONENT if chosen.is_some() && roles.seat(i) == crate::codename_xml::EXTRA => None,
+                LINE_OPPONENT => Some(Side::Opponent),
+                LINE_PLAYER => Some(Side::Player),
                 // Linhas adicionais (GF, dançarinos): sempre CPU e sem lugar no playfield de dois lados.
-                _ => {
-                    skipped += line.notes.len();
-                    continue;
-                }
+                _ => None,
+            };
+            let mut own = Strumline {
+                seat: roles.seat(i),
+                spot: match &spots {
+                    // Os lugares do cenário trocaram de dono: o de cada linha é o que o ponto dela virou.
+                    Some(s) => spot_of(&raw.strum_lines[i]).and_then(|p| s.iter().position(|o| *o == p)).unwrap_or(roles.targets[i] as usize),
+                    None => roles.targets[i] as usize,
+                },
+                characters: line.characters.clone(),
+                across: line.across,
+                player: line.kind == LINE_PLAYER,
+                notes: Vec::new(),
             };
             for n in &line.notes {
                 let Some((time_ms, id, sustain_ms, kind)) = cne_note(n) else { continue };
                 let lane = id % line.key_count;
+                let kind = kind.checked_sub(1).and_then(|i| raw.note_types.get(i)?.as_str()).map(str::trim)
+                    .filter(|k| !k.is_empty() && *k != "Default Note").map(str::to_owned);
+                let Some(side) = side else {
+                    own.notes.push((time_ms, (lane % 4) as u8, sustain_ms, kind));
+                    continue;
+                };
+                // A quinta coluna do jogador é a tecla de mecânica: não é uma seta, e dobrada viraria uma nota impossível.
+                if side == Side::Player && line.key_count == 5 && lane == 4 {
+                    extra_key.push(time_ms);
+                    continue;
+                }
                 folded += usize::from(lane > 3);
                 notes.push(Note {
                     time_ms,
                     direction: Direction::from_lane((lane % 4) as u8),
                     side,
                     sustain_ms,
-                    kind: kind.checked_sub(1).and_then(|i| raw.note_types.get(i)?.as_str()).map(str::trim)
-                        .filter(|k| !k.is_empty() && *k != "Default Note").map(str::to_owned),
+                    // Outra linha da CPU no lugar da GF: é ela quem canta.
+                    kind: kind.or_else(|| (Some(i) == roles.gf).then(|| crate::scene::GF_SING.to_owned())),
                     section: sections.partition_point(|s| s.start_ms <= time_ms).saturating_sub(1),
                 });
             }
+            own.notes.sort_by(|a, b| a.0.total_cmp(&b.0));
+            lines.push(own);
         }
-        if skipped > 0 {
-            eprintln!("[chart] {folder}: {skipped} nota(s) de strumlines adicionais ignoradas");
-        }
+        extra_key.sort_by(f64::total_cmp);
         if folded > 0 {
             eprintln!("[chart] {folder}: {folded} nota(s) fora das 4 lanes dobradas em 0..=3");
         }
@@ -629,7 +795,8 @@ impl Chart {
         let line = |i: Option<usize>| i.and_then(|i| raw.strum_lines.get(i));
         let character = |i| line(i).and_then(|l| l.characters.first().cloned());
         let voice = |i| line(i).and_then(|l| l.vocals_suffix.as_deref()?.trim().strip_prefix('-')).filter(|v| !v.is_empty()).map(str::to_owned);
-        let info = CodenameInfo { folder: folder.into(), player_voice: voice(roles.player), opponent_voice: voice(roles.opponent) };
+        let statics = role.iter().flat_map(|r| r.1.set.iter().map(|(k, v)| (k.clone(), *v))).collect();
+        let info = CodenameInfo { folder: folder.into(), player_voice: voice(roles.player), opponent_voice: voice(roles.opponent), lines, extra_key, measures, spots, statics };
         Ok(Chart {
             name: display.unwrap_or_else(|| folder.to_string()),
             artist: None,
@@ -639,7 +806,8 @@ impl Chart {
             needs_voices: meta.needs_voices.unwrap_or(true) || info.player_voice.is_some() || info.opponent_voice.is_some(),
             player1: character(roles.player),
             player2: character(roles.opponent),
-            gf: character(roles.gf),
+            // Sem uma linha para ela, a Codename não põe GF nenhuma em cena.
+            gf: Some(character(roles.gf).unwrap_or_default()),
             stage: raw.stage,
             notes,
             sections,
@@ -690,15 +858,15 @@ impl Chart {
         struct Keys {
             notes: std::collections::HashMap<String, serde::de::IgnoredAny>,
         }
-        serde_json::from_str::<Keys>(chart_text.trim_start_matches('\u{feff}'))
+        crate::json::from_str::<Keys>(chart_text.trim_start_matches('\u{feff}'))
             .map(|k| k.notes.into_keys().collect())
             .unwrap_or_default()
     }
 
     /// Formato v2.0 do FNF v0.8.
     pub fn from_vslice(chart_text: &str, meta_text: &str, difficulty: Option<&str>) -> Result<Self, ChartError> {
-        let chart: VChart = serde_json::from_str(chart_text.trim_start_matches('\u{feff}'))?;
-        let meta: VMeta = serde_json::from_str(meta_text.trim_start_matches('\u{feff}'))?;
+        let chart: VChart = crate::json::from_str(chart_text.trim_start_matches('\u{feff}'))?;
+        let meta: VMeta = crate::json::from_str(meta_text.trim_start_matches('\u{feff}'))?;
 
         let wanted = difficulty.unwrap_or("normal").to_lowercase();
         let similar = similar_difficulties(&wanted).iter().find(|d| chart.notes.contains_key(**d));
@@ -776,6 +944,7 @@ impl Chart {
             inst: chars.instrumental.as_str().map(|s| s.trim().to_owned()),
             player_voices: voice_ids(&chars.player_vocals),
             opponent_voices: voice_ids(&chars.opponent_vocals),
+            ..Default::default()
         };
         Ok(Chart {
             name: meta.song_name,
@@ -802,7 +971,7 @@ impl Chart {
 
     /// Falso só quando a música, do V-Slice, não declara Girlfriend. Alguns mods desenham a deles no cenário.
     pub fn has_girlfriend(&self) -> bool {
-        self.gf.as_deref().is_none_or(|g| !g.trim().is_empty())
+        self.gf.as_deref().is_none_or(|g| !is_nobody(g))
     }
 
     pub fn player_notes(&self) -> impl Iterator<Item = &Note> {
@@ -820,7 +989,7 @@ impl Chart {
 }
 
 fn parse_root(text: &str) -> Result<Value, serde_json::Error> {
-    serde_json::from_str(text.trim_start_matches('\u{feff}'))
+    crate::compat::parse_chart(text)
 }
 
 /// Seções derivadas do `FocusCamera` (v2.0 e Codename não têm seções).
@@ -878,6 +1047,7 @@ struct CneLine {
     /// Sempre >= 1.
     key_count: i64,
     vocals_suffix: Option<String>,
+    across: f32,
 }
 
 /// `null` ou tipo errado = lista vazia.
@@ -904,6 +1074,7 @@ fn cne_lines<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<CneLine>, D::
                 characters: characters.filter_map(Value::as_str).filter(|c| !c.is_empty()).map(str::to_owned).collect(),
                 key_count: int("keyCount").filter(|k| *k > 0).unwrap_or(4),
                 vocals_suffix: text("vocalsSuffix"),
+                across: v.get("strumLinePos").and_then(Value::as_f64).filter(|p| p.is_finite()).unwrap_or(0.5).clamp(-2.0, 3.0) as f32,
                 notes: match v.get_mut("notes").map(Value::take) {
                     Some(Value::Array(a)) => a,
                     _ => Vec::new(),
@@ -957,6 +1128,42 @@ impl CneRoles {
         };
         let targets = lines.iter().enumerate().map(target).collect();
         Self { player, opponent, gf, targets }
+    }
+
+    /// O ponto do cenário de quem ocupa cada lugar. Os três são sempre diferentes.
+    fn spots(&self, lines: &[CneLine]) -> [usize; 3] {
+        let of = |i: Option<usize>| i.and_then(|i| spot_of(lines.get(i)?));
+        let mut out = [None; 3];
+        for (seat, line) in [self.player, self.opponent, self.gf].into_iter().enumerate() {
+            let want = of(line);
+            if !out.contains(&want) {
+                out[seat] = want;
+            }
+        }
+        for seat in 0..3 {
+            if out[seat].is_none() {
+                out[seat] = [seat, 0, 1, 2].into_iter().find(|s| !out.contains(&Some(*s)));
+            }
+        }
+        out.map(|s| s.unwrap_or_default())
+    }
+
+    /// O lugar da cena que a linha `i` ocupa.
+    fn seat(&self, i: usize) -> usize {
+        use crate::stage_setup::{GIRLFRIEND, OPPONENT, PLAYER};
+        let i = Some(i);
+        [(self.player, PLAYER), (self.opponent, OPPONENT), (self.gf, GIRLFRIEND)].iter().find(|s| s.0 == i).map_or(crate::codename_xml::EXTRA, |s| s.1)
+    }
+}
+
+/// O ponto do cenário que a linha pede pelo nome.
+fn spot_of(l: &CneLine) -> Option<usize> {
+    use crate::stage_setup::{GIRLFRIEND, OPPONENT, PLAYER};
+    match l.position.as_deref()? {
+        "boyfriend" => Some(PLAYER),
+        "dad" => Some(OPPONENT),
+        "girlfriend" => Some(GIRLFRIEND),
+        _ => None,
     }
 }
 
@@ -1018,6 +1225,58 @@ impl BpmMap {
     }
 }
 
+/// Compassos dos `Time Signature Change`, e o pulso da câmera contado neles: com um compasso que não é 4/4, a Codename pulsa uma vez
+/// por compasso em vez de a cada quatro beats.
+fn cne_measures(events: &mut Vec<SongEvent>, bpm: &[BpmChange]) -> Vec<(f64, f64)> {
+    let clock = crate::rhythm::Conductor::from_changes(bpm.to_vec());
+    let step_of = |ms: f64| (clock.step_at(ms.max(0.0)) * 100.0).round() / 100.0;
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    for e in events.iter().filter(|e| e.kind == "Time Signature Change") {
+        let num = |i: usize| e.value.get("params").and_then(|p| p.get(i)?.as_f64()).filter(|v| (1.0..=64.0).contains(v));
+        let (Some(above), below) = (num(0), num(1).unwrap_or(4.0)) else { continue };
+        // Um beat daqui é uma semínima.
+        out.push((step_of(e.time_ms), above * 4.0 / below));
+    }
+    if out.iter().all(|m| m.1 == 4.0) {
+        // Os que a música não tem continuam contados em 4/4.
+        events.iter_mut().for_each(|e| drop(e.value.as_object_mut().and_then(|o| o.remove("measures"))));
+        return Vec::new();
+    }
+    // `(compassos, força)`, enquanto o pulso é contado em compassos.
+    let mut pulse = Some((1.0, 1.0));
+    let (mut beats, mut from, mut extra) = (4.0, 0.0, Vec::new());
+    for e in events.iter_mut() {
+        if e.kind == "SetCameraBop" {
+            let force = e.value.get("intensity").and_then(Value::as_f64).unwrap_or(1.0);
+            pulse = e.value.get("measures").and_then(Value::as_f64).map(|n| (n, force));
+            if let Some((n, _)) = pulse {
+                (e.value["rate"], e.value["offset"]) = ((n * beats).into(), (-from / 4.0).into());
+            }
+        } else if e.kind == "Time Signature Change" {
+            let at = step_of(e.time_ms);
+            let Some(m) = out.iter().find(|m| m.0 == at) else { continue };
+            (from, beats) = *m;
+            if let Some((n, force)) = pulse {
+                let value = serde_json::json!({"rate": n * beats, "intensity": force, "offset": -from / 4.0});
+                extra.push(SongEvent { time_ms: e.time_ms, kind: "SetCameraBop".into(), value });
+            }
+        }
+    }
+    events.extend(extra);
+    events.sort_by(|a, b| a.time_ms.total_cmp(&b.time_ms));
+    out
+}
+
+/// Como a câmera vai até o alvo de um evento da Codename: `suave?`, steps, curva e direção. `CLASSIC` é a perseguição comum.
+fn cne_glide(v: &mut Value, smooth: Option<bool>, steps: Option<f64>, ease: Option<&str>, dir: Option<&str>) {
+    if smooth == Some(false) {
+        v["glide"] = 0.0.into();
+    } else if let Some(e) = ease.filter(|e| !e.is_empty() && *e != "CLASSIC") {
+        v["glide"] = steps.filter(|s| s.is_finite()).unwrap_or(4.0).clamp(0.0, 4096.0).into();
+        (v["glideEase"], v["glideDir"]) = (e.into(), dir.unwrap_or("In").into());
+    }
+}
+
 /// Evento da Codename (`{"name", "time", "params"}`), ou da Psych (lista) num `events.json`
 /// convertido. O que a cena entende sai no nome dela, com o original em `psych` para os scripts;
 /// o resto passa com os `params` e `value1`/`value2` (os dois primeiros). BPM vai para `bpm`.
@@ -1043,7 +1302,17 @@ fn cne_event(e: &Value, targets: &[i64], bpm: &mut BpmMap) -> Vec<SongEvent> {
     let target = || num(0).filter(|i| *i >= 0.0).and_then(|i| targets.get(i as usize)).copied();
 
     let native = match name {
-        "Camera Movement" => target().map(|t| ("FocusCamera", serde_json::json!({"char": t}))),
+        // `[strumline, suave?, steps, curva, direção, x, y]`
+        "Camera Movement" => target().map(|t| {
+            let mut v = serde_json::json!({"char": t});
+            if let (x, y) = (num(5).unwrap_or(0.0), num(6).unwrap_or(0.0))
+                && (x, y) != (0.0, 0.0)
+            {
+                (v["x"], v["y"]) = (x.into(), y.into());
+            }
+            cne_glide(&mut v, flag(1), num(2), text(3), text(4));
+            ("FocusCamera", v)
+        }),
         "Play Animation" => target().zip(text(1)).map(|(t, anim)| {
             let who = match t {
                 FOCUS_PLAYER => "bf",
@@ -1052,13 +1321,57 @@ fn cne_event(e: &Value, targets: &[i64], bpm: &mut BpmMap) -> Vec<SongEvent> {
             };
             ("PlayAnimation", serde_json::json!({"anim": anim, "target": who}))
         }),
-        // Só a câmera do jogo e zoom absoluto; sem `mode`, a Codename usa o do stage.
-        "Camera Zoom" if text(2) != Some("camHUD") && flag(7) != Some(true) => num(1).map(|zoom| {
+        // Só a câmera do jogo; sem `mode`, a Codename usa o do stage. O último valor: multiplica o zoom de agora.
+        "Camera Zoom" if text(2) != Some("camHUD") => num(1).map(|zoom| {
             let ease = text(4).unwrap_or("linear");
             let instant = flag(0) == Some(false) || ease == "CLASSIC";
             let duration = if instant { 0.0 } else { num(3).unwrap_or(4.0) };
             let mode = if text(6) == Some("direct") { "direct" } else { "stage" };
-            ("ZoomCamera", serde_json::json!({"zoom": zoom, "duration": duration, "ease": ease, "easeDir": text(5).unwrap_or("In"), "mode": mode}))
+            ("ZoomCamera", serde_json::json!({"zoom": zoom, "duration": duration, "ease": ease, "easeDir": text(5).unwrap_or("In"), "mode": mode, "times": flag(7) == Some(true)}))
+        }),
+        // `[suave?, velocidade, steps, curva, direção, multiplica a do chart?]`
+        "Scroll Speed Change" => num(1).filter(|v| *v > 0.0).map(|v| {
+            let ease = text(3).unwrap_or("linear");
+            let duration = if flag(0) == Some(false) { 0.0 } else { num(2).unwrap_or(4.0).max(0.0) };
+            ("ScrollSpeed", serde_json::json!({"scroll": v, "duration": duration, "ease": ease, "easeDir": text(4).unwrap_or("In"), "absolute": flag(5) != Some(true)}))
+        }),
+        // `[x, y, suave?, steps, curva, direção, soma ao ponto de agora?]`: a cena resolve a soma, porque é ela que sabe o ponto.
+        "Camera Position" => num(0).zip(num(1)).map(|(x, y)| {
+            let mut v = serde_json::json!({"char": -1, "x": x, "y": y});
+            if flag(6) == Some(true) {
+                v["by"] = true.into();
+            }
+            cne_glide(&mut v, flag(2), num(3), text(4), text(5));
+            ("FocusCamera", v)
+        }),
+        // `[a cada quantos, força, unidade, atraso]`
+        "Camera Modulo Change" => num(0).map(|every| {
+            let beats = match text(2) {
+                Some("STEP") => 0.25,
+                Some("MEASURE") => 4.0,
+                _ => 1.0,
+            };
+            let mut v = serde_json::json!({"rate": every * beats, "intensity": num(1).unwrap_or(1.0), "offset": num(3).unwrap_or(0.0) * beats});
+            if text(2) == Some("MEASURE") {
+                v["measures"] = every.into();
+            }
+            ("SetCameraBop", v)
+        }),
+        "Camera Bop" => num(0).map(|force| ("Camera Bop", serde_json::json!({"force": force}))),
+        // `[some?, cor, steps, câmera]`
+        "Camera Flash" => {
+            let color = num(1).unwrap_or(-1.0) as i64 as u32 & 0xFF_FFFF;
+            Some(("Camera Flash", serde_json::json!({"out": flag(0).unwrap_or(false), "color": color, "steps": num(2).unwrap_or(4.0), "hud": text(3) == Some("camHUD")})))
+        }
+        // `[ao cantar, parado, strumline]`
+        "Alt Animation Toggle" => num(2).filter(|i| *i >= 0.0).and_then(|i| targets.get(i as usize)).map(|t| {
+            let who = ["bf", "dad", "gf"][(*t).clamp(0, 2) as usize];
+            ("Alt Animation Toggle", serde_json::json!({"target": who, "sing": flag(0).unwrap_or(false), "idle": flag(1).unwrap_or(false)}))
+        }),
+        // `[strumline, personagem, qual da linha, troca o ícone?]`: só o primeiro de cada linha tem lugar na cena.
+        "Change Character" if num(2).unwrap_or(0.0) == 0.0 => target().zip(text(1)).map(|(t, id)| {
+            let who = ["bf", "dad", "gf"][t.clamp(0, 2) as usize];
+            ("Change Character", serde_json::json!({"who": who, "id": id}))
         }),
         "BPM Change" | "Continuous BPM Change" => {
             if let Some(b) = num(0).filter(|b| *b > 0.0) {
@@ -1076,8 +1389,9 @@ fn cne_event(e: &Value, targets: &[i64], bpm: &mut BpmMap) -> Vec<SongEvent> {
         }
         None => (name, serde_json::json!({})),
     };
-    value["value1"] = ev_str(params.first()).into();
-    value["value2"] = ev_str(params.get(1)).into();
+    // `Change Character` já é um evento da cena: os valores saem na ordem dela (quem, por quem).
+    let swap = value.get("who").cloned().zip(value.get("id").cloned());
+    (value["value1"], value["value2"]) = swap.unwrap_or_else(|| (ev_str(params.first()).into(), ev_str(params.get(1)).into()));
     value["params"] = params.into();
     vec![SongEvent { time_ms, kind: kind.to_string(), value }]
 }
@@ -1457,7 +1771,7 @@ mod tests {
             {"type": 0, "position": "girlfriend", "characters": ["gf"], "notes": []},
             {"type": 1, "characters": ["bf"], "notes": []}], "events": null, "noteTypes": null}"#;
         let c = Chart::from_codename(tut, None, None, "tutorial").unwrap();
-        assert_eq!((c.player2.as_deref(), c.gf.as_deref()), (Some("gf"), None));
+        assert_eq!((c.player2.as_deref(), c.gf.as_deref()), (Some("gf"), Some("")));
         assert!(c.events.is_empty());
         // Primeira strumline = jogador: a câmera começa nele, e os índices dos eventos seguem as
         // linhas do arquivo mesmo com uma inválida no meio.

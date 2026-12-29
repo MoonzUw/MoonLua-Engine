@@ -187,6 +187,8 @@ pub struct NoteSkinOf<T> {
     scales: (f32, f32),
     /// Só para a grade; as peças do Sparrow usam [`HoldShape::LEGACY`].
     grid_shape: HoldShape,
+    /// Escala das peças do rabo numa folha.
+    hold_scale: f32,
     pub frames: NoteFrames,
 }
 
@@ -201,6 +203,34 @@ impl<T> NoteSkinOf<T> {
     }
 }
 
+/// O que cada casa da grade é, linha a linha, com os nomes que uma folha da Psych teria.
+const GRID_NOTES: &[&str] = &[
+    "arrowLEFT0000", "arrowDOWN0000", "arrowUP0000", "arrowRIGHT0000", "purple0000", "blue0000", "green0000", "red0000",
+    "left press0000", "down press0000", "up press0000", "right press0000", "left confirm0000", "down confirm0000", "up confirm0000", "right confirm0000",
+    "left confirm0001", "down confirm0001", "up confirm0001", "right confirm0001",
+];
+const GRID_TAILS: &[&str] = &[
+    "purple hold piece0000", "blue hold piece0000", "green hold piece0000", "red hold piece0000", "pruple end hold0000", "blue hold end0000", "green hold end0000",
+    "red hold end0000",
+];
+
+/// As casas de uma grade de notas sem XML.
+pub(crate) fn grid_notes(tex: Tex) -> SparrowAtlas {
+    grid_atlas(tex, GRID_NOTES, 5)
+}
+
+fn grid_atlas(tex: Tex, names: &[&str], rows: u32) -> SparrowAtlas {
+    grid_cells(tex, names, rows, None)
+}
+
+fn grid_cells(tex: Tex, names: &[&str], rows: u32, part: Option<[f32; 2]>) -> SparrowAtlas {
+    let (w, h) = ((tex.w / 4.0).floor(), (tex.h / rows as f32).floor());
+    let [dx, shown] = part.filter(|[x, w2]| *x >= 0.0 && *w2 >= 1.0 && x + w2 <= w).unwrap_or([0.0, w]);
+    let sub = |(i, n): (usize, &&str)| format!(r#"<SubTexture name="{n}" x="{}" y="{}" width="{shown}" height="{h}"/>"#, (i % 4) as f32 * w + dx, (i / 4) as f32 * h);
+    let xml = format!("<TextureAtlas>{}</TextureAtlas>", names.iter().enumerate().map(sub).collect::<String>());
+    SparrowAtlas::parse(&xml).unwrap_or_default()
+}
+
 /// Skin do contrato [`crate::gfx`] (texturas de um [`TextureStore`]: `WgpuPainter` ou `MqPainter2D`).
 pub type NoteSkin2D = NoteSkinOf<Tex>;
 
@@ -213,6 +243,7 @@ impl<T> Default for NoteSkinOf<T> {
             hold_grid: None,
             scales: (NOTE_SCALE, NOTE_SCALE),
             grid_shape: HoldShape::FUNKIN,
+            hold_scale: NOTE_SCALE,
             frames: NoteFrames::default(),
         }
     }
@@ -348,7 +379,7 @@ impl<T: SkinTexture> NoteSkinOf<T> {
             Some(e) => sheet.atlas.frame_clamped(e).map_or(src_body, |f| [f.x, f.y, f.width, f.height]),
             None => src_body,
         };
-        Some((&sheet.texture, hold_parts(src_body, src_end, x, start, tail, HoldShape::LEGACY)))
+        Some((&sheet.texture, hold_parts(src_body, src_end, x, start, tail, HoldShape { scale: self.hold_scale, ..HoldShape::LEGACY })))
     }
 }
 
@@ -357,6 +388,46 @@ impl NoteSkin2D {
     /// (host wgpu) ou um store falso (testes).
     pub fn load_with(store: &mut dyn TextureStore) -> Self {
         Self::load_using(&mut |p| load_tex(store, p).map_err(|e| e.to_string()))
+    }
+
+    /// Skin de uma folha só, no formato `NOTE_assets` da Psych (`images/<name>.png` + `.xml`). `None` = usar a comum: a folha não
+    /// existe, não abriu ou não tem as quatro direções.
+    pub fn load_sheet_with(store: &mut dyn TextureStore, name: &str) -> Option<Self> {
+        let no = |why: &str| crate::song::warn_once(format!("[noteskin] WARN folha=\"{name}\": {why}; valem as setas comuns"));
+        let Some(png) = crate::stage::find_layer_image(name, None) else {
+            no("não existe");
+            return None;
+        };
+        let atlas = SparrowAtlas::from_file(png.with_extension("xml")).map_err(|e| no(&e.to_string())).ok()?;
+        let full = NoteFrames::resolve_notes(&atlas).iter().all(Option::is_some) && NoteFrames::resolve_strums(&atlas).iter().all(|s| s.0.is_some());
+        if !full {
+            no("faltam direções no XML");
+            return None;
+        }
+        let tex = load_tex_filter(store, &png, pixel_filter(false)).map_err(|e| no(&e.to_string())).ok()?;
+        Some(Self::from_parts(Some((atlas.clone(), tex)), Some((atlas.clone(), tex)), Some((atlas, tex)), None))
+    }
+
+    /// Skin em grade da Psych (`images/<name>.png`, 4 colunas por 5 linhas: receptoras, notas, aperto e dois quadros de acerto; o
+    /// rabo em `<name>ENDS.png`, 4 por 2). `tail` é a faixa `[x, largura]` desenhada em cada casa do rabo, quando sobra margem de um
+    /// lado só. `None` = usar a comum.
+    pub fn load_grid_with(store: &mut dyn TextureStore, name: &str, scale: f32, tail: Option<[f32; 2]>, tails: Option<&str>) -> Option<Self> {
+        let no = |why: &str| crate::song::warn_once(format!("[noteskin] WARN grade=\"{name}\": {why}; valem as setas comuns"));
+        let mut open = |name: &str| {
+            let png = crate::stage::find_layer_image(name, None)?;
+            load_tex_filter(store, &png, pixel_filter(true)).map_err(|e| no(&e.to_string())).ok()
+        };
+        let Some(tex) = open(name) else {
+            no("não existe");
+            return None;
+        };
+        let atlas = grid_atlas(tex, GRID_NOTES, 5);
+        let ends = tails.map_or_else(|| format!("{name}ENDS"), str::to_owned);
+        let tail = open(&ends).map(|t| (grid_cells(t, GRID_TAILS, 2, tail), t));
+        let mut skin = Self::from_parts(Some((atlas.clone(), tex)), Some((atlas, tex)), tail, None);
+        let scale = if scale.is_finite() && scale > 0.0 { scale } else { 6.0 };
+        (skin.scales, skin.hold_scale) = ((scale, scale), scale);
+        Some(skin)
     }
 
     /// Skin do `noteStyle` `id`. `None` = usar a comum: é o estilo `funkin`, o JSON não existe ou nenhuma imagem dele
@@ -522,7 +593,7 @@ fn style_chain(id: &str) -> Vec<serde_json::Value> {
     while let Some(id) = next.take().filter(|i| !i.is_empty() && !i.contains(['/', '\\']) && !seen.contains(i)) {
         let rel = format!("data/notestyles/{id}.json");
         let Some(text) = assets::find_asset(&rel).and_then(|p| std::fs::read_to_string(p).ok()) else { break };
-        let json = match serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}')) {
+        let json = match crate::json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}')) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("[noteskin] {rel}: {e}");
@@ -539,7 +610,7 @@ fn style_chain(id: &str) -> Vec<serde_json::Value> {
 }
 
 /// Quadro `index` centrado em `center` (com `frameX/frameY` e quadros girados do Sparrow).
-fn frame_centered(atlas: &SparrowAtlas, index: usize, center: Vec2, scale: f32) -> Option<FrameQuad> {
+pub(crate) fn frame_centered(atlas: &SparrowAtlas, index: usize, center: Vec2, scale: f32) -> Option<FrameQuad> {
     let f = atlas.frame_clamped(index)?;
     let src = Some([f.x, f.y, f.width, f.height]);
     let logical = f.logical_size() * scale;
@@ -638,6 +709,25 @@ mod tests {
         // Direção ausente fica vazia (fallback geométrico).
         assert_eq!(strums[2].0, None);
         assert!(strums[2].1.is_empty());
+    }
+
+    #[test]
+    fn a_grid_without_xml_is_cut_by_the_psych_order() {
+        let tex = |w, h| Tex { id: crate::gfx::TexId(3), w, h };
+        let atlas = grid_notes(tex(68.0, 85.0));
+        let notes = NoteFrames::resolve_notes(&atlas);
+        assert!(notes.iter().all(Option::is_some) && NoteFrames::resolve_strums(&atlas).iter().all(|s| s.0.is_some()));
+        let f = atlas.frame_clamped(notes[3].unwrap()).unwrap();
+        assert_eq!([f.x, f.y, f.width, f.height], [51.0, 17.0, 17.0, 17.0], "a direita é a última da segunda linha");
+        // O rabo: a casa inteira, ou só a faixa pintada dela. Uma faixa que não cabe é ignorada.
+        let tail = |part| {
+            let a = grid_cells(tex(240.0, 12.0), GRID_TAILS, 2, part);
+            let (body, end) = NoteFrames::resolve_holds(&a)[1];
+            [body, end].map(|i| a.frame_clamped(i.unwrap()).map(|f| [f.x, f.y, f.width]).unwrap())
+        };
+        assert_eq!(tail(None), [[60.0, 0.0, 60.0], [60.0, 6.0, 60.0]]);
+        assert_eq!(tail(Some([3.0, 25.0])), [[63.0, 0.0, 25.0], [63.0, 6.0, 25.0]]);
+        assert_eq!(tail(Some([40.0, 30.0])), tail(None));
     }
 
     #[test]

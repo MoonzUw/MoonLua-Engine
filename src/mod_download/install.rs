@@ -2,15 +2,18 @@
 //!
 //! O mod só aparece em `mods/` depois de inteiro (um `rename` no fim). Erro ou cancelamento apagam a pasta temporária e
 //! deixam a versão anterior como estava.
+//!
+//! Um pacote com um jogo completo passa por [`super::import`]; uma pasta de mod entra como veio, menos os programas. O que a engine
+//! acrescentou à versão anterior ([`crate::mods::OVERLAY`]) é guardado antes da troca.
 
 use super::api::{profile_url, ModEntry, RemoteFile};
 use super::net::Http;
-use super::{unzip, Cancel, DlError, Phase, Progress, Result};
+use super::{archive, import, Cancel, DlError, Phase, Progress, Result};
 use crate::mods::{CODENAME_META, CONTENT_DIRS, MERGE_DIR, PACK_JSON, POLYMOD_META};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -177,8 +180,7 @@ fn find_root(extracted: &Path) -> Result<PathBuf> {
     let mut root = extracted.to_path_buf();
     loop {
         let l = list(&root)?;
-        let marker = |n: &String| [PACK_JSON, POLYMOD_META, CODENAME_META].iter().any(|m| m.eq_ignore_ascii_case(n));
-        if l.dirs.iter().any(|d| is_content_dir(d)) || l.files.iter().any(marker) {
+        if is_mod_root(&l) {
             return Ok(root);
         }
         if l.files.iter().any(|f| has_ext(f, &["exe", "apk", "ipa", "dmg", "appimage"])) {
@@ -228,6 +230,12 @@ impl Staging {
     }
 }
 
+/// Já é a raiz de um mod: tem uma pasta de conteúdo ou um arquivo de metadados.
+fn is_mod_root(l: &Listing) -> bool {
+    let marker = |n: &String| [PACK_JSON, POLYMOD_META, CODENAME_META].iter().any(|m| m.eq_ignore_ascii_case(n));
+    l.dirs.iter().any(|d| is_content_dir(d)) || l.files.iter().any(marker)
+}
+
 impl Drop for Staging {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -253,9 +261,11 @@ fn target_dir(mods_dir: &Path, m: &ModEntry) -> Result<PathBuf> {
         }
     }
     let base = slug(&m.name, m.id);
-    [base.clone(), format!("{base}-{}", m.id)]
-        .into_iter()
+    let ids = if m.id == 0 { (2..100).map(|n| format!("{base}-{n}")).collect() } else { vec![format!("{base}-{}", m.id)] };
+    std::iter::once(base)
+        .chain(ids)
         .map(|n| mods_dir.join(n))
+        // Uma pasta apagada à mão pode ter deixado os arquivos da engine: eles são dela, não de outro mod.
         .find(|p| fs::symlink_metadata(p).is_err())
         .ok_or_else(|| DlError::Io("ja existe uma pasta com o nome deste mod em mods/".into()))
 }
@@ -278,20 +288,157 @@ pub fn download_and_install(
     let staging = Staging::new(mods_dir)?;
     let zip = staging.0.join("pacote.zip");
     download(http, f, &zip, cancel, progress)?;
-    check_magic(&zip)?;
+    let source = import::Source { name: m.name.clone(), kind: SOURCE, gb_id: Some(m.id) };
+    let root = unpack(&zip, &staging, &source, cancel, progress)?;
+    fs::remove_file(&zip)?;
+    put_in_place(mods_dir, &staging, &root, m, Meta::new(m, f), cancel)
+}
+
+/// Instala um pacote ou a pasta de um jogo que já está neste computador. `entry` = o mod do GameBanana de que ele é um mirror.
+pub fn install_local(mods_dir: &Path, source: &Path, entry: Option<&ModEntry>, cancel: &Cancel, progress: &mut dyn FnMut(Progress)) -> Result<Installed> {
+    let stem = if source.is_dir() { source.file_name() } else { source.file_stem() };
+    let file = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let own = ModEntry { name: super::api::clean(&stem.map(|n| n.to_string_lossy().replace(['_', '+'], " ")).unwrap_or_default()), ..Default::default() };
+    let m = entry.unwrap_or(&own);
+    let from = import::Source { name: m.name.clone(), kind: if entry.is_some() { "mirror" } else { "local" }, gb_id: entry.map(|e| e.id) };
+    let staging = Staging::new(mods_dir)?;
+    install_from(mods_dir, source, file, m, &from, entry.is_none(), staging, cancel, progress)
+}
+
+/// Baixa o arquivo de um mirror do MediaFire para `mods/.staging/` e instala.
+pub fn install_mirror(http: &dyn Http, mods_dir: &Path, url: &str, entry: Option<&ModEntry>, cancel: &Cancel, progress: &mut dyn FnMut(Progress)) -> Result<Installed> {
+    let staging = Staging::new(mods_dir)?;
+    // O nome do arquivo está no próprio link: `/file/<chave>/<nome>/file`.
+    let path = url.split(['?', '#']).next().unwrap_or_default().trim_end_matches('/').trim_end_matches("/file");
+    let file = super::api::clean(&percent_decode(path.rsplit('/').next().unwrap_or_default()));
+    let own = ModEntry { name: file.rsplit_once('.').map_or(file.as_str(), |f| f.0).replace(['_', '+'], " "), ..Default::default() };
+    let m = entry.unwrap_or(&own);
+    let from = import::Source { name: m.name.clone(), kind: "mirror", gb_id: entry.map(|e| e.id) };
+    let package = staging.0.join("pacote.zip");
+    super::mediafire::download(http, url, &package, MAX_DOWNLOAD, cancel, progress)?;
+    install_from(mods_dir, &package, file, m, &from, entry.is_none(), staging, cancel, progress)
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let (mut out, mut i) = (Vec::with_capacity(b.len()), 0);
+    while i < b.len() {
+        let hex = (b[i] == b'%').then(|| s.get(i + 1..i + 3)).flatten().and_then(|h| u8::from_str_radix(h, 16).ok());
+        out.push(hex.unwrap_or(b[i]));
+        i += if hex.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// O resto da instalação de um pacote ou pasta que já está no disco. `alone` = não se sabe de que mod do GameBanana é.
+#[allow(clippy::too_many_arguments)]
+fn install_from(
+    mods_dir: &Path,
+    source: &Path,
+    file: String,
+    m: &ModEntry,
+    from: &import::Source,
+    alone: bool,
+    staging: Staging,
+    cancel: &Cancel,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<Installed> {
+    let root = if source.is_dir() {
+        let root = staging.0.join("mod");
+        import::import_with(source, &root, from, cancel, progress)?;
+        root
+    } else {
+        unpack(source, &staging, from, cancel, progress)?
+    };
+    let remote = RemoteFile { id: 0, name: file, size: 0, version: String::new(), description: String::new(), unscanned: true, blocked: None };
+    let mut meta = Meta::new(m, &remote);
+    if alone {
+        (meta.source, meta.url) = ("local".into(), String::new());
+    }
+    put_in_place(mods_dir, &staging, &root, m, meta, cancel)
+}
+
+/// Extrai `package` e devolve a pasta do mod: a que veio nele, ou a montada a partir do jogo completo.
+fn unpack(package: &Path, staging: &Staging, source: &import::Source, cancel: &Cancel, progress: &mut dyn FnMut(Progress)) -> Result<PathBuf> {
     let files = staging.0.join("arquivos");
     fs::create_dir(&files)?;
-    unzip::extract(&zip, &files, cancel, &mut |done, total| progress(Progress { phase: Phase::Extract, done, total }))?;
-    fs::remove_file(&zip)?;
-
+    let out_of_disk = std::cell::RefCell::new(Vec::new());
+    let keep = |p: &Path| {
+        let ok = !import::is_binary(p);
+        if !ok {
+            out_of_disk.borrow_mut().push(p.to_path_buf());
+        }
+        ok
+    };
+    let left = archive::extract(package, &files, &keep, cancel, &mut |done, total| progress(Progress { phase: Phase::Extract, done, total }))?;
+    let links = import::only_links(&files);
+    if !links.is_empty() {
+        return Err(DlError::OnlyLinks(links));
+    }
+    // Uma pasta de mod que tenha um `assets/` dentro continua a ser uma pasta de mod.
+    let game = import::find_game(&files, left > 0).filter(|g| {
+        g.ancestors().take_while(|a| a.starts_with(&files)).all(|a| list(a).is_ok_and(|l| !is_mod_root(&l)))
+    });
+    if let Some(game) = game {
+        let root = staging.0.join("mod");
+        let mut r = import::collect(&game, &root, true, cancel, progress)?;
+        r.discarded += left;
+        import::finish(&root, source, &mut r)?;
+        return Ok(root);
+    }
     let root = find_root(&files)?;
-    let meta = Meta::new(m, f);
+    let mut dropped = out_of_disk.into_inner();
+    dropped.extend(import::remove_binaries(&root)?);
+    dropped.sort();
+    dropped.dedup();
+    if !dropped.is_empty() {
+        eprintln!("[mods] WARN: {}: {} programa(s) do pacote ficaram de fora; o mod continua ativo", source.name, dropped.len());
+        report_dropped(&root, &source.name, &dropped).iter().for_each(|l| eprintln!("{l}"));
+    }
+    Ok(root)
+}
+
+/// Uma linha por programa que ficou de fora: o que é, por que não roda, e quem no mod o chama.
+fn report_dropped(root: &Path, name: &str, dropped: &[PathBuf]) -> Vec<String> {
+    const MAX: usize = 12;
+    let mut out: Vec<String> = dropped
+        .iter()
+        .take(MAX)
+        .map(|p| {
+            let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            let what = match ext.as_str() {
+                "ndll" | "dll" | "so" | "dylib" => "biblioteca nativa",
+                _ => "executável",
+            };
+            // `ndllexample.ndll` e `ndllexample-debug.dll` são chamadas pelo nome sem extensão.
+            let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let users = crate::script_entry::callers(root, &stem);
+            let effect = match users.as_slice() {
+                [] => "nenhum script do mod a chama".to_owned(),
+                l => format!("chamada em {}; só essa função fica de fora", l.join(", ")),
+            };
+            format!("[mods] WARN: {name}: programa=\"{}\" tipo=\"{what}\" motivo=\"código de máquina de terceiros não é executado\" efeito=\"{effect}\"", p.display())
+        })
+        .collect();
+    if dropped.len() > MAX {
+        out.push(format!("[mods] WARN: {name}: e mais {}", dropped.len() - MAX));
+    }
+    out
+}
+
+/// Grava a origem em `root` e põe a pasta em `mods/`.
+fn put_in_place(mods_dir: &Path, staging: &Staging, root: &Path, m: &ModEntry, meta: Meta, cancel: &Cancel) -> Result<Installed> {
     let json = serde_json::to_vec_pretty(&meta).map_err(|e| DlError::Io(e.to_string()))?;
     fs::write(root.join(META_FILE), json)?;
 
     let target = target_dir(mods_dir, m)?;
     cancel.check()?;
-    let replaced = swap_in(&root, &target, &staging.0.join("anterior"))?;
+    match crate::mods::save_overlay(&target, root) {
+        Ok(0) => {}
+        Ok(n) => eprintln!("[mods] {n} arquivo(s) da engine guardados em mods/{}/", crate::mods::OVERLAY),
+        Err(e) => eprintln!("[mods] WARN: não guardei os arquivos da engine de {}: {e}", target.display()),
+    }
+    let replaced = swap_in(root, &target, &staging.0.join("anterior"))?;
     let folder = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     Ok(Installed { meta, folder, replaced })
 }
@@ -345,21 +492,6 @@ fn download_part(http: &dyn Http, f: &RemoteFile, to: &Path, cancel: &Cancel, pr
         return Err(DlError::Incomplete { got, want: f.size });
     }
     Ok(())
-}
-
-/// Um `.zip` que na verdade é outra coisa ganha um erro útil.
-fn check_magic(p: &Path) -> Result<()> {
-    let mut head = Vec::new();
-    fs::File::open(p)?.take(8).read_to_end(&mut head)?;
-    if head.starts_with(b"PK") {
-        Ok(())
-    } else if head.starts_with(b"Rar!") {
-        Err(DlError::Unsupported(".rar".into()))
-    } else if head.starts_with(b"7z\xBC\xAF\x27\x1C") {
-        Err(DlError::Unsupported(".7z".into()))
-    } else {
-        Err(DlError::BadZip("nao e um .zip"))
-    }
 }
 
 #[cfg(test)]
@@ -421,12 +553,28 @@ mod tests {
     }
 
     fn file(size: usize) -> RemoteFile {
-        RemoteFile { id: 9, name: "a.zip".into(), size: size as u64, version: "1".into(), description: String::new(), blocked: None }
+        RemoteFile { id: 9, name: "a.zip".into(), size: size as u64, version: "1".into(), description: String::new(), unscanned: false, blocked: None }
     }
 
     fn run(t: &Tmp, m: &ModEntry, zip: Vec<u8>) -> Result<Installed> {
         let f = file(zip.len());
         download_and_install(&Fixed(Ok(zip), usize::MAX), &t.mods(), m, &f, &Cancel::default(), &mut |_| {})
+    }
+
+    /// O log diz qual programa ficou de fora, por quê, e quem o chama. O mod entra assim mesmo.
+    #[test]
+    fn a_native_library_is_left_out_by_name_and_the_mod_stays() {
+        let t = Tmp::new("ndll");
+        let script = br#"static var f = NdllUtil.getFunction("janela", "fica_transparente", 4);"#;
+        let zip = make_zip(&[("Mod N/ndlls/janela-windows.ndll", b"MZ", 0), ("Mod N/ndlls/janela.ndll", b"MZ", 0), ("Mod N/data/global.hx", script, 0), ("Mod N/images/a.png", b"png", 0)]);
+        let i = run(&t, &entry("Mod N", "1"), zip).expect("instalar");
+        let root = t.0.join("mods").join(&i.folder);
+        assert!(root.join("data/global.hx").is_file() && !root.join("ndlls/janela.ndll").exists());
+        let l = report_dropped(&root, "Mod N", &["ndlls/janela.ndll".into(), "outra.dll".into(), "Mod.exe".into()]);
+        assert_eq!(l.len(), 3);
+        assert!(l[0].starts_with("[mods] WARN: Mod N: programa=\"ndlls/janela.ndll\"") && l[0].contains("biblioteca nativa") && l[0].contains("data/global.hx"), "{}", l[0]);
+        assert!(l[1].contains("nenhum script") && l[2].contains("executável"), "{l:?}");
+        assert_eq!(report_dropped(&root, "x", &vec![PathBuf::from("a.exe"); 40]).len(), 13);
     }
 
     #[test]
@@ -532,18 +680,70 @@ mod tests {
         assert_eq!(go(&Fixed(Err(DlError::RateLimited(5)), 99), &file(1)), DlError::RateLimited(5));
         assert!(matches!(go(&Fixed(Ok(good.clone()), 99), &file(good.len() + 1)), DlError::Incomplete { .. }));
         assert_eq!(go(&Fixed(Ok(good.clone()), 99), &file(10)), DlError::TooBig);
-        assert_eq!(go(&Fixed(Ok(b"Rar!\x1a\x07\x01\x00".to_vec()), 99), &file(8)), DlError::Unsupported(".rar".into()));
+        // Com ou sem o programa do sistema, um `.rar` estragado é um erro.
+        go(&Fixed(Ok(b"Rar!\x1a\x07\x01\x00".to_vec()), 99), &file(8));
         assert!(matches!(go(&Fixed(Ok(b"<html>".to_vec()), 99), &file(0)), DlError::BadZip(_)));
         let blocked = RemoteFile { blocked: Some(DlError::Infected), ..file(good.len()) };
         assert_eq!(go(&Fixed(Ok(good), 99), &blocked), DlError::Infected);
         for (zip, why) in [
-            (make_zip(&[("Jogo/Funkin.exe", b"MZ", 0), ("Jogo/plugins/a", b"", 0)]), "e um jogo completo"),
+            (make_zip(&[("Jogo/Funkin.exe", b"MZ", 0), ("Jogo/plugins/a", b"", 0)]), "sem pastas de conteudo"),
             (make_zip(&[("A/images/a", b"", 0), ("B/images/a", b"", 0)]), "varias pastas no pacote"),
             (make_zip(&[("foto.png", b"", 0)]), "sem pastas de conteudo"),
         ] {
             let n = zip.len();
             assert_eq!(go(&Fixed(Ok(zip), usize::MAX), &file(n)), DlError::NotAMod(why));
         }
+    }
+
+    #[test]
+    fn a_complete_game_is_imported_and_keeps_its_place() {
+        let t = Tmp::new("jogo");
+        let zip = |song: &str| {
+            let (inst, chart) = (format!("J/assets/songs/{song}/Inst.ogg"), format!("J/assets/data/{song}/{song}.json"));
+            make_zip(&[("J/Funkin.exe", b"MZ", 0), (&inst, b"i", 0), (&chart, br#"{"song":{"song":"X","bpm":100,"notes":[]}}"#, 0)])
+        };
+        let m = entry("Mario's Madness", "2");
+        let i = run(&t, &m, zip("a")).expect("importar");
+        assert_eq!((i.folder.as_str(), i.replaced), ("marios-madness", false));
+        assert!(t.read("mods/marios-madness/songs/a/Inst.ogg").is_some() && t.read("mods/marios-madness/data/a/a.json").is_some());
+        let meta: serde_json::Value = serde_json::from_str(&t.read("mods/marios-madness/meta.json").expect("meta")).expect("json");
+        assert_eq!((meta["gb_id"].as_u64(), meta["source"].as_str(), meta["imported_from_executable"].as_bool()), (Some(42), Some("gamebanana"), Some(true)));
+        assert_eq!(scan_installed(&t.mods()).len(), 1);
+        // Atualizar troca a pasta, e o que a engine acrescentou fica à parte.
+        t.write("mods/marios-madness/data/songs/a/encounters.json", "{}");
+        t.write("mods/marios-madness/images/do-usuario.png", "x");
+        assert!(run(&t, &m, zip("b")).expect("atualizar").replaced);
+        assert!(t.read("mods/marios-madness/songs/a/Inst.ogg").is_none() && t.read("mods/marios-madness/songs/b/Inst.ogg").is_some());
+        assert_eq!(t.read("mods/.overlay/marios-madness/data/songs/a/encounters.json").as_deref(), Some("{}"));
+        assert_eq!(t.names(), [".overlay", "marios-madness"]);
+    }
+
+    #[test]
+    fn local_packages_and_link_packages() {
+        let t = Tmp::new("local");
+        let pack = |name: &str, files: &[(&str, &[u8], u32)]| {
+            let p = t.0.join(name);
+            fs::write(&p, make_zip(files)).expect("zip");
+            p
+        };
+        let go = |p: &Path, e: Option<&ModEntry>| install_local(&t.mods(), p, e, &Cancel::default(), &mut |_| {});
+        let game = pack("Marios+Madness_v2.zip", &[("assets/images/a.png", b"x", 0), ("x.exe", b"MZ", 0)]);
+        // Sem dizer de que mod é: nome do arquivo, e não aparece como instalado do site.
+        let i = go(&game, None).expect("local");
+        assert_eq!((i.folder.as_str(), i.meta.source.as_str(), scan_installed(&t.mods()).len()), ("marios-madness-v2", "local", 0));
+        assert_eq!(go(&game, None).expect("outra vez").folder, "marios-madness-v2-2");
+        // Vindo da página dele: é aquele mod.
+        let i = go(&game, Some(&entry("Mario's Madness", "2"))).expect("mirror");
+        assert_eq!((i.folder.as_str(), scan_installed(&t.mods()).get(&42).map(|m| m.id)), ("marios-madness", Some(42)));
+        assert!(t.read("mods/marios-madness/meta.json").expect("meta").contains("\"mirror\""));
+        assert!(game.is_file(), "o pacote do usuário fica onde estava");
+        // Só links: o erro os leva para a tela.
+        let links = pack("links.zip", &[("LINKS/drive.txt", b"https://drive.google.com/file/d/1/view", 0)]);
+        assert!(matches!(go(&links, None), Err(DlError::OnlyLinks(l)) if l.len() == 1 && l[0].host() == "drive.google.com"));
+        // Pasta de mod com `assets/` dentro continua como veio.
+        let plain = pack("comum.zip", &[("M/pack.json", b"{}", 0), ("M/assets/images/a.png", b"x", 0), ("M/tool.exe", b"MZ", 0)]);
+        go(&plain, None).expect("comum");
+        assert!(t.read("mods/comum/assets/images/a.png").is_some() && t.read("mods/comum/tool.exe").is_none() && t.read("mods/comum/meta.json").is_none());
     }
 
     #[cfg(unix)]

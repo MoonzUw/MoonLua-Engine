@@ -43,10 +43,12 @@ use crate::assets;
 use crate::character::fill_ellipse;
 use crate::color_adjust::{AdjustStore, ColorAdjust};
 use crate::gfx::mq::color_u32;
-use crate::gfx::{Blend, RenderList, SpriteParams, Tex, TextureStore, View};
+use crate::gfx::{Align, Blend, FontId, Filter, GfxError, RenderList, SpriteParams, Tex, TexId, TextureStore, View};
 use crate::render::{VIRTUAL_H, VIRTUAL_W};
 use crate::sparrow::{load_tex_filter, pixel_filter, try_load_sheet_2d, Sprite2D};
 use crate::stage_motion::{Formula, Motion, ScriptProp};
+use crate::stage_setup::{mix, Cast, Change, Cue, SetupAnim, SetupProp, SetupText, StageSetup, Target};
+use crate::video::SongClip;
 use crate::stage_look::{SongContext, StageLook};
 use macroquad::prelude::*;
 use serde::Deserialize;
@@ -154,6 +156,28 @@ pub struct StageLayer {
     /// Repetição e movimento, nos props que o script do cenário cria.
     #[serde(skip)]
     pub motion: Motion,
+    /// Na câmera da tela, por cima do mundo pronto (cortina de uma troca de fundo).
+    #[serde(skip)]
+    pub screen: bool,
+    #[serde(skip)]
+    pub over_notes: bool,
+    #[serde(skip)]
+    pub mirror: Option<crate::stage_setup::Mirror>,
+    /// Parte de um personagem ([`Host`]).
+    #[serde(skip)]
+    pub owner: Option<Box<crate::stage_setup::BodyPart>>,
+    /// Quadro de uma imagem em grade, sem XML.
+    #[serde(skip)]
+    pub grid: Option<[f32; 2]>,
+    /// Texto no lugar de uma imagem (telas de derrota dos mods).
+    #[serde(skip)]
+    pub text: Option<SetupText>,
+    /// Tamanho do vídeo que passa nele.
+    #[serde(skip)]
+    pub video_size: Option<[f32; 2]>,
+    /// Barra que enche, no lugar do retângulo.
+    #[serde(skip)]
+    pub bar: Option<crate::stage_setup::Bar>,
 }
 
 /// Palco do V-Slice para músicas cujo cenário é de um pacote que não está instalado, do melhor para o mais simples.
@@ -208,6 +232,13 @@ pub struct LayerAnim {
 }
 
 impl StageLayer {
+    /// Uma imagem no canto do mundo, sem substituto se ela faltar.
+    pub(crate) fn blank(image: &str) -> Self {
+        let mut l = Self::builtin(image, 0.0, 0.0, 1.0, 1.0, LayerFallback::Solid { w: 0.0, h: 0.0, color: [0; 3] });
+        l.fallback = None;
+        l
+    }
+
     fn builtin(image: &str, x: f32, y: f32, scroll: f32, scale: f32, fallback: LayerFallback) -> Self {
         Self {
             image: image.into(),
@@ -234,6 +265,12 @@ impl StageLayer {
             adjust: None,
             color: WHITE_RGB,
             motion: Motion::default(),
+            screen: false,
+            over_notes: false,
+            mirror: None, owner: None, grid: None,
+            text: None,
+            video_size: None,
+            bar: None,
         }
     }
 
@@ -266,6 +303,52 @@ impl StageLayer {
             }];
         }
         l
+    }
+
+    /// Prop que a montagem do script calculou: a posição já é a do canto desenhado.
+    fn from_setup(p: &SetupProp) -> Self {
+        let none = LayerFallback::Solid { w: 0.0, h: 0.0, color: [0; 3] };
+        let mut l = Self::builtin(&p.image, p.pos[0], p.pos[1], 1.0, 1.0, none);
+        l.fallback = p.solid.map(|([w, h], color)| LayerFallback::Solid { w: w * p.scale[0], h: h * p.scale[1], color });
+        (l.scroll, l.z, l.alpha, l.blend, l.pixel, l.flip_x, l.flip_y) = (p.scroll, p.z, p.alpha, p.blend, p.pixel, p.flip_x, p.flip_y);
+        l.scale = if p.solid.is_some() { [1.0, 1.0] } else { p.scale };
+        l.color = p.color.unwrap_or(WHITE_RGB);
+        (l.motion.repeat, l.motion.velocity, l.motion.gap) = (p.repeat, p.velocity, p.gap);
+        l.owner = p.owner.clone().map(Box::new);
+        l.grid = p.grid;
+        l.dance_every = p.dance_every;
+        (l.angle, l.text) = (p.angle, p.text.clone());
+        l.video_size = p.video.as_ref().map(|v| v.size);
+        (l.bar, l.adjust) = (p.bar, p.adjust);
+        if p.screen {
+            (l.screen, l.scroll) = (true, [1.0, 1.0]);
+            (l.over_notes, l.mirror) = (p.over_notes, p.mirror);
+        }
+        let anim = |name: &str, a: &SetupAnim| LayerAnim {
+            name: name.into(),
+            prefix: a.prefix.clone(),
+            looped: a.looped,
+            frame_indices: a.indices.clone(),
+            frame_rate: Some(a.fps),
+            offsets: None,
+        };
+        l.animations = p.anims.iter().map(|(n, a)| anim(n, a)).collect();
+        for a in &mut l.animations {
+            a.offsets = p.anim_offsets.iter().find(|o| o.0 == a.name).map(|o| o.1);
+        }
+        if let Some((_, a)) = p.anims.first() {
+            l.anim_type = Some(if p.atlas { "animateatlas" } else { "sparrow" }.into());
+            // Quem dança no beat repete a que está tocando.
+            if p.dance_every > 0.0 && !l.has_anim("danceLeft") && !l.has_anim("idle") {
+                l.animations.push(anim("idle", a));
+            }
+        }
+        l
+    }
+
+    /// Precisa de uma imagem do disco para aparecer?
+    fn is_picture(&self) -> bool {
+        self.fallback.is_none() && self.text.is_none() && self.video_size.is_none()
     }
 
     fn has_anim(&self, name: &str) -> bool {
@@ -331,6 +414,19 @@ pub struct StageData {
     /// A GF só aparece se a música declarar uma; aí o oponente anda isto ([`StageData::resolve_optional_gf`]).
     #[serde(skip)]
     pub optional_gf: Option<[f32; 2]>,
+    /// O que o script do cenário calculou para esta música ([`crate::stage_setup`]). Vence posição, escala e câmera do JSON.
+    #[serde(skip)]
+    pub setup: Option<Box<StageSetup>>,
+    /// Forks da Psych guardam a câmera de cada um junto do lugar dele: `[x, y, câmera x, câmera y, zoom, ...]`. Ponto absoluto e
+    /// zoom, na ordem de [`crate::stage_setup::PLAYER`].
+    #[serde(skip)]
+    pub focus: [Option<([f32; 2], Option<f32>)>; 3],
+    /// Veio de um XML da Codename ([`crate::codename_xml`]): a ordem das camadas é a do arquivo, e os lugares são cantos.
+    #[serde(skip)]
+    pub codename: bool,
+    /// `startCamPosX/Y` da Codename: para onde a câmera olha antes de seguir alguém.
+    #[serde(skip)]
+    pub first_look: Option<[f32; 2]>,
 }
 
 fn gf_scroll() -> [f32; 2] {
@@ -487,6 +583,13 @@ fn parse_color(s: &str) -> Option<[u8; 3]> {
 const PSYCH_PAIRS: [&str; 6] =
     ["boyfriend", "girlfriend", "opponent", "camera_boyfriend", "camera_opponent", "camera_girlfriend"];
 
+/// Câmera guardada depois da posição ([`StageData::focus`]).
+fn camera_of(v: Option<&serde_json::Value>) -> Option<([f32; 2], Option<f32>)> {
+    let a = v?.as_array()?;
+    let n = |i: usize| a.get(i).and_then(serde_json::Value::as_f64).filter(|n| n.abs() < 1e6).map(|n| n as f32);
+    Some(([n(2)?, n(3)?], n(4).filter(|z| (0.05..=10.0).contains(z))))
+}
+
 /// Remove campos com tipo errado (`null`, arrays curtos...) para valer o padrão.
 fn sanitize_psych(obj: &mut serde_json::Map<String, serde_json::Value>) {
     use serde_json::Value;
@@ -579,6 +682,12 @@ fn psych_object(o: &serde_json::Value, after_chars: bool) -> StageLayer {
         adjust: None,
         color: WHITE_RGB,
         motion: Motion::default(),
+        screen: false,
+        over_notes: false,
+        mirror: None, owner: None, grid: None,
+        text: None,
+        video_size: None,
+        bar: None,
     };
     match s("type").as_str() {
         "sprite" => l.image = s("image"),
@@ -792,10 +901,22 @@ impl StubProp {
 }
 
 impl StageData {
+    /// Cada lugar da cena passa a ficar no ponto `spots[lugar]` do cenário.
+    pub fn reseat(&mut self, spots: [usize; 3]) {
+        let pick = |l: [[f32; 2]; 3]| spots.map(|s| l[s.min(2)]);
+        [self.boyfriend, self.opponent, self.girlfriend] = pick([self.boyfriend, self.opponent, self.girlfriend]);
+        [self.camera_boyfriend, self.camera_opponent, self.camera_girlfriend] = pick([self.camera_boyfriend, self.camera_opponent, self.camera_girlfriend]);
+        if let Some(s) = &mut self.slots {
+            let all = [s.boyfriend, s.opponent, s.girlfriend];
+            [s.boyfriend, s.opponent, s.girlfriend] = spots.map(|k| all[k.min(2)]);
+            self.girlfriend_scroll = s.girlfriend.scroll;
+        }
+    }
+
     /// JSON da Psych (0.6/0.7 e `objects` do editor da 1.0) ou o formato
     /// `layers` da engine. Campos com tipo errado caem no padrão.
     pub fn from_json_str(text: &str) -> Result<Self, serde_json::Error> {
-        let v: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))?;
+        let v: serde_json::Value = crate::json::from_str(text.trim_start_matches('\u{feff}'))?;
         Self::from_psych_value(v)
     }
 
@@ -803,6 +924,7 @@ impl StageData {
         let serde_json::Value::Object(mut obj) = v else {
             return serde_json::from_value(v);
         };
+        let focus = ["boyfriend", "opponent", "girlfriend"].map(|k| camera_of(obj.get(k)));
         sanitize_psych(&mut obj);
         let layers = obj.remove("layers");
         let objects = obj.remove("objects");
@@ -811,12 +933,13 @@ impl StageData {
             d.layers = psych_layers(&items);
         }
         d.directory = d.directory.filter(|s| !s.trim().is_empty());
+        d.focus = focus;
         Ok(d)
     }
 
     /// Formato do FNF v0.8 (`props` + `characters`).
     pub fn from_vslice_str(text: &str) -> Result<Self, serde_json::Error> {
-        let v: VSliceStage = serde_json::from_str(text.trim_start_matches('\u{feff}'))?;
+        let v: VSliceStage = crate::json::from_str(text.trim_start_matches('\u{feff}'))?;
         let ch = |c: &Option<VSliceStageChar>, d: [f32; 2]| {
             c.clone().unwrap_or(VSliceStageChar { position: d, ..Default::default() })
         };
@@ -866,11 +989,20 @@ impl StageData {
                     adjust: None,
                     color: WHITE_RGB,
                     motion: Motion::default(),
+                    screen: false,
+                    over_notes: false,
+                    mirror: None, owner: None, grid: None,
+                    text: None,
+                    video_size: None,
+                    bar: None,
                     stage_matrix: p.atlas_settings.is_some_and(|s| s["applyStageMatrix"].as_bool() == Some(true)),
                 }
             })
             .collect();
         Ok(Self {
+            codename: false,
+            first_look: None,
+            focus: [None; 3],
             default_zoom: zoom.unwrap_or(1.0),
             zoom_missing: zoom.is_none(),
             boyfriend: bf.position,
@@ -891,6 +1023,7 @@ impl StageData {
             character_adjust: [None; 3],
             camera_filter: None,
             optional_gf: None,
+            setup: None,
         })
     }
 
@@ -964,6 +1097,75 @@ impl StageData {
         }
     }
 
+    /// Monta o rascunho com o que o script calcula para `cast`. `false` = não deu (sem script, ou ele não posiciona os
+    /// cantores): vale o preset.
+    fn apply_script_setup(&mut self, name: &str, cast: &Cast) -> bool {
+        if !self.is_stub() || cast.names[0].is_none() {
+            return false;
+        }
+        let s = self.slots.unwrap_or_default();
+        let draft = crate::stage_setup::Draft {
+            name,
+            zoom: self.default_zoom,
+            characters: [
+                (self.boyfriend, self.camera_boyfriend, s.boyfriend.scroll),
+                (self.opponent, self.camera_opponent, s.opponent.scroll),
+                (self.girlfriend, self.camera_girlfriend, s.girlfriend.scroll),
+            ],
+        };
+        let Some(setup) = crate::stage_setup::for_stage(&draft, cast, self.directory.as_deref()) else { return false };
+        self.default_zoom = setup.zoom;
+        self.zoom_missing = false;
+        self.layers = setup.props.iter().map(StageLayer::from_setup).collect();
+        if let Some(slots) = &mut self.slots {
+            for (slot, p) in [&mut slots.boyfriend, &mut slots.opponent, &mut slots.girlfriend].into_iter().zip(&setup.characters) {
+                slot.scroll = p.as_ref().map_or(slot.scroll, |p| p.scroll);
+            }
+        }
+        eprintln!("[stage] `{name}`: montado pelo script para `{}` ({} props, {} mudanças)", cast.title, self.layers.len(), setup.cues.len());
+        self.setup = Some(Box::new(setup));
+        true
+    }
+
+    /// Põe em cena o que os scripts Lua da Psych montam. Só num cenário sem camadas próprias: os números das mudanças são os dos
+    /// sprites deles.
+    fn apply_board(&mut self, name: &str, board: Option<&StageSetup>) {
+        // Cenário da Codename: as camadas do XML já vêm junto com o que os scripts põem entre elas.
+        if let Some((b, order)) = board.and_then(|b| Some((b, b.whole?))).filter(|_| self.codename && self.setup.is_none()) {
+            self.layers = b.props.iter().map(StageLayer::from_setup).collect();
+            if let Some(s) = &mut self.slots {
+                (s.boyfriend.z, s.opponent.z, s.girlfriend.z) = (order[0], order[1], order[2]);
+            }
+            eprintln!("[stage] `{name}`: montado pelos scripts da Codename ({} props, {} mudanças)", b.props.len(), b.cues.len());
+            self.setup = Some(Box::new(StageSetup { zoom: self.default_zoom, ..b.clone() }));
+            return;
+        }
+        let Some(b) = board.filter(|_| self.setup.is_none() && self.slots.is_none()) else { return };
+        // Só câmera, HUD e personagens: as camadas do JSON ficam.
+        if b.props.is_empty() {
+            self.setup = Some(Box::new(StageSetup { zoom: self.default_zoom, ..b.clone() }));
+            return;
+        }
+        if !self.layers.is_empty() {
+            crate::song::warn_once(format!("[stage] WARN: `{name}` já tem camadas no JSON; os sprites criados por Lua ficam de fora"));
+            return;
+        }
+        let mut b = b.clone();
+        if b.zoom > 0.0 {
+            (self.default_zoom, self.zoom_missing) = (b.zoom, false);
+        }
+        b.zoom = self.default_zoom;
+        self.layers = b.props.iter().map(StageLayer::from_setup).collect();
+        for (l, p) in self.layers.iter_mut().zip(&b.props) {
+            l.front = p.z >= crate::lua_runtime::BOARD_FRONT;
+            if l.video_size.is_some() {
+                l.fallback = None;
+            }
+        }
+        eprintln!("[stage] `{name}`: montado pelos scripts Lua ({} props, {} mudanças)", b.props.len(), b.cues.len());
+        self.setup = Some(Box::new(b));
+    }
+
     /// Decide a GF de um cenário com [`optional_gf`](Self::optional_gf): sem GF na música, fica escondida.
     pub fn resolve_optional_gf(&mut self, gf: Option<&str>) {
         let Some(shift) = self.optional_gf.take() else { return };
@@ -1025,7 +1227,7 @@ impl StageData {
 
     /// Detecta o formato (v0.8 tem `props`/`characters`).
     pub fn from_any_str(text: &str) -> Result<Self, serde_json::Error> {
-        let v: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))?;
+        let v: serde_json::Value = crate::json::from_str(text.trim_start_matches('\u{feff}'))?;
         if v.get("props").is_some() || v.get("characters").is_some() {
             Self::from_vslice_str(text)
         } else {
@@ -1036,6 +1238,9 @@ impl StageData {
     /// Semana 1 do FNF (`stage`).
     pub fn builtin_stage() -> Self {
         Self {
+            focus: [None; 3],
+            codename: false,
+            first_look: None,
             default_zoom: 0.9,
             boyfriend: default_bf(),
             girlfriend: default_gf(),
@@ -1054,6 +1259,7 @@ impl StageData {
             character_adjust: [None; 3],
             camera_filter: None,
             optional_gf: None,
+            setup: None,
             zoom_missing: false,
             layers: vec![
                 StageLayer::builtin("stageback", -600.0, -200.0, 0.9, 1.0, LayerFallback::Wall { w: 2560.0, h: 1440.0 }),
@@ -1069,8 +1275,8 @@ impl StageData {
     fn find_json(name: &str) -> Option<Self> {
         for rel in [format!("data/stages/{name}.json"), format!("stages/{name}.json")] {
             let Some(path) = assets::find_asset(&rel) else { continue };
-            match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| {
-                let json: serde_json::Value = serde_json::from_str(t.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
+            match crate::assets::read_text(&path).map_err(|e| e.to_string()).and_then(|t| {
+                let json: serde_json::Value = crate::json::from_str(t.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
                 let parse = |v: &serde_json::Value| Self::from_any_str(&v.to_string());
                 crate::merge::merge_json(json, &assets::mods().merge_files(&rel), parse).map_err(|e| e.to_string())
             }) {
@@ -1084,7 +1290,7 @@ impl StageData {
                 Err(e) => eprintln!("[stage] {}: {e}", path.display()),
             }
         }
-        None
+        crate::codename_xml::find_stage(name)
     }
 }
 
@@ -1125,6 +1331,8 @@ pub struct StageCamera {
     pub target: Vec2,
     pub zoom: f32,
     pub default_zoom: f32,
+    /// Multiplica o zoom na hora de desenhar (`camGame.zoom` dos scripts).
+    pub by: f32,
     /// Zoom da HUD (bump de 0.03 por compasso no FNF).
     pub hud_zoom: f32,
     /// Giro da câmera do mundo e da HUD, em radianos.
@@ -1145,6 +1353,7 @@ impl StageCamera {
             target: center,
             zoom: default_zoom,
             default_zoom,
+            by: 1.0,
             hud_zoom: 1.0,
             angle: 0.0,
             hud_angle: 0.0,
@@ -1210,12 +1419,12 @@ impl StageCamera {
     }
 
     pub fn camera(&self) -> Camera2D {
-        crate::render::world_camera(self.pos, self.zoom)
+        crate::render::world_camera(self.pos, self.zoom * self.by)
     }
 
     /// Câmera do mundo no contrato (`SetView`): mesmo centro e zoom de [`camera`](Self::camera).
     pub fn view(&self) -> View {
-        View { center: (self.pos + self.shake_offset).into(), zoom: self.zoom, angle: self.angle }
+        View { center: (self.pos + self.shake_offset).into(), zoom: self.zoom * self.by, angle: self.angle }
     }
 }
 
@@ -1267,12 +1476,35 @@ pub struct LayerState {
     /// Substitui a opacidade do JSON (clarões).
     pub alpha: Option<f32>,
     pub tint: Color,
+    /// Substitui a cor da camada.
+    pub color: Option<[u8; 3]>,
+    /// Substitui a escala da camada.
+    pub scale: Option<[f32; 2]>,
+    /// Quanto uma barra está cheia.
+    pub fill: Option<f32>,
+    /// O shader dela.
+    pub fx: crate::screen_fx::FxClock,
     pub visible: bool,
+}
+
+/// Como está o dono dos props que são parte de um personagem.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Host {
+    pub pos: Vec2,
+    pub alpha: f32,
+    pub tint: [f32; 3],
+    pub idle: bool,
+}
+
+impl Default for Host {
+    fn default() -> Self {
+        Self { pos: Vec2::ZERO, alpha: 1.0, tint: [1.0; 3], idle: true }
+    }
 }
 
 impl Default for LayerState {
     fn default() -> Self {
-        Self { x: None, y: None, angle: None, alpha: None, tint: WHITE, visible: true }
+        Self { x: None, y: None, angle: None, alpha: None, tint: WHITE, color: None, scale: None, fill: None, fx: Default::default(), visible: true }
     }
 }
 
@@ -1281,12 +1513,33 @@ pub struct Stage {
     pub data: StageData,
     graphics: Vec<Option<LayerGraphic>>,
     pub states: Vec<LayerState>,
+    /// Na ordem de [`crate::stage_setup`]; quem monta a cena os põe em dia a cada quadro.
+    pub hosts: [Host; 3],
+    /// Fontes do mod que os textos usam, nas vagas 1 em diante de [`FontId::Mod`].
+    pub fonts: Vec<String>,
     /// Luz de todas as camadas (1 = normal): o cenário escurece sem os personagens.
     pub light: f32,
+    /// Setas embaixo: os props com [`Mirror`](crate::stage_setup::Mirror) trocam de lado. Pode mudar no meio da música.
+    pub downscroll: bool,
+    /// Sem os shaders que piscam.
+    pub calm: bool,
     dances: Vec<Option<LayerDance>>,
     /// Relógio dos props que se movem sozinhos (s) e tempo da música (ms).
     clock: f32,
-    song_ms: f32,
+    song_ms: f64,
+    /// Num cenário montado por script: a animação de cada camada e quando ela começou (tempo da música). Vazio nos outros.
+    playing: Vec<Option<Playing>>,
+    /// Vídeos do cenário e a camada de cada um.
+    clips: Vec<(usize, SongClip)>,
+}
+
+/// Animação de uma camada que segue o tempo da música.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Playing {
+    /// Índice em [`StageLayer::animations`].
+    anim: usize,
+    at_ms: f64,
+    first: u32,
 }
 
 /// Dança de um prop com `danceEvery` (`Bopper` do v0.8). Nomes prontos: dançar não monta texto.
@@ -1311,12 +1564,20 @@ impl LayerDance {
     }
 }
 
+fn clips_of(data: &StageData) -> Vec<(usize, SongClip)> {
+    let props = data.setup.iter().flat_map(|s| s.props.iter().enumerate());
+    props.filter_map(|(i, p)| p.video.as_ref().map(|v| (i, SongClip::new(v.file.clone(), v.size, v.start_ms, v.looped)))).collect()
+}
+
 impl Stage {
     /// Sem texturas (tudo em fallback). Não precisa de janela.
     pub fn placeholder(name: &str, data: StageData) -> Self {
         let n = data.layers.len();
         let dances = data.layers.iter().map(|l| LayerDance::new(l, "")).collect();
-        Self { name: name.into(), data, graphics: (0..n).map(|_| None).collect(), states: vec![LayerState::default(); n], dances, light: 1.0, clock: 0.0, song_ms: 0.0 }
+        let mut stage = Self { name: name.into(), hosts: Default::default(), fonts: Vec::new(), data, graphics: (0..n).map(|_| None).collect(), states: vec![LayerState::default(); n], dances, light: 1.0, clock: 0.0, song_ms: 0.0, downscroll: false, calm: false, playing: Vec::new(), clips: Vec::new() };
+        stage.clips = clips_of(&stage.data);
+        stage.rewind();
+        stage
     }
 
     /// Carrega dados e gráficos no painter global do macroquad. Precisa da janela.
@@ -1335,13 +1596,27 @@ impl Stage {
 
     /// [`load_with`](Self::load_with) para uma música: vale também o que o script do cenário só faz nela.
     pub fn load_for(store: &mut dyn TextureStore, name: &str, song: &SongContext) -> Self {
+        Self::load_cast(store, name, song, &Cast::default())
+    }
+
+    /// [`load_for`](Self::load_for) com o elenco: um cenário que só o script monta sai como ele o calcula.
+    pub fn load_cast(store: &mut dyn TextureStore, name: &str, song: &SongContext, cast: &Cast) -> Self {
         let _scope = crate::preload::scope(format!("stage:{name}"));
         for candidate in stage_chain(name) {
             let Some(mut data) = StageData::find_json(candidate) else { continue };
             data.native_setup(candidate);
-            data.apply_stub_preset(candidate);
+            let built = data.apply_script_setup(candidate, cast);
+            data.apply_board(candidate, cast.board.as_ref());
+            if !built {
+                data.apply_stub_preset(candidate);
+            }
             if let Some(script) = crate::script_entry::stage_script(candidate) {
-                let look = crate::stage_look::parse_for(&script, song);
+                let mut look = crate::stage_look::parse_for(&script, song);
+                if built {
+                    // Já entraram na montagem, com as contas e as condições resolvidas.
+                    (look.zoom, look.script_props) = (None, Vec::new());
+                    look.props.clear();
+                }
                 data.apply_look(candidate, &look);
                 data.add_script_props(&look.script_props);
             }
@@ -1362,26 +1637,53 @@ impl Stage {
             // O palco do V-Slice põe os personagens pelos pés; no embutido, os do V-Slice ficariam fora do chão.
             let palco = DEFAULT_STAGES.iter().find(|s| !DEFAULT_STAGES.contains(&name) && StageData::find_json(s).is_some());
             if let Some(palco) = palco {
-                return Self::load_for(store, palco, song);
+                return Self::load_cast(store, palco, song, cast);
             }
         }
-        Self::from_data_with(store, name, StageData::builtin_stage())
+        let mut data = StageData::builtin_stage();
+        // Na Psych um cenário pode ser só o `.lua`: o palco comum não entra por trás dele.
+        if cast.board.as_ref().is_some_and(|b| b.props.iter().any(|p| !p.screen)) && !crate::script_entry::stage_scripts(name).is_empty() {
+            data.layers.clear();
+        }
+        data.apply_board(name, cast.board.as_ref());
+        Self::from_data_with(store, name, data)
+    }
+
+    /// Só os sprites de `setup`, sem cenário (a camada que um script põe por cima do Game Over).
+    pub(crate) fn of_props(store: &mut dyn TextureStore, name: &str, setup: StageSetup) -> Self {
+        let layers = setup.props.iter().map(StageLayer::from_setup).collect();
+        Self::from_data_with(store, name, StageData { layers, setup: Some(Box::new(setup)), ..StageData::builtin_stage() })
     }
 
     fn from_data_with(store: &mut dyn TextureStore, name: &str, data: StageData) -> Self {
-        let graphics: Vec<_> = data.layers.iter().map(|l| load_layer_graphic(&mut AdjustStore::new(store, l.adjust), l, data.directory.as_deref())).collect();
-        for (l, _) in data.layers.iter().zip(&graphics).filter(|(l, g)| g.is_none() && l.fallback.is_none()) {
-            eprintln!("[stage] `{name}`: imagem `{}` não encontrada; camada fora", l.image);
+        let mut shared = SharedStore::new(store);
+        // Num cenário montado por script, cada prop diz em que trechos da música aparece.
+        let spans = data.setup.as_ref().filter(|s| s.branch.is_none() && s.props.len() == data.layers.len()).map(|s| crate::cast_plan::props(s));
+        let graphics: Vec<_> = data
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                shared.shown_in(spans.as_ref().and_then(|s| s.get(i)).map(Vec::as_slice));
+                load_layer_graphic(&mut AdjustStore::new(&mut shared, l.adjust), l, data.directory.as_deref())
+            })
+            .collect();
+        shared.shown_in(None);
+        for (l, _) in data.layers.iter().zip(&graphics).filter(|(l, g)| g.is_none() && l.is_picture()) {
+            eprintln!("[stage] WARN `{name}`: imagem `{}` não encontrada; camada fora", l.image);
         }
         let states = vec![LayerState::default(); data.layers.len()];
         let dances = data.layers.iter().map(|l| LayerDance::new(l, "")).collect();
-        Self { name: name.into(), data, graphics, states, dances, light: 1.0, clock: 0.0, song_ms: 0.0 }
+        let mut stage = Self { name: name.into(), hosts: Default::default(), fonts: Vec::new(), data, graphics, states, dances, light: 1.0, clock: 0.0, song_ms: 0.0, downscroll: false, calm: false, playing: Vec::new(), clips: Vec::new() };
+        stage.clips = clips_of(&stage.data);
+        stage.rewind();
+        stage
     }
 
     /// Tem camadas, mas nenhuma com gráfico nem substituto geométrico.
     fn is_blank(&self) -> bool {
         !self.data.layers.is_empty()
-            && self.data.layers.iter().zip(&self.graphics).all(|(l, g)| g.is_none() && l.fallback.is_none())
+            && self.data.layers.iter().zip(&self.graphics).all(|(l, g)| g.is_none() && l.is_picture())
     }
 
     /// Devolve as texturas ao `store` de onde vieram (as camadas passam ao fallback geométrico, se houver).
@@ -1391,6 +1693,17 @@ impl Stage {
                 g.release(store);
             }
         }
+        self.clips.iter_mut().for_each(|(_, c)| c.release(store));
+    }
+
+    /// Passa os quadros novos dos vídeos do cenário para as texturas deles: uma vez por quadro, fora do desenho.
+    pub fn sync_clips(&mut self, store: &mut dyn TextureStore) {
+        self.clips.iter_mut().for_each(|(_, c)| c.sync(store));
+    }
+
+    /// Alguma imagem que as camadas pedem não foi achada?
+    pub(crate) fn misses_images(&self) -> bool {
+        self.data.layers.iter().zip(&self.graphics).any(|(l, g)| g.is_none() && l.is_picture())
     }
 
     pub fn camera(&self) -> StageCamera {
@@ -1440,7 +1753,86 @@ impl Stage {
     pub fn reset_layers(&mut self) {
         self.states.fill(LayerState::default());
         (self.clock, self.song_ms) = (0.0, 0.0);
+        self.rewind();
         self.dances.iter_mut().flatten().for_each(|d| d.right = false);
+    }
+
+    /// Cenário de `setup` com folhas de mentira: `frames` quadros por animação.
+    #[cfg(test)]
+    pub(crate) fn layer_pos(&self, i: usize) -> Vec2 {
+        self.layer_now(i).0.into()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn of_setup(setup: StageSetup, frames: usize) -> Self {
+        let mut data = StageData::from_vslice_str(r#"{"cameraZoom": 1, "characters": {}, "props": []}"#).unwrap();
+        data.layers = setup.props.iter().map(StageLayer::from_setup).collect();
+        data.default_zoom = setup.zoom;
+        data.setup = Some(Box::new(setup));
+        let mut stage = Self::placeholder("teste", data);
+        for (l, g) in stage.data.layers.iter().zip(&mut stage.graphics).filter(|(l, _)| !l.animations.is_empty()) {
+            let sub = |p: &str| (0..frames).map(|i| format!(r#"<SubTexture name="{p}{i:04}" x="0" y="0" width="10" height="10"/>"#)).collect::<String>();
+            let xml = format!("<TextureAtlas>{}</TextureAtlas>", l.animations.iter().map(|a| sub(&a.prefix)).collect::<String>());
+            let mut sp = Sprite2D::new(crate::sparrow::SparrowAtlas::parse(&xml).unwrap(), Tex { id: crate::gfx::TexId(9), w: 10.0, h: 10.0 });
+            for a in &l.animations {
+                assert!(sp.add_by_prefix(&a.name, &a.prefix, a.frame_rate.unwrap(), a.looped));
+            }
+            *g = Some(LayerGraphic::Sparrow(sp));
+        }
+        stage.rewind();
+        stage
+    }
+
+    /// Num cenário montado por script, volta ao começo da contagem.
+    fn rewind(&mut self) {
+        let Some(setup) = &self.data.setup else { return };
+        self.song_ms = setup.start_ms;
+        self.clips.iter_mut().for_each(|(_, c)| c.rewind());
+        self.playing.clear();
+        self.playing.extend(setup.props.iter().map(|p| p.playing.then_some(Playing { anim: 0, at_ms: setup.start_ms, first: 0 })));
+        self.follow_song();
+    }
+
+    /// Recomeça a animação `anim` da camada `i` como se fosse em `at_ms` da música, no quadro `first`. `false` se ela não existir.
+    pub fn play_layer_at(&mut self, i: usize, anim: &str, at_ms: f64, first: u32) -> bool {
+        let known = self.data.layers.get(i).and_then(|l| l.animations.iter().position(|a| a.name == anim));
+        let (Some(anim), Some(slot)) = (known, self.playing.get_mut(i)) else { return false };
+        *slot = Some(Playing { anim, at_ms, first });
+        true
+    }
+
+    /// Quem segue um prop agora: o quadro dele (parado) e quanto sai do lugar (cantando). `None` = ninguém o conduz.
+    pub fn lead_of(&self, who: usize) -> Option<(usize, [f32; 3])> {
+        self.data.layers.iter().enumerate().find_map(|(i, l)| {
+            let o = l.owner.as_ref().filter(|o| o.leads && o.who == who)?;
+            let Some(LayerGraphic::Sparrow(sp)) = self.graphics.get(i)? else { return None };
+            if self.layer_now(i).1 <= 0.0 {
+                return None;
+            }
+            let (at, count) = (sp.player.cursor(), sp.player.current_len().max(1));
+            Some((at, o.sing.get(at * o.sing.len() / count).copied().unwrap_or_default()))
+        })
+    }
+
+    /// `(animação, quadro)` que a camada `i` mostra, num cenário montado por script.
+    pub fn layer_frame(&self, i: usize) -> Option<(&str, usize)> {
+        let Some(LayerGraphic::Sparrow(sp)) = self.graphics.get(i)? else { return None };
+        Some((sp.player.current()?, sp.player.cursor()))
+    }
+
+    /// Relógio e quadros de um cenário montado por script: saem só do tempo da música.
+    fn follow_song(&mut self) {
+        let Some(setup) = &self.data.setup else { return };
+        self.clock = ((self.song_ms - setup.start_ms).max(0.0) / 1000.0) as f32;
+        self.clips.iter_mut().for_each(|(_, c)| c.follow(self.song_ms));
+        for (((layer, g), dance), p) in self.data.layers.iter().zip(&mut self.graphics).zip(&self.dances).zip(&self.playing) {
+            let (Some(LayerGraphic::Sparrow(sp)), None) = (g, dance) else { continue };
+            match p {
+                Some(p) => sp.player.seek(&layer.animations[p.anim].name, ((self.song_ms - p.at_ms) / 1000.0) as f32, p.first),
+                // Ninguém mandou tocar: o primeiro quadro, parado.
+                None => layer.animations.first().is_some_and(|a| sp.player.seek(&a.name, 0.0, 0)),
+            };
+        }
     }
 
     pub fn set_layer_x(&mut self, layer: &str, x: f32) {
@@ -1464,6 +1856,21 @@ impl Stage {
         }
     }
 
+    /// Posição e opacidade da camada `i` no lugar das do cenário.
+    pub fn set_layer_state(&mut self, i: usize, pos: Option<[f32; 2]>, alpha: Option<f32>) {
+        let Some(s) = self.states.get_mut(i) else { return };
+        if let Some([x, y]) = pos {
+            (s.x, s.y) = (Some(x), Some(y));
+        }
+        s.alpha = alpha.or(s.alpha);
+    }
+
+    /// Posição e opacidade da camada `i` neste instante.
+    pub fn layer_now(&self, i: usize) -> ([f32; 2], f32) {
+        let (Some(l), Some(s)) = (self.data.layers.get(i), self.states.get(i)) else { return Default::default() };
+        ([s.x.unwrap_or(l.x), s.y.unwrap_or(l.y)], s.alpha.unwrap_or(l.alpha))
+    }
+
     /// Opacidade no lugar da do JSON.
     pub fn set_layer_alpha(&mut self, layer: &str, alpha: f32) {
         if let Some(i) = self.layer_index(layer) {
@@ -1473,7 +1880,15 @@ impl Stage {
 
     /// Tempo da música, para os props que se movem com ela.
     pub fn set_song_ms(&mut self, song_ms: f64) {
-        self.song_ms = song_ms as f32;
+        self.song_ms = song_ms;
+    }
+
+    /// Um frame de conversa, antes da contagem: o fundo se mexe, mas a música não anda.
+    pub fn idle(&mut self, dt: f32) {
+        if self.data.setup.is_some() {
+            self.song_ms += f64::from(dt) * 1000.0;
+        }
+        self.update(dt);
     }
 
     pub fn set_layer_tint(&mut self, layer: &str, tint: Color) {
@@ -1485,9 +1900,16 @@ impl Stage {
     /// Avança as animações dos props; animação não-loop que terminou volta à inicial.
     pub fn update(&mut self, dt: f32) {
         self.clock += dt;
+        let scripted = self.data.setup.is_some();
+        if scripted {
+            self.follow_song();
+        }
         for ((layer, g), dance) in self.data.layers.iter().zip(self.graphics.iter_mut()).zip(&self.dances) {
             // Quem dança espera o próximo passo no último quadro.
             let rests = dance.is_none();
+            if scripted && rests {
+                continue;
+            }
             let start = layer.starting_animation.as_deref().or(layer.animations.first().map(|a| a.name.as_str()));
             match g {
                 Some(LayerGraphic::Animate(a, _)) => {
@@ -1518,7 +1940,7 @@ impl Stage {
     /// ([`StageCamera::view`]) já ativa na lista. Não aloca.
     pub fn render_layers(&self, out: &mut RenderList, cam: &StageCamera, front: bool) {
         for i in 0..self.data.layers.len() {
-            if self.data.layers[i].front == front {
+            if self.data.layers[i].front == front && !self.data.layers[i].screen {
                 self.render_layer(out, cam, i);
             }
         }
@@ -1528,20 +1950,54 @@ impl Stage {
     /// próxima camada a desenhar.
     pub fn render_layers_until(&self, out: &mut RenderList, cam: &StageCamera, from: usize, z: i32) -> usize {
         let mut i = from;
-        while self.data.layers.get(i).is_some_and(|l| l.z <= z) {
-            self.render_layer(out, cam, i);
+        while let Some(l) = self.data.layers.get(i).filter(|l| l.z <= z) {
+            if !l.screen {
+                self.render_layer(out, cam, i);
+            }
             i += 1;
         }
         i
     }
 
+    /// As camadas da câmera da tela, por cima do mundo pronto.
+    pub fn render_screen_layers(&self, out: &mut RenderList, cam: &StageCamera) {
+        self.render_on_screen(out, cam, false);
+    }
+
+    /// Alguma camada fica entre as notas e a barra de vida?
+    pub fn covers_notes(&self) -> bool {
+        self.data.layers.iter().any(|l| l.screen && l.over_notes)
+    }
+
+    /// As camadas da tela de um dos lados das notas.
+    pub fn render_on_screen(&self, out: &mut RenderList, cam: &StageCamera, over_notes: bool) {
+        for i in 0..self.data.layers.len() {
+            if self.data.layers[i].screen && self.data.layers[i].over_notes == over_notes {
+                self.render_layer(out, cam, i);
+            }
+        }
+    }
+
     fn render_layer(&self, out: &mut RenderList, cam: &StageCamera, i: usize) {
+        let start = out.len();
+        self.draw_layer(out, cam, i);
+        if let Some(p) = self.states[i].fx.pack(self.song_ms, self.calm) {
+            out.shade_since(start, p);
+        }
+    }
+
+    fn draw_layer(&self, out: &mut RenderList, cam: &StageCamera, i: usize) {
         let (layer, g, st) = (&self.data.layers[i], &self.graphics[i], &self.states[i]);
         if !st.visible {
             return;
         }
+        let host = layer.owner.as_ref().and_then(|o| Some((self.hosts.get(o.who)?, o.idle_only)));
+        if host.is_some_and(|(h, idle_only)| idle_only && !h.idle) {
+            return;
+        }
+        let host = host.map(|h| *h.0).unwrap_or_default();
         let m = &layer.motion;
-        let formula = |f: &Option<Formula>| f.as_ref().map(|f| f.eval(self.song_ms, self.clock));
+        let formula = |f: &Option<Formula>| f.as_ref().map(|f| f.eval(self.song_ms as f32, self.clock));
         let place = |st: Option<f32>, f: &Option<Formula>, json: f32, speed: f32| {
             st.or_else(|| formula(f)).unwrap_or(json) + speed * self.clock
         };
@@ -1552,7 +2008,7 @@ impl Stage {
                 Some(LayerGraphic::Sparrow(sp)) => sp.frame().logical_size(),
                 _ => Vec2::ZERO,
             };
-            let scaled = size * vec2(layer.scale[0], layer.scale[1]);
+            let scaled = size * Vec2::from(st.scale.unwrap_or(layer.scale));
             if m.centered {
                 let middle = (vec2(VIRTUAL_W, VIRTUAL_H) - if m.from_center { size } else { scaled }) / 2.0;
                 world = middle + vec2(m.velocity[0], m.velocity[1]) * self.clock;
@@ -1561,16 +2017,23 @@ impl Stage {
                 world += (size - scaled) / 2.0;
             }
         }
+        world += host.pos;
+        let mirror = layer.mirror.filter(|_| self.downscroll);
+        if let Some(m) = mirror {
+            world.y = m.rest.filter(|_| st.y.is_none()).unwrap_or(m.from - world.y);
+        }
         let pos = cam.parallax(world, vec2(layer.scroll[0], layer.scroll[1]));
-        let scale = vec2(layer.scale[0], layer.scale[1]);
+        let scale = Vec2::from(st.scale.unwrap_or(layer.scale));
         let current = match g {
             Some(LayerGraphic::Sparrow(sp)) => sp.player.current(),
             Some(LayerGraphic::Animate(a, _)) => a.player.current_name(),
             _ => None,
         };
         let pos = pos - layer.anim_offset(current) * scale;
-        let [red, green, blue] = layer.color.map(|c| f32::from(c) / 255.0);
-        let color = color_u32(Color::new(st.tint.r * red * self.light, st.tint.g * green * self.light, st.tint.b * blue * self.light, st.tint.a * st.alpha.unwrap_or(layer.alpha)));
+        let rgb = st.color.unwrap_or(layer.color);
+        let [red, green, blue] = std::array::from_fn(|i| f32::from(rgb[i]) / 255.0 * host.tint[i]);
+        let opacity = st.tint.a * host.alpha * st.alpha.unwrap_or(layer.alpha);
+        let color = color_u32(Color::new(st.tint.r * red * self.light, st.tint.g * green * self.light, st.tint.b * blue * self.light, opacity));
         if color & 0xFF == 0 {
             return; // `alpha: 0` até um script ligar: não gasta quad nem cópia de tela.
         }
@@ -1583,6 +2046,19 @@ impl Stage {
         // Centro da caixa escalada (o `origin` do Flixel), em torno do qual o `angle` gira.
         let center = |size: Vec2| pos + size * scale.abs() / 2.0;
         let start = out.len();
+        let angle = st.angle.or_else(|| formula(&m.angle)).unwrap_or(layer.angle);
+        if let Some(t) = &layer.text {
+            self.render_text(out, t, pos, color);
+            return out.rotate_since(start, [pos.x + t.width / 2.0, pos.y + t.size / 2.0], angle.to_radians());
+        }
+        if let Some(size) = layer.video_size {
+            let Some(picture) = self.clips.iter().find(|c| c.0 == i).and_then(|c| c.1.picture()) else { return };
+            let (size, dest) = (Vec2::from(size), Vec2::from(size) * scale);
+            let p = corner(size);
+            let params = SpriteParams { dest_size: Some([dest.x, dest.y]), flip_x: layer.flip_x, ..Default::default() };
+            out.sprite(picture, p.x, p.y, color, &params, layer.blend);
+            return out.rotate_since(start, center(size).into(), angle.to_radians());
+        }
         let pivot = match (g, layer.fallback) {
             (Some(LayerGraphic::Texture(t)), _) => {
                 let size = vec2(t.w, t.h);
@@ -1618,17 +2094,52 @@ impl Stage {
                 }
                 center(*max - *min)
             }
+            (None, Some(fb)) if layer.bar.is_some() => {
+                let size = fb.size() * scale;
+                if let Some(b) = &layer.bar {
+                    draw_bar(out, b, pos, size, st.fill.unwrap_or(b.value), [red, green, blue], opacity);
+                }
+                pos + size / 2.0
+            }
             (None, Some(fb)) => {
-                draw_fallback(out, fb, pos, scale, layer.alpha * st.tint.a);
+                let fb = match fb {
+                    // Um retângulo pintado no meio da música: a cor nova vale no lugar da dele.
+                    LayerFallback::Solid { w, h, color } => LayerFallback::Solid { w, h, color: st.color.unwrap_or(color) },
+                    fb => fb,
+                };
+                draw_fallback(out, fb, pos, scale, opacity);
                 pos + fb.size() / 2.0 // as formas escalam pelo centro
             }
             (None, None) => return,
         };
-        if layer.flip_y {
+        if layer.flip_y != mirror.is_some_and(|m| m.flip_y) {
             out.flip_y_since(start, pivot.y); // como no Flixel: espelha dentro da caixa, antes do giro
         }
-        let angle = st.angle.or_else(|| formula(&m.angle)).unwrap_or(layer.angle);
         out.rotate_since(start, pivot.into(), angle.to_radians());
+    }
+
+    /// Texto de uma tela: as letras aparecem no ritmo dela.
+    fn render_text(&self, out: &mut RenderList, t: &SetupText, pos: Vec2, color: u32) {
+        let shown = match t.typing > 0.0 {
+            true => ((self.song_ms - t.since_ms).max(0.0) / 1000.0 * f64::from(t.typing)) as usize,
+            false => usize::MAX,
+        };
+        let end = t.text.char_indices().nth(shown).map_or(t.text.len(), |c| c.0);
+        let (x, align) = if t.centered { (pos.x + t.width / 2.0, Align::Center) } else { (pos.x, Align::Left) };
+        let [r, g, b] = t.color;
+        let font = self.fonts.iter().position(|f| !t.font.is_empty() && *f == t.font).map_or(FontId::Vcr, |i| FontId::Mod(i as u8 + 1));
+        let ink = u32::from_be_bytes([r, g, b, color as u8]);
+        // Cada linha na sua altura: os backends desenham uma por vez.
+        for (i, line) in t.text[..end].split('\n').enumerate() {
+            let y = pos.y + t.size * (i + 1) as f32;
+            if let Some((w, [r, g, b])) = t.border {
+                let edge = u32::from_be_bytes([r, g, b, color as u8]);
+                for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0), (-0.7, -0.7), (0.7, 0.7), (-0.7, 0.7), (0.7, -0.7)] {
+                    out.text(font, line, x + dx * w, y + dy * w, t.size, edge, align);
+                }
+            }
+            out.text(font, line, x, y, t.size, ink, align);
+        }
     }
 
     /// Prop que se repete sem fim (`FlxBackdrop`): só as cópias que aparecem na câmera.
@@ -1636,18 +2147,20 @@ impl Stage {
         /// Cópias por eixo: mais que isto só com uma imagem minúscula.
         const MAX_COPIES: i32 = 40;
         let layer = &self.data.layers[i];
-        let scale = vec2(layer.scale[0], layer.scale[1]).abs();
+        let scale = Vec2::from(self.states[i].scale.unwrap_or(layer.scale)).abs();
         let size = match &self.graphics[i] {
             Some(LayerGraphic::Texture(t)) => vec2(t.w, t.h),
             Some(LayerGraphic::Sparrow(sp)) => sp.frame().logical_size(),
             _ => return,
         } * scale;
+        let step = size + Vec2::from(layer.motion.gap).max(Vec2::ZERO);
         if size.x < 1.0 || size.y < 1.0 || cam.zoom <= 0.0 {
             return;
         }
         // Folga para o "bump" e o tremor.
-        let half = vec2(VIRTUAL_W, VIRTUAL_H) / 2.0 / cam.zoom + 32.0;
-        let (min, max) = (cam.pos - half, cam.pos + half);
+        let (at, zoom) = if layer.screen { (vec2(VIRTUAL_W, VIRTUAL_H) / 2.0, 1.0) } else { (cam.pos, cam.zoom) };
+        let half = vec2(VIRTUAL_W, VIRTUAL_H) / 2.0 / zoom + 32.0;
+        let (min, max) = (at - half, at + half);
         let span = |on: bool, at: f32, step: f32, lo: f32, hi: f32| {
             if !on {
                 return (at, 1);
@@ -1656,10 +2169,10 @@ impl Stage {
             (first, (((hi - first) / step).ceil() as i32).clamp(1, MAX_COPIES))
         };
         let [rx, ry] = layer.motion.repeat;
-        let (x0, nx) = span(rx, pos.x, size.x, min.x, max.x);
-        let (y0, ny) = span(ry, pos.y, size.y, min.y, max.y);
+        let (x0, nx) = span(rx, pos.x, step.x, min.x, max.x);
+        let (y0, ny) = span(ry, pos.y, step.y, min.y, max.y);
         for (ix, iy) in (0..ny).flat_map(|iy| (0..nx).map(move |ix| (ix, iy))) {
-            let p = vec2(x0 + ix as f32 * size.x, y0 + iy as f32 * size.y);
+            let p = vec2(x0 + ix as f32 * step.x, y0 + iy as f32 * step.y);
             match &self.graphics[i] {
                 Some(LayerGraphic::Texture(t)) => {
                     let params = SpriteParams { dest_size: Some([size.x, size.y]), flip_x: layer.flip_x, ..Default::default() };
@@ -1669,6 +2182,135 @@ impl Stage {
                 _ => {}
             }
         }
+    }
+}
+
+/// Durante a carga de um cenário, a mesma imagem em várias camadas é uma textura só (um corredor de cinco trechos usa cinco
+/// vezes a mesma folha de 8192²). Na devolução os ids se repetem, e o store de baixo ignora os repetidos.
+pub(crate) struct SharedStore<'a> {
+    inner: &'a mut dyn TextureStore,
+    /// Arquivo, filtro, textura e quantas camadas a usam.
+    seen: Vec<(std::path::PathBuf, Filter, Tex, u32)>,
+}
+
+impl<'a> SharedStore<'a> {
+    pub(crate) fn new(inner: &'a mut dyn TextureStore) -> Self {
+        Self { inner, seen: Vec::new() }
+    }
+}
+
+impl TextureStore for SharedStore<'_> {
+    fn load_image(&mut self, path: &std::path::Path, filter: Filter) -> Result<Tex, GfxError> {
+        if let Some((.., tex, uses)) = self.seen.iter_mut().find(|s| s.0 == path && s.1 == filter) {
+            *uses += 1;
+            let tex = *tex;
+            self.inner.shared(tex.id);
+            return Ok(tex);
+        }
+        let tex = self.inner.load_image(path, filter)?;
+        self.seen.push((path.into(), filter, tex, 1));
+        Ok(tex)
+    }
+
+    fn upload_rgba(&mut self, w: u32, h: u32, rgba: &[u8], filter: Filter) -> Result<Tex, GfxError> {
+        self.inner.upload_rgba(w, h, rgba, filter)
+    }
+
+    fn release(&mut self, id: TexId) {
+        if let Some(i) = self.seen.iter().position(|s| s.2.id == id) {
+            self.seen[i].3 -= 1;
+            if self.seen[i].3 > 0 {
+                return;
+            }
+            self.seen.swap_remove(i);
+        }
+        self.inner.release(id);
+    }
+
+    fn shown_in(&mut self, spans: Option<&[crate::gfx::stream::Span]>) {
+        self.inner.shown_in(spans);
+    }
+}
+
+impl Stage {
+    /// Troca o texto da camada `i`.
+    pub fn retext(&mut self, i: usize, text: String) {
+        if let Some(t) = self.data.layers.get_mut(i).and_then(|l| l.text.as_mut()) {
+            t.text = text;
+        }
+    }
+}
+
+impl Target for Stage {
+    /// Só as mudanças dos props.
+    fn start(&mut self, cue: &Cue) -> Option<[f32; 2]> {
+        match &cue.change {
+            Change::PropPos(p, _) => Some(cue.from.unwrap_or_else(|| self.layer_now(*p).0)),
+            Change::PropAlpha(p, _) => Some([self.layer_now(*p).1, 0.0]),
+            Change::PropAngle(p, _) => Some([self.states.get(*p)?.angle.unwrap_or(self.data.layers.get(*p)?.angle), 0.0]),
+            Change::PropTint(p, _) => Some([crate::stage_setup::pack(self.states.get(*p)?.color.unwrap_or(self.data.layers.get(*p)?.color)), 0.0]),
+            Change::PropScale(p, _) => Some(self.states.get(*p)?.scale.unwrap_or(self.data.layers.get(*p)?.scale)),
+            Change::PropBar(p, _) => Some([self.states.get(*p)?.fill.unwrap_or(self.data.layers.get(*p)?.bar?.value), 0.0]),
+            Change::PropFx(p, to) => Some([self.states.get(*p)?.fx.start(to), 0.0]),
+            Change::PropPlay(p, anim, first) => {
+                self.play_layer_at(*p, anim, cue.at_ms, *first);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn set(&mut self, change: &Change, from: [f32; 2], k: f32) {
+        match change {
+            Change::PropPos(p, to) => self.set_layer_state(*p, Some([mix(from[0], to[0], k), mix(from[1], to[1], k)]), None),
+            Change::PropAlpha(p, a) => self.set_layer_state(*p, None, Some(mix(from[0], *a, k))),
+            Change::PropAngle(p, a) => {
+                if let Some(s) = self.states.get_mut(*p) {
+                    s.angle = Some(mix(from[0], *a, k));
+                }
+            }
+            Change::PropScale(p, to) => {
+                if let Some(s) = self.states.get_mut(*p) {
+                    s.scale = Some([mix(from[0], to[0], k), mix(from[1], to[1], k)]);
+                }
+            }
+            Change::PropBar(p, v) => {
+                if let Some(s) = self.states.get_mut(*p) {
+                    s.fill = Some(mix(from[0], *v, k));
+                }
+            }
+            Change::PropFx(p, to) => {
+                let now = self.song_ms;
+                if let Some(s) = self.states.get_mut(*p) {
+                    s.fx.set(crate::screen_fx::SpriteFx { force: mix(from[0], to.force, k), ..*to }, now);
+                }
+            }
+            Change::PropTint(p, c) => {
+                if let Some(s) = self.states.get_mut(*p) {
+                    s.color = Some(crate::stage_setup::mix_color(from[0], *c, k));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Uma barra de vida do mod: o fundo inteiro e, por cima, a parte cheia.
+fn draw_bar(out: &mut RenderList, b: &crate::stage_setup::Bar, at: Vec2, size: Vec2, value: f32, tint: [f32; 3], opacity: f32) {
+    use crate::stage_setup::BarFrom;
+    let ink = |c: [u8; 4]| color_u32(Color::new(f32::from(c[0]) / 255.0 * tint[0], f32::from(c[1]) / 255.0 * tint[1], f32::from(c[2]) / 255.0 * tint[2], f32::from(c[3]) / 255.0 * opacity));
+    let k = if value.is_finite() { value.clamp(0.0, 1.0) } else { 0.0 };
+    let (w, h) = match b.from {
+        BarFrom::Left | BarFrom::Right => (size.x * k, size.y),
+        BarFrom::Top | BarFrom::Bottom => (size.x, size.y * k),
+    };
+    let x = if b.from == BarFrom::Right { at.x + size.x - w } else { at.x };
+    let y = if b.from == BarFrom::Bottom { at.y + size.y - h } else { at.y };
+    if b.empty[3] > 0 {
+        out.rect(at.x, at.y, size.x, size.y, ink(b.empty));
+    }
+    if w > 0.0 && h > 0.0 {
+        out.rect(x, y, w, h, ink(b.fill));
     }
 }
 
@@ -1699,6 +2341,21 @@ fn load_layer_graphic(store: &mut dyn TextureStore, l: &StageLayer, directory: O
         }
     }
     let png = find_layer_image(&l.image, directory);
+    if let (Some([w, h]), Some(path)) = (l.grid.filter(|_| !anims.is_empty()), &png) {
+        let tex = load_tex_filter(store, path, pixel_filter(l.pixel)).map_err(|e| eprintln!("[stage] {e}")).ok()?;
+        let (cols, rows) = (((tex.w / w).floor() as u32).clamp(1, 64), ((tex.h / h).floor() as u32).clamp(1, 64));
+        let sub = |i: u32| format!(r#"<SubTexture name="q{i:04}" x="{}" y="{}" width="{w}" height="{h}"/>"#, (i % cols) as f32 * w, (i / cols) as f32 * h);
+        let xml = format!("<TextureAtlas>{}</TextureAtlas>", (0..cols * rows).map(sub).collect::<String>());
+        let mut sp = Sprite2D::new(crate::sparrow::SparrowAtlas::parse(&xml).unwrap_or_default(), tex);
+        for an in anims {
+            sp.add_by_indices(&an.name, "q", &an.frame_indices.iter().map(|i| *i as u32).collect::<Vec<_>>(), an.frame_rate.unwrap_or(24.0), an.looped);
+        }
+        if anims.first().is_some_and(|a| sp.play(&a.name, true)) {
+            return Some(LayerGraphic::Sparrow(sp));
+        }
+        store.release(sp.tex.id);
+        return None;
+    }
     if !anims.is_empty() {
         let order = if l.anim_type.as_deref() == Some("packer") { ["txt", "xml"] } else { ["xml", "txt"] };
         let sheet = png.as_ref().and_then(|p| order.map(|e| p.with_extension(e)).into_iter().find(|p| p.exists()));
@@ -1823,7 +2480,7 @@ mod tests {
             d.apply_stub_preset(name);
             assert!(!d.feet_positions && d.optional_gf.is_some(), "{name}");
             assert_eq!(d.default_zoom, 0.45, "{name}: o zoom do JSON fica");
-            assert!(d.layers.is_empty(), "{name}: sem as imagens, sem camada");
+            assert!(d.layers.iter().all(|l| find_layer_image(&l.image, None).is_some()), "{name}: sem a imagem, sem camada");
             // Os dois não ficam colados.
             assert!(d.boyfriend[0] - d.opponent[0] > 600.0, "{name}");
         }
@@ -1999,7 +2656,7 @@ mod tests {
     // ------------------------------------------------------------ contrato gfx
 
     use crate::animate::AnimateAtlas;
-    use crate::gfx::{RenderCmd, TexId, LOGICAL_HD};
+    use crate::gfx::{RenderCmd, LOGICAL_HD};
 
     #[derive(Default)]
     struct Released(Vec<TexId>);
@@ -2085,6 +2742,78 @@ mod tests {
             *g = Some(LayerGraphic::Texture(Tex { id: TexId(3), w: tex[0], h: tex[1] }));
         }
         s
+    }
+
+    #[test]
+    fn a_mirrored_screen_prop_changes_sides_with_the_arrows() {
+        let mut p = crate::stage_setup::SetupProp { image: "lava".into(), pos: [-18.0, 750.0], screen: true, over_notes: true, ..crate::stage_setup::SetupProp::blank() };
+        p.mirror = Some(crate::stage_setup::Mirror { from: 350.0, rest: Some(-440.0), flip_y: true });
+        let mut s = stage_of(vec![StageLayer::from_setup(&p)], [100.0, 40.0]);
+        // Altura do topo e se a imagem está de cabeça para baixo.
+        let seen = |s: &Stage| {
+            let mut out = RenderList::default();
+            s.render_screen_layers(&mut out, &StageCamera::new(1.0, 1.0));
+            assert!(out.is_empty(), "não é do lado de baixo das notas");
+            s.render_on_screen(&mut out, &StageCamera::new(1.0, 1.0), true);
+            let Some(RenderCmd::Quad { pos, uv, .. }) = out.cmds().iter().find(|c| matches!(c, RenderCmd::Quad { .. })) else { panic!("sem quad") };
+            let top = pos.iter().map(|p| p[1]).fold(f32::MAX, f32::min);
+            let first = pos.iter().position(|p| p[1] == top).unwrap_or(0);
+            (top, uv[first][1] > 0.5)
+        };
+        assert!(s.covers_notes());
+        assert_eq!(seen(&s), (750.0, false));
+        s.downscroll = true;
+        assert_eq!(seen(&s), (-440.0, true));
+        s.states[0].y = Some(600.0);
+        assert_eq!(seen(&s), (-250.0, true), "y = 350 - 600");
+        s.downscroll = false;
+        assert_eq!(seen(&s), (600.0, false), "a opção muda no meio da música");
+    }
+
+    #[test]
+    fn layers_with_the_same_image_share_one_texture() {
+        #[derive(Default)]
+        struct Counting(u32, Vec<u32>);
+        impl TextureStore for Counting {
+            fn load_image(&mut self, _: &std::path::Path, _: Filter) -> Result<Tex, GfxError> {
+                self.0 += 1;
+                Ok(Tex { id: TexId(self.0), w: 1.0, h: 1.0 })
+            }
+            fn upload_rgba(&mut self, _: u32, _: u32, _: &[u8], f: Filter) -> Result<Tex, GfxError> {
+                self.load_image("".as_ref(), f)
+            }
+            fn release(&mut self, id: TexId) {
+                self.1.push(id.0);
+            }
+        }
+        let mut inner = Counting::default();
+        let mut s = SharedStore { inner: &mut inner, seen: Vec::new() };
+        let load = |s: &mut SharedStore, p: &str, f| s.load_image(p.as_ref(), f).unwrap().id;
+        let (a, b, c) = (load(&mut s, "a", Filter::Linear), load(&mut s, "a", Filter::Linear), load(&mut s, "a", Filter::Nearest));
+        assert!(a == b && a != c, "o filtro faz parte da textura");
+        // Uma tentativa descartada não tira a textura de quem ficou com ela.
+        s.release(a);
+        assert_eq!(load(&mut s, "a", Filter::Linear), a);
+        s.release(a);
+        s.release(a);
+        assert_ne!(load(&mut s, "a", Filter::Linear), a);
+        assert_eq!((inner.0, inner.1), (3, vec![1]));
+    }
+
+    /// Retângulo que nasce apagado e um script acende (o fundo preto de um Game Over): ficava invisível.
+    #[test]
+    fn a_solid_layer_obeys_the_alpha_a_script_gives() {
+        let solid = StageLayer { fallback: Some(LayerFallback::Solid { w: 10.0, h: 10.0, color: [0; 3] }), ..layer(r#"{"alpha": 0}"#) };
+        let mut s = stage_of(vec![solid], [1.0; 2]);
+        s.graphics[0] = None;
+        let mut out = RenderList::default();
+        let alphas = [None, Some(1.0), Some(0.0)].map(|a| {
+            s.states[0].alpha = a;
+            out.begin(LOGICAL_HD);
+            s.render_layers(&mut out, &s.camera(), false);
+            quads(&out).first().map(|q| q.2 & 0xFF)
+        });
+        assert_eq!(alphas, [None, Some(0xFF), None]);
     }
 
     /// Overlays de tela cheia do V-Slice (`scale` 2–5 a partir do canto) precisam cobrir a tela inteira:
@@ -2347,6 +3076,13 @@ mod tests {
     }
 
     #[test]
+    fn a_psych_fork_keeps_each_camera_next_to_its_character() {
+        let d = StageData::from_json_str(r#"{"defaultZoom":0.8,"boyfriend":[770,100,1020,500,0.5,true],"girlfriend":[400,130],"opponent":[100,100,470,350,"x"]}"#).expect("json");
+        assert_eq!(d.boyfriend, [770.0, 100.0]);
+        assert_eq!(d.focus, [Some(([1020.0, 500.0], Some(0.5))), Some(([470.0, 350.0], None)), None]);
+    }
+
+    #[test]
     fn camera_follow_zoom_and_parallax() {
         let mut cam = StageCamera::new(0.9, 1.0);
         cam.target = cam.pos + vec2(100.0, 0.0);
@@ -2366,5 +3102,27 @@ mod tests {
         let w = vec2(10.0, 20.0);
         assert_eq!(cam.parallax(w, Vec2::ONE), w);
         assert_eq!(cam.parallax(w, Vec2::ZERO), w + cam.scroll());
+    }
+
+    #[test]
+    fn a_gap_spreads_the_copies_and_a_part_follows_its_owner() {
+        use crate::stage_setup::{BodyPart, SetupProp};
+        let anim = || vec![("a".to_owned(), crate::stage_setup::SetupAnim { prefix: "a".into(), fps: 24.0, looped: true, indices: Vec::new() })];
+        let wall = |gap: f32| SetupProp { anims: anim(), repeat: [true, false], gap: [gap, 0.0], scale: [10.0; 2], ..SetupProp::blank() };
+        let part = BodyPart { who: 1, idle_only: true, leads: false, sing: Vec::new() };
+        let arm = SetupProp { anims: anim(), pos: [5.0, 7.0], owner: Some(part), ..SetupProp::blank() };
+        let quads = |props: Vec<SetupProp>, host: Host| {
+            let mut s = Stage::of_setup(crate::stage_setup::StageSetup { zoom: 1.0, props, ..Default::default() }, 4);
+            s.hosts[1] = host;
+            let mut out = RenderList::default();
+            s.render_layers(&mut out, &StageCamera::new(1.0, 1.0), false);
+            out.cmds().iter().filter_map(|c| if let crate::gfx::RenderCmd::Quad { pos, .. } = c { Some(pos[0]) } else { None }).collect::<Vec<_>>()
+        };
+        let (tight, loose) = (quads(vec![wall(0.0)], Host::default()), quads(vec![wall(300.0)], Host::default()));
+        assert!(tight.len() > 2 * loose.len() && loose.len() >= 3, "{} {}", tight.len(), loose.len());
+        assert!((loose[1][0] - loose[0][0] - 400.0).abs() < 0.01);
+        assert_eq!(quads(vec![arm.clone()], Host { pos: vec2(100.0, 200.0), ..Default::default() }), [[105.0, 207.0]]);
+        assert!(quads(vec![arm.clone()], Host { idle: false, ..Default::default() }).is_empty(), "cantando, o braço já está no desenho");
+        assert!(quads(vec![arm], Host { alpha: 0.0, ..Default::default() }).is_empty());
     }
 }

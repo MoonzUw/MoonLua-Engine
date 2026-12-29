@@ -138,6 +138,36 @@ fn filters_and_favorites() {
 }
 
 #[test]
+fn the_last_song_and_filter_come_back() {
+    let mut h = Harness::new(MockVfs::all_present(), 12);
+    let open = |h: &mut Harness, song, filter| {
+        h.m.flow.fp.remember(SongId(song), filter);
+        h.m.start_at_freeplay(CharId(0), 0, &h.scores, &mut h.favs, &mut h.audio, &h.clock);
+        (h.m.flow.fp.current().map(|c| c.song), h.m.flow.fp.filter)
+    };
+    assert_eq!(open(&mut h, 6, None), (Some(SongId(6)), FILTER_ALL));
+    h.favs.set(SongId(6), true);
+    assert_eq!(open(&mut h, 6, Some(FILTER_FAV)), (Some(SongId(6)), FILTER_FAV));
+    // Filtro vazio ou que não existe: a lista inteira, na mesma música.
+    h.favs.set(SongId(6), false);
+    assert_eq!(open(&mut h, 6, Some(FILTER_FAV)), (Some(SongId(6)), FILTER_ALL));
+    assert_eq!(open(&mut h, 6, Some(200)), (Some(SongId(6)), FILTER_ALL));
+}
+
+/// TAB, no jogo, também é uma tecla dos scripts dos mods: no Select ela só troca de tela e não mexe na lista.
+#[test]
+fn tab_in_the_list_only_changes_the_screen() {
+    let mut h = Harness::new(MockVfs::all_present(), 12);
+    h.m.start_at_freeplay(CharId(0), 0, &h.scores, &mut h.favs, &mut h.audio, &h.clock);
+    h.wait(1.5);
+    h.tap(Action::Down);
+    let before = (h.m.flow.fp.cur, h.m.flow.fp.pref_diff, h.m.flow.fp.filter, h.m.flow.fp.list.len());
+    h.tap(Action::CharSelect);
+    assert_ne!(h.m.flow.fp.phase, FpPhase::Browse, "a tela muda");
+    assert_eq!((h.m.flow.fp.cur, h.m.flow.fp.pref_diff, h.m.flow.fp.filter, h.m.flow.fp.list.len()), before);
+}
+
+#[test]
 fn local_scores_and_rank_are_shown_per_difficulty() {
     let mut h = Harness::new(MockVfs::all_present(), 12);
     h.scores.set(

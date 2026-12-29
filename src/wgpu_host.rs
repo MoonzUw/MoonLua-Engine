@@ -565,19 +565,31 @@ fn enter_menus(live: &mut Live, screen: HostScreen) {
 fn reload_mods(live: &mut Live) {
     let t = Instant::now();
     live.ctx.reload_audio();
-    live.menu_textures.release_all(&mut live.painter);
+    let audio_ms = t.elapsed().as_secs_f64() * 1e3;
+    // Só o que os mods trocaram é lido outra vez, e já se decodifica nas outras threads.
+    let moved: Vec<_> = live.menu_textures.files().filter_map(crate::assets::moved).collect();
+    crate::preload::want_images(&moved);
     let (ctx, flow) = (&mut live.ctx, &mut live.flow);
-    live.skin = live.menu_textures.track(&mut live.painter, |s| {
+    let (skin, done) = live.menu_textures.retrack(&mut live.painter, |s| {
         ctx.load_contract(s);
         flow.reload_with(s, crate::assets::songs_dir(), ctx);
         NoteSkin2D::load_with(s)
     });
+    live.skin = skin;
+    crate::preload::end();
     // Os índices de personagem são do catálogo antigo.
     live.resume = None;
     live.list.begin(LOGICAL_HD);
     live.flow.render(&live.ctx, &mut live.list, &live.painter);
     Painter2D::submit(&mut live.painter, &live.list);
-    eprintln!("[mods] menus recarregados em {:.1} ms ({} textura(s))", t.elapsed().as_secs_f64() * 1e3, live.painter.g2d_live());
+    eprintln!(
+        "[mods] menus recarregados em {:.1} ms ({} textura(s): {} aproveitada(s), {} lida(s), {} devolvida(s); sons {audio_ms:.1} ms)",
+        t.elapsed().as_secs_f64() * 1e3,
+        live.painter.g2d_live(),
+        done.kept,
+        done.loaded,
+        done.dropped
+    );
 }
 
 /// Menus -> Select ("Freeplay"). Reabre o catálogo (lento: bombeia eventos antes e depois para a janela
@@ -617,6 +629,9 @@ fn leave_results(live: &mut Live) {
     };
     r.release_contract(&mut live.painter);
     drop(r);
+    if !matches!(after, AfterResults::Online) && back_to_hub(live) {
+        return;
+    }
     match after {
         AfterResults::Select => {
             // O jogo pode ter gravado recordes e mudado o volume.
@@ -667,12 +682,14 @@ fn load_play(painter: &mut WgpuPainter, settings: &Settings, src: SongSource, di
 fn load_play_raw(painter: &mut WgpuPainter, settings: &Settings, src: SongSource, difficulty: Option<Difficulty>) -> PlayState {
     let t = Instant::now();
     let before = painter.g2d_live();
+    let mut src = src;
+    play::set_modifiers(&mut src, settings);
     // O áudio decodifica nas outras threads enquanto esta monta a cena.
     play::preload_song(&src);
     let scene = PlayScene::load_with(painter, &src.chart);
     let audio = play::load_audio(&src.chart, &src.audio_dir);
     for w in audio.warnings() {
-        eprintln!("[audio] {w}");
+        eprintln!("[audio] WARN: {w}");
     }
     crate::preload::end();
     eprintln!(
@@ -839,6 +856,14 @@ fn finish_play(host: &mut Host, live: &mut Live) {
     enter_results(live, params, after);
 }
 
+/// Quadro preto no lugar do último da tela que saiu. O painter reapresenta a lista que tem, e as texturas dela já foram
+/// devolvidas: sem isto o cenário piscava branco (ou com pedaços) antes da tela seguinte. Também volta a câmera à tela.
+fn blank_frame(live: &mut Live) {
+    live.list.begin(LOGICAL_HD);
+    live.list.clear(crate::menu::c32(macroquad::color::BLACK));
+    Painter2D::submit(&mut live.painter, &live.list);
+}
+
 /// Esc/Backspace no gameplay: devolve as texturas e volta ao Freeplay do Select ou ao Story.
 fn leave_play(live: &mut Live) {
     let story = match live.play.take() {
@@ -852,10 +877,23 @@ fn leave_play(live: &mut Live) {
     return_from_game(live, story);
 }
 
+/// A música foi aberta pelos menus de um mod: volta para eles, com os recordes de agora. `false` = não foi.
+fn back_to_hub(live: &mut Live) -> bool {
+    if !live.flow.mods.resume_hub() {
+        return false;
+    }
+    live.flow.save = SaveData::load();
+    live.ctx.audio.start_music();
+    enter_menus(live, HostScreen::Mods);
+    true
+}
+
 /// Volta do gameplay (ou de uma carga que falhou) à sala do Online, ao Story (`story`) ou ao Freeplay do Select.
 fn return_from_game(live: &mut Live, story: bool) {
     if live.ctx.online.in_match() {
         enter_menus(live, HostScreen::Online);
+    } else if back_to_hub(live) {
+        // Já está nos menus do mod.
     } else if story {
         live.flow.back_from_game(&mut live.ctx);
         live.ctx.audio.start_music();
@@ -1115,16 +1153,25 @@ fn run_frames(host: &mut Host, live: &mut Live, stats: bool, allocs: Option<fn()
                     FlowAction::StartWeek { week_id, songs, difficulty } => {
                         next = Some(Outcome::Week { week_id, songs, difficulty });
                     }
+                    FlowAction::StartSong { dir, difficulty, pick } => {
+                        live.ctx.audio.pause_music();
+                        next = Some(Outcome::Play { dir, difficulty, pick });
+                    }
                     FlowAction::StartRival { dir, difficulty } => next = Some(Outcome::Rival { dir, difficulty }),
                 }
             }
             (Mode::Play, _) => match play_frame(live, dt, &keys, &mut t_list) {
+                PlayExit::Stay if live.play.as_ref().is_some_and(|p| p.state.wants_quit()) => next = Some(Outcome::Quit),
                 PlayExit::Stay => {}
                 PlayExit::Finished => {
                     switched = true;
                     finish_play(host, live);
+                    blank_frame(live);
                 }
-                PlayExit::Back => leave_play(live),
+                PlayExit::Back => {
+                    leave_play(live);
+                    blank_frame(live);
+                }
             },
             (Mode::Results, _) => {
                 let done = match live.results.as_mut() {
@@ -1145,6 +1192,7 @@ fn run_frames(host: &mut Host, live: &mut Live, stats: bool, allocs: Option<fn()
                 if done {
                     // A tela seguinte só lê input no próximo frame (o Enter não atravessa).
                     leave_results(live);
+                    blank_frame(live);
                 }
             }
         }

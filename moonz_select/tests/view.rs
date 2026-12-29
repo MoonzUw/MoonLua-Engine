@@ -14,6 +14,7 @@ fn is_visible(c: &DrawCmd, w: f32, h: f32) -> bool {
         DrawCmd::Sprite { dst, .. } => (dst.x, dst.y, dst.w, dst.h),
         DrawCmd::Quad { p, .. } => (p[0][0], p[0][1], p[1][0] - p[0][0], p[2][1] - p[0][1]),
         DrawCmd::Text { x, y, .. } => (*x, *y, 1.0, 1.0),
+        DrawCmd::Clip(_) => return true,
     };
     x < w + 80.0 && y < h + 80.0 && x + cw > -80.0 && y + ch > -80.0
 }
@@ -35,7 +36,7 @@ fn long_list_is_culled_to_a_handful_of_commands() {
 }
 
 #[test]
-fn capsule_positions_follow_vslice_curve() {
+fn capsule_positions_follow_the_song_column() {
     let mut h = Harness::new(MockVfs::all_present(), 60);
     h.m.start_at_freeplay(CharId(0), 0, &h.scores, &mut h.favs, &mut h.audio, &h.clock);
     h.wait(3.0); // jump-in terminou e o lerp assentou
@@ -55,9 +56,9 @@ fn capsule_positions_follow_vslice_curve() {
     let quad = |gx: f32, gy: f32| (gx + 306.0 + (14.0 - 306.0) * 0.8, gy + 66.0 + (1.0 - 66.0) * 0.8);
     let pitch = 132.0 * 0.8 + 10.0;
     // Selecionada = ci 1; a de cima = ci 0 (y=120); +5 px de offset nas não-selecionadas.
-    let sel = quad(270.0 + 60.0 * 1f32.sin(), pitch + 120.0);
-    let above = quad(270.0 + 5.0, 120.0);
-    let below = quad(270.0 + 60.0 * 2f32.sin() + 5.0, 2.0 * pitch + 120.0);
+    let sel = quad(340.0 + 14.0 * 1f32.sin(), pitch + 120.0);
+    let above = quad(340.0 + 5.0, 120.0);
+    let below = quad(340.0 + 14.0 * 2f32.sin() + 5.0, 2.0 * pitch + 120.0);
     for (name, (ex, ey)) in [("selecionada", sel), ("acima", above), ("abaixo", below)] {
         assert!(
             caps.iter().any(|d| (d.x - ex).abs() < 1.5 && (d.y - ey).abs() < 1.5),
@@ -300,4 +301,31 @@ fn locked_slot_shows_locked_chill_portrait_when_package_has_it() {
     h.tap(Action::Left);
     h.wait(1.0);
     assert!(h.m.build_draw_list().len() > 5);
+}
+
+/// Com muitas músicas, o que é da lista sai dentro do recorte dela, e nada depois herda o recorte.
+#[test]
+fn the_song_list_is_drawn_inside_its_clip() {
+    let mut h = Harness::new(MockVfs::all_present(), 3000);
+    h.m.start_at_freeplay(CharId(0), 0, &h.scores, &mut h.favs, &mut h.audio, &h.clock);
+    h.wait(3.0);
+    h.held.set(Action::Down, true);
+    h.wait(1.0);
+    let list = h.m.build_draw_list();
+    let mut clip = None;
+    let (mut capsules, mut last) = (0, None);
+    for c in list.cmds() {
+        match c {
+            DrawCmd::Clip(r) => clip = *r,
+            DrawCmd::Sprite { dst, .. } if (dst.w - 468.0).abs() < 0.5 && (dst.h - 104.8).abs() < 0.5 => {
+                let r = clip.expect("cápsula fora do recorte da lista");
+                assert!(r.x > 370.0 && r.y > 100.0, "{r:?}");
+                capsules += 1;
+            }
+            _ => {}
+        }
+        last = Some(clip);
+    }
+    assert!((3..12).contains(&capsules), "{capsules}");
+    assert_eq!(last, Some(None), "o recorte não vaza para o resto da tela");
 }

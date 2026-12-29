@@ -43,6 +43,9 @@ pub enum DrawCmd {
     /// O backend corta na última letra inteira que cabe e usa scissor com
     /// `tuning::layout::text::CLIP_PAD` de folga (nada de letra cortada ao meio).
     Text { font: FontId, size: f32, x: f32, y: f32, color: u32, clip_w: f32, align: Align, start: u32, len: u32 },
+    /// Daqui em diante só aparece o que cai dentro do retângulo (scissor). `None` = a tela inteira. O resto do estado
+    /// (posição, cor, blend, fonte, UV) vai inteiro em cada comando: nada passa de uma cápsula para a outra.
+    Clip(Option<Rect>),
 }
 
 /// Backend gráfico (macroquad, wgpu, GLES...). Chamado 1×/frame.
@@ -108,6 +111,7 @@ pub struct DrawList {
     arena: String,
     screen: ScreenMetrics,
     cull: Rect,
+    clip: Option<Rect>,
     culled: u32,
 }
 
@@ -125,6 +129,7 @@ impl DrawList {
             arena: String::with_capacity(text_bytes),
             screen,
             cull: Rect::default(),
+            clip: None,
             culled: 0,
         }
     }
@@ -135,6 +140,7 @@ impl DrawList {
         self.arena.clear();
         self.screen = screen;
         self.culled = 0;
+        self.clip = None;
         let m = crate::tuning::layout::freeplay::CULL_MARGIN;
         self.cull = Rect::new(-m, -m, screen.width + 2.0 * m, screen.height + 2.0 * m);
     }
@@ -147,6 +153,18 @@ impl DrawList {
     /// `(capacidade de comandos, capacidade da arena de texto)` — estável após o aquecimento.
     pub fn capacities(&self) -> (usize, usize) { (self.cmds.capacity(), self.arena.capacity()) }
     pub fn is_empty(&self) -> bool { self.cmds.is_empty() }
+
+    /// Recorta os comandos seguintes em `r`, até o próximo `clip`. `None` = a tela inteira.
+    pub fn clip(&mut self, r: Option<Rect>) {
+        if r == self.clip {
+            return;
+        }
+        self.clip = r;
+        let m = crate::tuning::layout::freeplay::CULL_MARGIN;
+        // Fora do recorte não precisa nem virar comando.
+        self.cull = r.unwrap_or_else(|| Rect::new(-m, -m, self.screen.width + 2.0 * m, self.screen.height + 2.0 * m));
+        self.cmds.push(DrawCmd::Clip(r));
+    }
 
     /// Texto de um comando `Text`.
     pub fn text_of(&self, start: u32, len: u32) -> &str {

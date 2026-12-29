@@ -18,6 +18,7 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use crate::mods::ModManager;
@@ -58,6 +59,9 @@ pub fn mod_dirs_in(base: &Path) -> Vec<PathBuf> {
 /// Mods em uso e as raízes deles, trocados juntos.
 #[derive(Clone)]
 struct ActiveMods {
+    /// Muda a cada troca dos mods em uso.
+    generation: u64,
+    owners: Arc<[ModOwner]>,
     manager: Arc<ModManager>,
     roots: Arc<[PathBuf]>,
     deps: Arc<Dependencies>,
@@ -106,13 +110,55 @@ impl Dependencies {
 
 fn read_level(path: &Path) -> Option<serde_json::Value> {
     let text = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| eprintln!("[assets] {}: {e}", path.display())).ok()
+    crate::json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| eprintln!("[assets] {}: {e}", path.display())).ok()
 }
 
 impl ActiveMods {
     fn new(m: ModManager) -> Self {
-        Self { roots: m.mod_roots().into(), manager: Arc::new(m), deps: Arc::new(Dependencies::discover()) }
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let owner = |m: &crate::mods::ModInfo| {
+            let parent = m.path.ancestors().find(|a| a.file_name().is_some_and(|n| *n == *m.folder)).unwrap_or(&m.path);
+            let gb_id = crate::mod_identity::gb_id_of(parent);
+            ModOwner { dir: parent.to_path_buf(), folder: if m.global { crate::mods::MODS_DIR.into() } else { m.folder.clone() }, name: m.display_name().to_owned(), gb_id }
+        };
+        // Os de pasta mais funda primeiro: a `mods/` global contém todos os outros.
+        let mut owners: Vec<ModOwner> = m.all().iter().map(owner).collect();
+        owners.sort_by_key(|o| std::cmp::Reverse(o.dir.components().count()));
+        // Um mod que voltou sem o overlay o recebe antes de as raízes serem contadas.
+        let there: Vec<_> = m.all().iter().zip(m.all().iter().map(owner)).filter(|(i, _)| !i.global && !i.content).map(|(_, o)| (&o).into()).collect();
+        crate::overlay_store::rehydrate(m.game_root(), &there);
+        Self {
+            generation: NEXT.fetch_add(1, Ordering::Relaxed),
+            owners: owners.into(),
+            roots: m.mod_roots().into(),
+            manager: Arc::new(m),
+            deps: Arc::new(Dependencies::discover()),
+        }
     }
+}
+
+/// Um mod em `mods/` (ligado ou não), para dizer de quem é um arquivo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModOwner {
+    pub dir: PathBuf,
+    pub folder: String,
+    pub name: String,
+    /// Id no GameBanana, se veio de lá.
+    pub gb_id: Option<u64>,
+}
+
+/// Os mods encontrados. A posição vale até [`mods_generation`] mudar.
+pub fn mod_owners() -> Arc<[ModOwner]> {
+    active_mods().owners
+}
+
+pub fn mods_generation() -> u64 {
+    active_mods().generation
+}
+
+/// De que mod é o arquivo ou a pasta `path` (posição em [`mod_owners`]). `None` = do jogo.
+pub fn owner_of(path: &Path) -> Option<usize> {
+    active_mods().owners.iter().position(|o| path.starts_with(&o.dir) || crate::mods::overlay_of(&o.dir).is_some_and(|v| path.starts_with(v)))
 }
 
 static MODS: RwLock<Option<ActiveMods>> = RwLock::new(None);
@@ -146,6 +192,14 @@ pub fn set_mods(m: ModManager) {
     *MODS.write().unwrap_or_else(PoisonError::into_inner) = Some(ActiveMods::new(m));
 }
 
+/// Onde está agora o asset que antes era `path` (`.../images/x.png`), se outro mod o trocou.
+pub fn moved(path: &Path) -> Option<PathBuf> {
+    let parts: Vec<_> = path.components().collect();
+    let at = parts.iter().position(|c| c.as_os_str() == "images")?;
+    let rel = parts[at..].iter().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+    find_asset(&rel).filter(|p| p != path)
+}
+
 fn mod_roots() -> Arc<[PathBuf]> {
     active_mods().roots
 }
@@ -175,6 +229,27 @@ fn dir_listing(dir: &Path) -> Option<Vec<OsString>> {
         map.insert(dir.to_path_buf(), listing.clone());
     }
     listing
+}
+
+/// Nomes das subpastas de `dir`, em ordem alfabética.
+pub(crate) fn sub_dirs(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = dir_listing(dir).unwrap_or_default().iter().map(|n| n.to_string_lossy().into_owned()).collect();
+    v.retain(|n| !n.starts_with('.') && !n.contains('.') && dir.join(n).is_dir());
+    v.sort();
+    v
+}
+
+/// [`sub_dirs`] com o caminho; aqui o nome pode ter ponto (`Mod v2.0`).
+pub(crate) fn visible_dirs(dir: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = dir_listing(dir).unwrap_or_default().iter().filter(|n| !n.to_string_lossy().starts_with('.')).map(|n| dir.join(n)).collect();
+    v.retain(|p| p.is_dir());
+    v.sort();
+    v
+}
+
+/// `dir` tem algum `.json`?
+pub(crate) fn holds_json(dir: &Path) -> bool {
+    dir_listing(dir).is_some_and(|l| l.iter().any(|n| n.to_string_lossy().to_lowercase().ends_with(".json")))
 }
 
 /// `root/rel` ignorando maiúsculas em cada componente de `rel`.
@@ -269,11 +344,28 @@ pub fn levels() -> Vec<(String, serde_json::Value)> {
 
 /// `images/<name>.png` e `images/<name>.xml` (cada um pode faltar).
 pub fn find_sparrow(name: &str) -> (Option<PathBuf>, Option<PathBuf>) {
-    (find_asset(&format!("images/{name}.png")), find_asset(&format!("images/{name}.xml")))
+    (find_image(name), find_asset(&format!("images/{name}.xml")))
+}
+
+/// Texto de um arquivo de mod: UTF-8, com ou sem BOM, UTF-16 (o Bloco de Notas antigo e o Adobe Animate) ou, em último caso, com os
+/// caracteres ilegíveis trocados.
+pub fn read_text(path: impl AsRef<Path>) -> std::io::Result<String> {
+    Ok(text_from(&std::fs::read(path)?))
+}
+
+fn text_from(b: &[u8]) -> String {
+    let wide = |b: &[u8], of: fn([u8; 2]) -> u16| String::from_utf16_lossy(&b.chunks_exact(2).map(|c| of([c[0], c[1]])).collect::<Vec<_>>());
+    match b {
+        [0xFF, 0xFE, rest @ ..] => wide(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => wide(rest, u16::from_be_bytes),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        _ => String::from_utf8_lossy(b).into_owned(),
+    }
 }
 
 pub fn find_image(name: &str) -> Option<PathBuf> {
-    find_asset(&format!("images/{name}.png"))
+    // Alguns mods trazem a arte noutro formato: quem lê a imagem converte ([`crate::preload::decode`]).
+    ["png", "webp", "jpg", "jpeg"].iter().find_map(|e| find_asset(&format!("images/{name}.{e}")))
 }
 
 /// `sounds/<name>.ogg`.
@@ -289,7 +381,7 @@ pub fn find_music(name: &str) -> Option<PathBuf> {
 /// BPM de uma música do v0.8 pelo `<name>-metadata.json` ao lado do `.ogg`.
 pub fn music_bpm(name: &str) -> Option<f64> {
     let path = find_asset(&format!("music/{name}/{name}-metadata.json"))?;
-    let v: serde_json::Value = serde_json::from_str(std::fs::read_to_string(path).ok()?.trim_start_matches('\u{feff}')).ok()?;
+    let v: serde_json::Value = crate::json::from_str(std::fs::read_to_string(path).ok()?.trim_start_matches('\u{feff}')).ok()?;
     v.get("timeChanges")?.get(0)?.get("bpm")?.as_f64().filter(|b| *b > 0.0)
 }
 
@@ -355,6 +447,14 @@ mod tests {
         let base = std::env::temp_dir().join(format!("moonlua-assets-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         base
+    }
+
+    #[test]
+    fn texts_in_any_encoding() {
+        assert_eq!(text_from("\u{feff}ação".as_bytes()), "ação");
+        let wide: Vec<u8> = [0xFF, 0xFE].into_iter().chain("ação".encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        assert_eq!(text_from(&wide), "ação");
+        assert_eq!(text_from(b"a\xE7b"), "a\u{fffd}b");
     }
 
     #[test]

@@ -224,7 +224,7 @@ fn read_json(path: &Path) -> Option<serde_json::Value> {
         return None;
     }
     let bytes = std::fs::read(path).ok()?;
-    serde_json::from_str(String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}')).ok()
+    crate::json::from_str(String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}')).ok()
 }
 
 /// Algum dos primeiros JSON de `rel` satisfaz `f`.

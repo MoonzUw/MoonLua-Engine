@@ -7,6 +7,7 @@
 use crate::assets::AssetBank;
 use crate::engine::Rect;
 use crate::ids::DiffId;
+use crate::lang::tr;
 use crate::state::data::{AlbumDef, CardConfirm, CardDef, CardKind, Catalog, CharacterDef, DjAnim, DjDef, FILTER_LABELS, NO_ALBUM, Rank, StyleDef};
 use crate::state::freeplay::{FpExit, FpPhase, FpTouch, FreeplayState, NO_ENTRY};
 use crate::state::input::TouchFrame;
@@ -66,6 +67,14 @@ pub struct FreeplayView {
     press_in_list: bool,
     press_capsule: Option<usize>,
     dragging: bool,
+}
+
+/// Letra do filtro `f`: as duas que são palavras mudam com o idioma.
+fn filter_label(f: usize) -> &'static str {
+    match FILTER_LABELS[f] {
+        "ALL" => tr("TUDO", "ALL"),
+        l => l,
+    }
 }
 
 impl Default for FreeplayView {
@@ -128,13 +137,26 @@ impl FreeplayView {
         (x, y)
     }
 
+    /// Onde a lista pode desenhar.
+    fn list_clip(m: &ScreenMetrics) -> Rect {
+        let x = m.fp_cutout() * L::SONGS_POS_MULTI + L::LIST_CLIP_X;
+        Rect::new(x, L::LIST_CLIP_Y, m.width - x, m.height - L::LIST_CLIP_Y)
+    }
+
+    /// Linhas que podem estar na tela com a lista rolada em `scroll` (com folga para as que ainda deslizam).
+    fn visible_rows(scroll: f32, n: usize) -> std::ops::Range<usize> {
+        let first = (scroll - 5.0).max(0.0) as usize;
+        let last = (scroll + 12.0).max(0.0) as usize;
+        first.min(n)..last.min(n)
+    }
+
     // ------------------------------------------------------------------
     // Update
     // ------------------------------------------------------------------
 
     pub fn update(&mut self, dt: f32, st: &FreeplayState, cat: &Catalog, m: &ScreenMetrics) {
         self.t += dt;
-        self.intro = cat.character(st.character).and_then(|c| c.dj.as_ref()).and_then(|d| Some(d.rig.anims.get(d.intro?.anim)?.duration(A::CS_PORTRAIT_FPS))).unwrap_or(0.0);
+        self.intro = if st.resumed { 0.0 } else { cat.character(st.character).and_then(|c| c.dj.as_ref()).and_then(|d| Some(d.rig.anims.get(d.intro?.anim)?.duration(A::CS_PORTRAIT_FPS))).unwrap_or(0.0) };
         self.album_t += dt;
         let album = st.current_entry(cat).map_or(NO_ALBUM, |e| e.album);
         if album != self.album && self.t >= self.intro {
@@ -385,9 +407,11 @@ impl FreeplayView {
         self.draw_difficulty(st, cat, bank, ui, out, &m);
         self.draw_backing(st, style, ui, out, &m, confirm);
 
-        // Cápsulas: de trás para frente; a selecionada por último.
+        // Cápsulas: de trás para frente; a selecionada por último. Só as que podem aparecer são visitadas, e nenhuma sai da
+        // coluna da lista: nem por cima do DJ, nem por trás dos filtros e do recorde.
         let n = st.list.len();
-        for k in 0..n {
+        out.clip(Some(Self::list_clip(&m)));
+        for k in Self::visible_rows(st.scroll, n) {
             if k != st.cur {
                 self.draw_capsule(k, st, cat, bank, ui, style, out, None);
             }
@@ -395,6 +419,7 @@ impl FreeplayView {
         if st.cur < n {
             self.draw_capsule(st.cur, st, cat, bank, ui, style, out, confirm);
         }
+        out.clip(None);
 
         if self.on() >= 0.0 {
             self.draw_album(st, cat, bank, ui, out, &m);
@@ -445,6 +470,8 @@ impl FreeplayView {
             out.rect(Rect::new(x, y, 100.0, L::CARD_BAR_H), 0xFFD400FF);
         }
         let dy = self.lift(st, -60.0);
+        // As linhas de texto e a arte que corre ficam no cartão.
+        out.clip(Some(Rect::new(0.0, 0.0, (x + width).max(0.0), out.screen().height)));
         for l in &card.layers {
             let (x, y) = (l.x + x, l.y + dy);
             match &l.kind {
@@ -483,6 +510,7 @@ impl FreeplayView {
                 _ => {}
             }
         }
+        out.clip(None);
         if let Some(t) = confirm {
             self.draw_confirm(card, bank, ui, out, t, own_confirm);
         }
@@ -606,7 +634,7 @@ impl FreeplayView {
         let slot = &st.list[k];
         let m = out.screen();
         // Culling grosso antes de gerar ~15 comandos por cápsula.
-        if c.hidden || c.y > m.height + L::CULL_MARGIN || c.y + L::CAPSULE_H < -L::CULL_MARGIN || c.x > m.width {
+        if c.hidden || c.y + L::CAPSULE_H < L::LIST_CLIP_Y || c.y > m.height + L::CULL_MARGIN || c.x > m.width {
             return false;
         }
         let selected = k == st.cur;
@@ -630,7 +658,7 @@ impl FreeplayView {
 
         // ---- Random ----
         if slot.is_random() {
-            self.draw_title(out, ui, x, y, "Random", L::CLIP_BASE, glow, text_a, selected, confirm);
+            self.draw_title(out, ui, x, y, tr("Aleatória", "Random"), L::CLIP_BASE, glow, text_a, selected, confirm);
             return true;
         }
         let Some(song) = cat.song(slot.song) else { return true };
@@ -639,6 +667,8 @@ impl FreeplayView {
         if let Some(f) = bank.frame_at(song.icon, self.t, A::CS_ICON_FPS, true) {
             // Ícone de vida (150 px) no lugar do pixelado: no tamanho de um quadro pixelado de 50 px.
             let s = if f.full[0] > L::HEALTH_ICON_MIN { 100.0 / f.full[0] } else { L::PIXEL_ICON_SCALE };
+            // Um quadro largo ou alto demais cobriria o DJ ou a cápsula de cima.
+            let s = s.min(L::ICON_MAX.0 / f.full[0].max(1.0)).min(L::ICON_MAX.1 / f.full[1].max(1.0));
             let (w, h) = (f.full[0] * s, f.full[1] * s);
             let (ix, iy) = (x + L::PIXEL_ICON.0 - w, y + L::PIXEL_ICON.1 + h * (0.5 / L::PIXEL_ICON_SCALE) - h * 0.5);
             out.frame_tl(&f, ix, iy, s, colors::WHITE, Blend::Alpha);
@@ -696,7 +726,7 @@ impl FreeplayView {
                 None if !ui.new_badge.missing => {
                     out.frame(&ui.new_badge.frame, nx, ny, L::LABEL_SCALE, L::LABEL_SCALE, 0.0, colors::WHITE, Blend::Alpha)
                 }
-                None => out.text(ui.font_bold, 16.0, nx, ny, 0xFFE066FF, 0.0, Align::Left, "NEW"),
+                None => out.text(ui.font_bold, 16.0, nx, ny, 0xFFE066FF, 0.0, Align::Left, tr("NOVA", "NEW")),
             }
         }
         true
@@ -743,7 +773,7 @@ impl FreeplayView {
     fn draw_rating(&self, out: &mut DrawList, ui: &UiAssets, x: f32, y: f32, stars: u32, a: f32) {
         let (lx, ly) = L::DIFF_LABEL;
         if ui.diff_label.missing {
-            out.text(ui.font, 14.0, x + lx, y + ly, with_alpha(colors::WHITE, a), 0.0, Align::Left, "DIFF");
+            out.text(ui.font, 14.0, x + lx, y + ly, with_alpha(colors::WHITE, a), 0.0, Align::Left, tr("DIF", "DIFF"));
         } else {
             out.frame(&ui.diff_label.frame, x + lx, y + ly, L::LABEL_SCALE, L::LABEL_SCALE, 0.0, with_alpha(colors::WHITE, a), Blend::Alpha);
         }
@@ -793,8 +823,15 @@ impl FreeplayView {
         let label = |out: &mut DrawList, d: DiffId, x: f32, y: f32, a: f32| {
             let frame = cat.diff_sprites.get(d.idx()).and_then(|&s| bank.frame_at(s, self.t, 24.0, true)).filter(|f| f.tex != bank.placeholder());
             match frame {
-                Some(f) => out.frame(&f, x, y, 1.0, 1.0, 0.0, with_alpha(colors::WHITE, a), Blend::Alpha),
-                None => out.text(ui.font_bold, 40.0, x + 60.0, y + 8.0, with_alpha(colors::WHITE, a), 0.0, Align::Left, cat.diff_name(d)),
+                Some(f) => {
+                    // Entre as setas, por maior que seja a arte do mod.
+                    let s = (L::DIFF_ROOM / f.full[0].max(1.0)).min(1.0);
+                    out.frame_tl(&f, x, y + f.full[1] * (1.0 - s) * 0.5, s, with_alpha(colors::WHITE, a), Blend::Alpha);
+                }
+                None => {
+                    let size = fit_size(cat.diff_name(d), 40.0, L::DIFF_ROOM);
+                    out.text(ui.font_bold, size, x + L::DIFF_ROOM * 0.5, y + 8.0 + (40.0 - size) * 0.5, with_alpha(colors::WHITE, a), L::DIFF_ROOM, Align::Center, cat.diff_name(d));
+                }
             }
         };
         let k = progress(Ease::CircInOut, self.diff_t, A::DIFF_SWITCH);
@@ -967,7 +1004,7 @@ impl FreeplayView {
                 }
                 None => {
                     let size = if center { L::LETTER_FONT } else { L::LETTER_FONT * 0.8 };
-                    out.text(ui.font_bold, size, x + 25.0, ly + 10.0, dark(far), 0.0, Align::Center, FILTER_LABELS[f]);
+                    out.text(ui.font_bold, size, x + 25.0, ly + 10.0, dark(far), 0.0, Align::Center, filter_label(f));
                 }
             }
             if let Some(sep) = ui.dot.as_ref().filter(|_| i < 4) {
@@ -990,14 +1027,26 @@ impl FreeplayView {
         if self.on() >= 0.0 {
             out.text(ui.font_bold, L::TOP_LEFT_FONT, L::TOP_LEFT_TEXT.0.max(m.notch_x), y, colors::WHITE, 0.0, Align::Left, "FREEPLAY");
             let ost = cat.albums.get(self.album as usize).map_or("OFFICIAL OST", |a| &a.ost);
-            out.text(ui.font_bold, L::TOP_LEFT_FONT, m.width - 8.0 - m.notch_x, y, colors::WHITE, 0.0, Align::Right, ost);
+            // Um nome comprido encolhe, e só então é cortado, antes de encostar na dica do meio.
+            let hint = if cat.chars.len() > 1 { L::HINT.0 + (m.width - 1280.0) * 0.5 + tr(L::HINT_TEXT_PT, L::HINT_TEXT).len() as f32 * L::HINT_FONT * L::TITLE_ADVANCE * 0.5 } else { m.width * 0.5 };
+            let right = m.width - 8.0 - m.notch_x;
+            let room = (right - hint - 16.0).max(80.0);
+            let size = fit_size(ost, L::TOP_LEFT_FONT, room);
+            out.text(ui.font_bold, size, right, y + (L::TOP_LEFT_FONT - size) * 0.5, colors::WHITE, room, Align::Right, ost);
         }
         if cat.chars.len() > 1 {
             let drop = if st.from_char_select { 0.0 } else { (1.0 - progress(Ease::QuartOut, self.t, 0.8)) * -100.0 };
             let y = pixel_font_y(ui, L::HINT.1, L::HINT_FONT) + drop + dy;
-            out.text(ui.title, L::HINT_FONT, L::HINT.0 + (m.width - 1280.0) * 0.5, y, 0x5F5F5FFF, 0.0, Align::Center, L::HINT_TEXT);
+            out.text(ui.title, L::HINT_FONT, L::HINT.0 + (m.width - 1280.0) * 0.5, y, 0x5F5F5FFF, 0.0, Align::Center, tr(L::HINT_TEXT_PT, L::HINT_TEXT));
         }
     }
+}
+
+/// Tamanho de fonte para `s` caber em `room` (as fontes do Select têm letras de 0,6 do tamanho). Nunca menos que a metade: o que
+/// ainda sobrar é cortado.
+fn fit_size(s: &str, size: f32, room: f32) -> f32 {
+    let w = s.chars().count() as f32 * size * L::TITLE_ADVANCE;
+    if w <= room { size } else { (size * room / w).max(size * 0.5) }
 }
 
 /// `y` do Flixel (topo do campo de texto) para o nosso (a linha de base fica a 80% do tamanho) na `5by7`.
@@ -1052,6 +1101,44 @@ mod tests {
         assert_eq!(marquee("um título comprido", 8, 0.0), "um título comprido");
         assert_eq!(marquee("um título comprido", 8, 2.7), "comprido", "no fim aparecem as últimas letras");
         assert_eq!(marquee("um título comprido", 8, 0.6 + 4.4), "um título comprido");
+    }
+
+    #[test]
+    fn the_song_column_clears_the_arrow_the_desk_and_the_score() {
+        let m = ScreenMetrics::HD;
+        for i in 0..=50 {
+            let (x, _) = FreeplayView::target(i as f32 / 10.0, &m);
+            // Ícone de até 100 px terminando em x + 160.
+            assert!(x + L::PIXEL_ICON.0 - 100.0 > 385.0, "seta de dificuldade e mesa do DJ");
+            // A escala encolhe a cápsula em volta do meio: a borda direita fica em x + 612 * 0,9.
+            assert!(x - L::UNSELECTED_OFFSET_X + L::CAPSULE_W * (1.0 + L::CAPSULE_SCALE) / 2.0 < m.width - L::ALBUM.0, "capa e recorde");
+        }
+        // A arte começa em y + 132 * 0,1.
+        assert!(FreeplayView::target(0.0, &m).1 + L::CAPSULE_H * (1.0 - L::CAPSULE_SCALE) / 2.0 >= L::LIST_CLIP_Y, "a de cima, parada, aparece inteira");
+        let clip = FreeplayView::list_clip(&m);
+        assert!(clip.x <= 340.0 + L::PIXEL_ICON.0 - L::ICON_MAX.0 && clip.x > L::DIFF_ARROW_LEFT_X + L::DIFF_ROOM, "cabe o maior ícone, sem o DJ");
+        assert_eq!((clip.x + clip.w, clip.y + clip.h), (m.width, m.height));
+    }
+
+    #[test]
+    fn only_rows_near_the_screen_are_visited() {
+        assert_eq!(FreeplayView::visible_rows(0.0, 5), 0..5);
+        let r = FreeplayView::visible_rows(1000.0, 5000);
+        assert!(r.contains(&1000) && r.len() < 20, "{r:?}");
+        assert_eq!(FreeplayView::visible_rows(99.0, 10), 10..10, "rolagem velha de uma lista maior");
+        for k in FreeplayView::visible_rows(40.0, 5000).start.saturating_sub(4)..60 {
+            let y = FreeplayView::target(k as f32 + 1.0 - 40.0, &ScreenMetrics::HD).1;
+            let seen = y + L::CAPSULE_H > L::LIST_CLIP_Y && y < 720.0;
+            assert!(!seen || FreeplayView::visible_rows(40.0, 5000).contains(&k), "{k} aparece e ficou de fora");
+        }
+    }
+
+    #[test]
+    fn long_names_shrink_before_being_cut() {
+        assert_eq!(fit_size("OFFICIAL OST", 48.0, 400.0), 48.0);
+        let s = fit_size("UM NOME MUITO MAIS COMPRIDO", 48.0, 400.0);
+        assert!(s < 48.0 && s >= 24.0);
+        assert_eq!(fit_size(&"x".repeat(500), 48.0, 400.0), 24.0);
     }
 
     #[test]

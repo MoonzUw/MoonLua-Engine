@@ -134,11 +134,18 @@ pub mod freeplay {
     pub const CAPSULE_H: f32 = 132.0;
     /// `realScaled`. \[src\]
     pub const CAPSULE_SCALE: f32 = 0.8;
-    /// `intendedX(i) = 270 + 60*sin(i)`; `intendedY(i) = i*(h*0.8 + 10) + 120`. \[src\]
-    pub const CURVE_BASE_X: f32 = 270.0;
-    pub const CURVE_AMPL_X: f32 = 60.0;
+    /// `intendedY(i) = i*(h*0.8 + 10) + 120`. \[src\] No V-Slice `intendedX(i) = 270 + 60*sin(i)`; aqui a coluna fica mais à
+    /// direita e quase reta, para o ícone (que começa em `x + 60`) não cobrir a seta de dificuldade (até 376) nem a mesa do DJ
+    /// (até 385), e a cápsula acabar (em `x + 551`) antes do recorde e da capa (920).
+    pub const CURVE_BASE_X: f32 = 340.0;
+    pub const CURVE_AMPL_X: f32 = 14.0;
     pub const ROW_GAP: f32 = 10.0;
     pub const LIST_TOP_Y: f32 = 120.0;
+    /// Recorte da lista: acima disto ficam as letras e o HIGHSCORE; à esquerda, a seta de dificuldade e o DJ.
+    pub const LIST_CLIP_Y: f32 = 124.0;
+    pub const LIST_CLIP_X: f32 = 384.0;
+    /// Maior ícone de cápsula, já na escala.
+    pub const ICON_MAX: (f32, f32) = (112.0, 112.0);
     /// Ajustes das extremidades (capsules fora da tela). \[src\]
     pub const Y_OFFSET_ABOVE: f32 = 50.0; // capsuleIndex < 0 => `y -= +50`
     pub const Y_OFFSET_BELOW: f32 = -10.0; // capsuleIndex > 4 => `y -= -10`
@@ -216,6 +223,8 @@ pub mod freeplay {
     pub const DIFF_ARROW_RIGHT_X: f32 = 325.0;
     pub const DIFF_ARROW_DY: f32 = -10.0;
     pub const DIFF_SPRITE_X: f32 = 90.0; // \[src\] `x = 90 + cutout*0.44`
+    /// Largura livre entre as setas.
+    pub const DIFF_ROOM: f32 = 238.0;
     /// Para onde o nome da dificuldade sai e de onde o novo vem. \[src\]
     pub const DIFF_OUT_LEFT: f32 = -320.0;
     pub const DIFF_OUT_RIGHT: f32 = 500.0;
@@ -234,6 +243,7 @@ pub mod freeplay {
     pub const HINT: (f32, f32) = (592.0, 18.0);
     pub const HINT_FONT: f32 = 32.0;
     pub const HINT_TEXT: &str = "Press [ TAB ] to change characters";
+    pub const HINT_TEXT_PT: &str = "[ TAB ] troca o personagem";
     pub const DIFF_STARS_COUNT: usize = 15;
     pub const DIFF_STAR_SIZE: f32 = 22.0; // \[est\]
     /// DJ: no V-Slice o pivô é a origem do símbolo no atlas Animate (`cutout*0.44 + 640, 366`),

@@ -1,6 +1,7 @@
 //! O rival na tela: mini-placar durante a música e quem venceu por cima dos resultados. Só lê a cópia que o
 //! [`crate::online::rival::Match`] já tem (textos prontos): não aloca e não espera a rede.
 
+use crate::i18n::t;
 use crate::gfx::{Align, FontId, RenderList, TextMetrics};
 use crate::mods_menu::fit;
 use crate::online::protocol::{RivalStatus, NO_VERSUS};
@@ -55,6 +56,7 @@ pub fn render(out: &mut RenderList, m: &dyn TextMetrics, g: &Match, play: &PlayS
 
 /// Faixa estreita no meio: não cobre as setas.
 fn notice(out: &mut RenderList, m: &dyn TextMetrics, title: &str, detail: &str, color: u32) {
+    let (title, detail) = (t(title), t(detail));
     let (w, y) = (560.0, VIRTUAL_H * 0.5 - 40.0);
     out.rect((VIRTUAL_W - w) / 2.0, y, w, 78.0, 0x0000_00B4);
     out.text(FontId::Ui, title, VIRTUAL_W / 2.0, y + 36.0, fit(m, title, 36.0, w - 40.0), color, Align::Center);
@@ -75,7 +77,8 @@ pub fn render_result(out: &mut RenderList, m: &dyn TextMetrics, g: &Match) {
     let cx = x + w / 2.0;
     out.rect(x, y, w, h, 0x0000_00D8);
     out.rect(x, y, w, 4.0, color);
-    out.text(FontId::Ui, g.text.title, cx, y + 42.0, fit(m, g.text.title, 40.0, w - 30.0), color, Align::Center);
+    let title = t(g.text.title);
+    out.text(FontId::Ui, title, cx, y + 42.0, fit(m, title, 40.0, w - 30.0), color, Align::Center);
     out.text(FontId::Ui, &g.text.result, cx, y + 74.0, fit(m, &g.text.result, 26.0, w - 30.0), WHITE, Align::Center);
-    out.text(FontId::Ui, NO_VERSUS, cx, y + 100.0, 18.0, GRAY, Align::Center);
+    out.text(FontId::Ui, t(NO_VERSUS), cx, y + 100.0, 18.0, GRAY, Align::Center);
 }

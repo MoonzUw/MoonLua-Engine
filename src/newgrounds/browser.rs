@@ -23,7 +23,7 @@ fn command(url: &str) -> Command {
 }
 
 /// `failed` roda noutra thread se o programa sair com erro: ele pode levar o tempo que o navegador ficar aberto.
-pub(super) fn open(url: &str, failed: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+pub(crate) fn open(url: &str, failed: Box<dyn FnOnce() + Send>) -> io::Result<()> {
     let child = command(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
     watch(child, failed)
 }

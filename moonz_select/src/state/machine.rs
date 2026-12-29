@@ -76,6 +76,13 @@ impl SelectFlow {
         self.enter_freeplay(cx, ch, skin, false);
     }
 
+    /// Volta ao Freeplay depois de uma música: tudo no lugar desde o primeiro quadro.
+    pub fn resume_freeplay(&mut self, cx: &mut FpCtx, ch: CharId, skin: u8) {
+        self.enter_freeplay(cx, ch, skin, true);
+        self.fp.resumed = true;
+        self.wipe_t = WIPE_DURATION;
+    }
+
     fn enter_freeplay(&mut self, cx: &mut FpCtx, ch: CharId, skin: u8, from_cs: bool) {
         self.screen = Screen::Freeplay;
         self.remembered_char = ch;

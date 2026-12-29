@@ -209,6 +209,8 @@ pub struct Motion {
     pub repeat: [bool; 2],
     /// Px por segundo.
     pub velocity: [f32; 2],
+    /// Espaço vazio entre duas cópias.
+    pub gap: [f32; 2],
     pub x: Option<Formula>,
     pub y: Option<Formula>,
     pub angle: Option<Formula>,

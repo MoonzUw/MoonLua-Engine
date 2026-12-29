@@ -58,9 +58,25 @@ fn lock() -> MutexGuard<'static, Pool> {
     shared().pool.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Decodifica já, sem passar pela fila; um arquivo que derruba o decodificador vira erro.
+pub fn decode_file(path: &Path) -> Result<Image, String> {
+    guarded(|| decode_image(path))
+}
+
 fn decode_image(path: &Path) -> Result<Image, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    Image::from_file_with_format(&bytes, None).map_err(|e| e.to_string())
+    decode(&bytes)
+}
+
+/// Imagem na memória. O que o macroquad não abre (WebP, JPEG...) passa pelo `ffmpeg` do sistema, como os vídeos.
+pub fn decode(bytes: &[u8]) -> Result<Image, String> {
+    let other = match bytes {
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => "WebP",
+        [0xFF, 0xD8, 0xFF, ..] => "JPEG",
+        _ => return Image::from_file_with_format(bytes, None).map_err(|e| e.to_string()),
+    };
+    let png = crate::video::to_png(bytes).ok_or_else(|| format!("imagem {other}: instale o `ffmpeg` para vê-la"))?;
+    Image::from_file_with_format(&png, None).map_err(|e| e.to_string())
 }
 
 /// Roda `f`; um arquivo que derruba o decodificador vira erro, e quem espera por ele não fica preso.
@@ -185,6 +201,11 @@ pub fn sound(path: &Path) -> Result<StaticSoundData, String> {
         Some(Slot::Sound(s)) => s,
         _ => crate::audio::decode_tolerant(path),
     }
+}
+
+/// Começa a decodificar as imagens de `paths`.
+pub fn want_images(paths: &[PathBuf]) {
+    enqueue(paths.iter().cloned(), false);
 }
 
 /// Começa a decodificar os sons de `paths`.
@@ -337,5 +358,14 @@ mod tests {
         want_sounds(std::slice::from_ref(&p));
         assert!(sound(&p).is_err());
         assert!(sound(&p).is_err());
+    }
+
+    #[test]
+    fn webp_is_read_by_its_content() {
+        let webp: [u8; 36] = [0x52, 0x49, 0x46, 0x46, 0x1C, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x4C, 0x0F, 0x00, 0x00, 0x00, 0x2F, 0x03, 0x40, 0x00, 0x00, 0x07, 0x10, 0xF5, 0x8F, 0xFE, 0x07, 0x22, 0xA2, 0xFF, 0x01, 0x00];
+        match decode(&webp) {
+            Ok(i) => assert_eq!((i.width, i.height), (4, 2)),
+            Err(e) => assert!(e.contains("ffmpeg"), "sem ffmpeg o aviso diz o que falta: {e}"),
+        }
     }
 }

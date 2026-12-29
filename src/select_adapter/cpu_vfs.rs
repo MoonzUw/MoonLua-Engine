@@ -48,7 +48,7 @@ impl Rgba {
 
     /// Decodifica um PNG (ou outro formato que o `image` do macroquad entenda).
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
-        Self::from_image(macroquad::texture::Image::from_file_with_format(bytes, None).map_err(|e| e.to_string())?)
+        Self::from_image(crate::preload::decode(bytes)?)
     }
 
     fn from_image(img: macroquad::texture::Image) -> Result<Self, String> {
@@ -243,6 +243,8 @@ struct Slot {
 }
 
 pub struct CpuGfx {
+    /// Único por sessão do Select: os slots e as gerações recomeçam a cada uma, e a GPU guarda texturas por slot.
+    pub id: u64,
     slots: Vec<Slot>,
     free: Vec<u32>,
     by_key: HashMap<Box<str>, u32>,
@@ -267,7 +269,9 @@ impl CpuGfx {
                 px.extend_from_slice(if on { &[255, 0, 255, 255] } else { &[30, 30, 30, 255] });
             }
         }
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
+            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             slots: vec![Slot { tex: Some(CpuTex { w: 8, h: 8, pixels: Some(px), generation: 0, nearest: true }), key: None, refs: 1 }],
             free: Vec::new(),
             by_key: HashMap::new(),
@@ -740,5 +744,11 @@ mod tests {
         let (bx, by) = apply(&inv, x, y);
         assert!((bx - 1.5).abs() < 1e-4 && (by + 2.0).abs() < 1e-4);
         assert!(invert([0.0; 6]).is_none());
+    }
+
+    /// A textura 1 desta sessão não é a 1 da anterior: quem guarda texturas na GPU compara este número.
+    #[test]
+    fn each_session_has_its_own_identity() {
+        assert_ne!(CpuGfx::new().id, CpuGfx::new().id);
     }
 }

@@ -44,8 +44,9 @@ Linux: precisa de `libasound2-dev` e `pkg-config` para o kira (cpal/ALSA).
   Músicas sem pasta em `assets/songs/` são puladas (aparecem em cinza); sem
   nenhuma, a semana fica trancada. A soma dos pontos vira o recorde da semana.
 - Mods (logo acima de Options): Enter ativa/desativa, esquerda/direita muda a
-  prioridade; o selo mostra a engine de cada mod (detalhes em `mods/README.md`)
-- Baixar mods do GameBanana: Tab no menu de Mods (só `.zip`)
+  prioridade; Delete apaga o mod do disco (pergunta antes; os recordes ficam); o selo mostra a engine de cada mod
+  (detalhes em `mods/README.md`)
+- Baixar mods do GameBanana, inclusive os que são um executável (só os assets são usados): Tab no menu de Mods. Mirrors do MediaFire são baixados direto; os outros abrem no navegador
 - Online: criar e buscar salas, amigos, convites e a partida Rival (os dois tocam a mesma música, com o placar do outro na
   tela; sem pausa nem Game Over, e Esc duas vezes desiste). Versus em tempo real ainda não existe.
   No `settings.json`: `"online": { "enabled": true, "server": "", "share_identity": false, "local_fallback": false }`.
@@ -54,12 +55,22 @@ Linux: precisa de `libasound2-dev` e `pkg-config` para o kira (cpal/ALSA).
   `cargo run --example online_server` e `"local_fallback": true` (usa `http://127.0.0.1:8787` quando o oficial não responde)
   Para hospedar: `cargo build --release --locked --example online_server`; as variáveis de ambiente estão no começo de
   `examples/online_server.rs`
-- Options: Downscroll, Middlescroll, Ghost Tapping, Offset (ms), Scroll Speed
-  (CHART = a do chart), Flashing Lights, Camera Zoom, Volume e FPS Counter.
-  Esquerda/direita/Enter mudam; Esc salva e volta.
+- Options: seis categorias (Controlos, Jogo, Aparência, Idioma, Outras e Opções de Depuração). Enter abre,
+  esquerda/direita/Enter mudam o valor, Esc volta às categorias e, de novo, salva e sai. O idioma (português ou inglês) vale para
+  todas as telas; só o modo online e os motivos de erro dos downloads continuam em português.
 
 As opções e os recordes ficam em `~/.config/moonlua-engine/settings.json` e
 `scores.json` (Windows: `%APPDATA%\moonlua-engine\`; `MOONLUA_CONFIG_DIR` troca a pasta; a pasta antiga `luaengine` continua sendo lida se ainda existir).
+Os recordes são guardados por mod, música e dificuldade; apagar um mod não apaga os dele, e outra versão dele (`v2.0.1` → `v2.1`,
+ou a pasta com outro nome) os encontra. `session.json` lembra a última
+música, dificuldade e filtro do Select. Cada arquivo tem duas cópias anteriores (`.bak`, `.bak2`), usadas se ele estragar.
+
+## Ferramentas (na raiz do jogo)
+
+- `cargo run --release --example overlay_tool -- list`: cópias dos ajustes de mods em `overlays/` (`save`, `export`, `import`, `restore`).
+- `cargo run --release --example net_diag -- <link>`: um mirror do MediaFire passo a passo. No jogo, `MOONLUA_NET_DEBUG=1` grava o
+  mesmo em `logs/mediafire.log`, na pasta de configuração, sem cookies, chaves nem o link assinado.
+- `cargo run --release --example clean_temp`: lista as sobras de transferências em `target/` e `mods/.staging/`; `-- --apply` apaga.
 
 ## Assets oficiais do FNF v0.8 (já suportados)
 

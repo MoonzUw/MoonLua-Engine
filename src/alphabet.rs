@@ -71,6 +71,63 @@ pub struct Alphabet {
     time: f32,
 }
 
+/// Sinal por cima (ou por baixo) de uma letra: o atlas do FNF só tem as letras lisas.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Mark {
+    Acute,
+    Grave,
+    Circumflex,
+    Tilde,
+    Cedilla,
+}
+
+/// Letra lisa e o sinal dela.
+fn split_mark(c: char) -> (char, Option<Mark>) {
+    let c = c.to_uppercase().next().unwrap_or(c);
+    let (base, mark) = match c {
+        'Á' => ('A', Mark::Acute),
+        'É' => ('E', Mark::Acute),
+        'Í' => ('I', Mark::Acute),
+        'Ó' => ('O', Mark::Acute),
+        'Ú' => ('U', Mark::Acute),
+        'À' => ('A', Mark::Grave),
+        'Â' => ('A', Mark::Circumflex),
+        'Ê' => ('E', Mark::Circumflex),
+        'Ô' => ('O', Mark::Circumflex),
+        'Ã' => ('A', Mark::Tilde),
+        'Õ' => ('O', Mark::Tilde),
+        'Ñ' => ('N', Mark::Tilde),
+        'Ç' => ('C', Mark::Cedilla),
+        _ => return (c, None),
+    };
+    (base, Some(mark))
+}
+
+/// Traço branco com contorno preto, como as letras.
+fn stroke(out: &mut RenderList, points: &[Vec2], width: f32, color: Color) {
+    let c32 = crate::gfx::mq::color_u32;
+    for (w, c) in [(width * 2.3, Color::new(0.0, 0.0, 0.0, color.a)), (width, color)] {
+        for p in points {
+            out.circle([p.x, p.y], w / 2.0, c32(c));
+        }
+        for p in points.windows(2) {
+            out.line([p[0].x, p[0].y], [p[1].x, p[1].y], w, c32(c));
+        }
+    }
+}
+
+fn draw_mark(out: &mut RenderList, mark: Mark, center: f32, y: f32, h: f32, color: Color) {
+    let at = |x: f32, dy: f32| vec2(center + x * h, y + dy * h);
+    let w = h * 0.085;
+    match mark {
+        Mark::Acute => stroke(out, &[at(-0.06, -0.05), at(0.09, -0.2)], w, color),
+        Mark::Grave => stroke(out, &[at(0.06, -0.05), at(-0.09, -0.2)], w, color),
+        Mark::Circumflex => stroke(out, &[at(-0.15, -0.05), at(0.0, -0.19), at(0.15, -0.05)], w, color),
+        Mark::Tilde => stroke(out, &[at(-0.18, -0.06), at(-0.09, -0.15), at(0.06, -0.07), at(0.16, -0.16)], w, color),
+        Mark::Cedilla => stroke(out, &[at(0.01, 1.02), at(0.07, 1.1), at(-0.06, 1.17)], w, color),
+    }
+}
+
 fn fallback_size(height: f32) -> f32 {
     height * 1.3
 }
@@ -123,6 +180,10 @@ impl Alphabet {
         if c == ' ' {
             return SPACE * scale;
         }
+        if c == '>' && self.sprite.is_some() {
+            return height * 0.6;
+        }
+        let c = if self.sprite.is_some() { split_mark(c).0 } else { c };
         match (self.glyph_frame(c), &self.sprite) {
             (Some(i), Some(sp)) => sp.atlas.frames[i].logical_size().x * scale + GAP * scale,
             _ => {
@@ -144,14 +205,21 @@ impl Alphabet {
         let mut cx = x - self.width(m, text, height) * align;
         let c32 = crate::gfx::mq::color_u32(color);
         for c in text.chars() {
-            if c != ' ' {
-                match (self.glyph_frame(c), &self.sprite) {
+            let (letter, mark) = if self.sprite.is_some() { split_mark(c) } else { (c, None) };
+            if c == '>' && self.sprite.is_some() {
+                let at = |px: f32, py: f32| vec2(cx + px * height, y + py * height);
+                stroke(out, &[at(0.12, 0.22), at(0.44, 0.55), at(0.12, 0.88)], height * 0.15, color);
+            } else if c != ' ' {
+                match (self.glyph_frame(letter), &self.sprite) {
                     (Some(i), Some(sp)) => {
                         let size = sp.atlas.frames[i].logical_size() * scale;
                         // Letras alinhadas pela base, como no Alphabet.hx.
                         sp.draw_frame(out, i, vec2(cx, y + height - size.y), scale, c32, false);
                     }
                     _ => draw_fallback_glyph(out, c, cx, y, height, color),
+                }
+                if let Some(mark) = mark.filter(|_| self.glyph_frame(letter).is_some()) {
+                    draw_mark(out, mark, cx + self.char_width(m, letter, height) / 2.0, y, height, color);
                 }
             }
             cx += self.char_width(m, c, height);

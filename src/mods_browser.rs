@@ -4,13 +4,17 @@
 //! A tela nunca espera: rede, extração e disco ficam nas [`Task`]s de [`crate::mod_download`], e o [`ModsBrowser::update`]
 //! só lê as mensagens que já chegaram. Os textos são montados quando algo muda; o desenho não aloca.
 
+use crate::i18n::{phrase, t};
+use crate::settings::tr;
 use crate::audio::MenuSfx;
 use crate::gfx::{Align, FontId, RenderList, TextMetrics};
 use crate::menu::{wrap_index, MenuContext, MenuInput};
-use crate::mod_download::api::{ModEntry, Page, RemoteFile, PER_PAGE};
+use crate::mod_download::api::{Category, Downloads, Mirror, ModEntry, Page, Query, RemoteFile, Sort, PER_PAGE};
+use crate::mod_download::catalog::Cache;
 use crate::mod_download::install::{scan_installed, Installed, Meta};
+use crate::mod_download::local::{self, LocalPack};
 use crate::mod_download::net::Http;
-use crate::mod_download::{install_mod, list_files, list_mods, DlError, Event, Phase, Progress, Task};
+use crate::mod_download::{archive, mediafire, install_local, install_mirror, install_mod, list_files, list_mods, DlError, Event, Phase, Progress, Task};
 use crate::mods_menu::fit;
 use crate::render::{VIRTUAL_H, VIRTUAL_W};
 use std::collections::HashMap;
@@ -21,6 +25,7 @@ use std::sync::Arc;
 /// Espera antes de pedir uma página: folhear depressa vira um pedido só.
 const PAGE_DELAY: f32 = 0.25;
 const MAX_QUERY: usize = 40;
+const MAX_PATH: usize = 400;
 
 const LIST_Y: f32 = 112.0;
 const ROW_H: f32 = 33.0;
@@ -32,6 +37,8 @@ type Area = (f32, f32, f32, f32);
 const SEARCH: Area = (LEFT, 58.0, 700.0, 38.0);
 const PREV: Area = (RIGHT - 300.0, 58.0, 40.0, 38.0);
 const NEXT: Area = (RIGHT - 40.0, 58.0, 40.0, 38.0);
+const CATEGORY: Area = (RIGHT - 580.0, 14.0, 290.0, 34.0);
+const ORDER: Area = (RIGHT - 280.0, 14.0, 280.0, 34.0);
 
 const WHITE: u32 = 0xFFFF_FFFF;
 const GRAY: u32 = 0xB4B8_C6FF;
@@ -41,8 +48,10 @@ const YELLOW: u32 = 0xFFE0_70FF;
 const RED: u32 = 0xFF8C_8CFF;
 const ACCENT: u32 = 0x71A0_FDFF;
 
-const HELP_LIST: &str = "Cima/Baixo: escolher | Esq/Dir: pagina | Enter: baixar | Tab: buscar | Esc: voltar";
-const HELP_FILES: &str = "Cima/Baixo: escolher o arquivo | Enter: baixar | Esc: voltar a lista";
+const HELP_LIST: &str = "Enter: baixar | Esq/Dir: pagina | Tab: buscar | C: categoria | O: ordem | I: importar arquivo local | F5: atualizar | Esc: voltar";
+const HELP_FILES: &str = "Cima/Baixo: escolher | Enter: baixar, abrir o link ou importar | Esc: voltar a lista";
+const HELP_LOCAL: &str = "Enter: importar | Tab: digitar o caminho de um pacote | Esc: voltar";
+const HELP_PATH: &str = "Caminho de um .zip, .7z, .rar ou da pasta do jogo | Enter: importar | Esc: desistir";
 const HELP_SEARCH: &str = "Digite o nome do mod | Enter: buscar | Esc: desistir";
 const HELP_BUSY: &str = "Cima/Baixo: escolher | Esq/Dir: pagina | Tab: buscar | Esc: cancelar o download";
 
@@ -73,27 +82,67 @@ struct Line {
     info: String,
 }
 
-/// Mod à espera da escolha do arquivo.
+/// Uma linha da escolha.
+#[derive(Debug, Clone)]
+enum Choice {
+    File(RemoteFile),
+    /// Abre no navegador do sistema.
+    Mirror(Mirror),
+    /// Mostra os pacotes deste computador.
+    ImportLocal,
+    Local(LocalPack),
+}
+
+/// Mod à espera da escolha do arquivo, ou a lista de pacotes deste computador.
 struct Files {
-    entry: ModEntry,
-    files: Vec<RemoteFile>,
+    /// `None` = importação avulsa, sem mod do GameBanana.
+    entry: Option<ModEntry>,
+    title: String,
+    rows: Vec<Choice>,
+    /// É a lista de pacotes locais.
+    local: bool,
     selected: usize,
     lines: Vec<Line>,
 }
 
+impl Files {
+    fn new(entry: Option<ModEntry>, title: String, rows: Vec<Choice>, local: bool) -> Self {
+        let lines = rows.iter().map(choice_line).collect();
+        Self { entry, title, rows, local, selected: 0, lines }
+    }
+
+    /// O que a página de download oferece, com os mirrors e a importação no fim.
+    fn of(entry: ModEntry, d: Downloads) -> Self {
+        let mut rows: Vec<Choice> = d.files.into_iter().map(Choice::File).collect();
+        rows.extend(d.mirrors.into_iter().map(Choice::Mirror));
+        rows.push(Choice::ImportLocal);
+        let title = entry.name.clone();
+        Self::new(Some(entry), title, rows, false)
+    }
+}
+
 struct Install {
     task: Task<Installed>,
+    /// De que mod do site é: se o pacote só tiver links, eles aparecem na página dele.
+    entry: Option<ModEntry>,
     name: String,
     progress: Option<Progress>,
+    /// Baixando um mirror: se não der, ele abre no navegador.
+    mirror: Option<Mirror>,
 }
 
 pub struct ModsBrowser {
     http: Arc<dyn Http>,
     mods_dir: PathBuf,
+    cache: Option<Cache>,
     installed: HashMap<u64, Meta>,
 
     query: String,
-    /// Texto do campo enquanto é editado.
+    category: Category,
+    sort: Sort,
+    /// O próximo pedido ignora o cache.
+    fresh: bool,
+    /// Texto do campo enquanto é editado: a busca ou, com a lista de pacotes locais aberta, um caminho.
     typing: Option<String>,
     page: u32,
     pages: u32,
@@ -104,7 +153,7 @@ pub struct ModsBrowser {
     /// Segundos até pedir a página atual.
     fetch_in: Option<f32>,
     list: Option<Task<Page>>,
-    files: Option<(ModEntry, Task<Vec<RemoteFile>>)>,
+    files: Option<(ModEntry, Task<Downloads>)>,
     choosing: Option<Files>,
     install: Option<Install>,
     /// Segundos em que o servidor pediu para não insistir.
@@ -114,6 +163,8 @@ pub struct ModsBrowser {
     tone: Tone,
     search_label: String,
     page_label: String,
+    category_label: String,
+    sort_label: String,
     pointer: Option<(i16, i16)>,
 }
 
@@ -124,7 +175,11 @@ impl ModsBrowser {
             installed: scan_installed(&mods_dir),
             http,
             mods_dir,
+            cache: Cache::in_config(),
             query: String::new(),
+            category: Category::default(),
+            sort: Sort::default(),
+            fresh: false,
             typing: None,
             page: 1,
             pages: 1,
@@ -141,6 +196,8 @@ impl ModsBrowser {
             tone: Tone::Info,
             search_label: String::new(),
             page_label: String::new(),
+            category_label: String::new(),
+            sort_label: String::new(),
             pointer: None,
         };
         s.request_page(1, 0.0);
@@ -178,7 +235,7 @@ impl ModsBrowser {
 
     fn say(&mut self, tone: Tone, text: &str) {
         self.status.clear();
-        self.status.push_str(text);
+        self.status.push_str(&phrase(text));
         self.tone = tone;
     }
 
@@ -201,13 +258,17 @@ impl ModsBrowser {
         self.search_label.push_str(match (&self.typing, self.query.is_empty()) {
             (Some(t), _) => t,
             (None, false) => &self.query,
-            (None, true) => "Buscar mods (Tab)",
+            (None, true) => t("Buscar mods (Tab)"),
         });
         if self.typing.is_some() {
             self.search_label.push('_');
         }
         self.page_label.clear();
         let _ = write!(self.page_label, "{} / {}", self.page, self.pages);
+        self.category_label.clear();
+        let _ = write!(self.category_label, "[C] {}", t(self.category.label()));
+        self.sort_label.clear();
+        let _ = write!(self.sort_label, "[O] {}", t(self.sort.label()));
     }
 
     fn request_page(&mut self, page: u32, delay: f32) {
@@ -254,7 +315,8 @@ impl ModsBrowser {
             *t -= dt;
             if *t <= 0.0 && self.cooldown <= 0.0 {
                 self.fetch_in = None;
-                self.list = Some(list_mods(self.http.clone(), &self.query, self.page));
+                let query = Query { text: self.query.clone(), category: self.category, sort: self.sort, page: self.page };
+                self.list = Some(list_mods(self.http.clone(), self.cache.clone(), query, std::mem::take(&mut self.fresh)));
             }
         }
     }
@@ -264,10 +326,12 @@ impl ModsBrowser {
         self.list = None;
         match r {
             Ok(p) => {
-                self.pages = p.pages();
+                self.pages = p.pages;
                 self.mods = p.mods;
                 self.rebuild_lines();
-                if p.hidden > 0 && self.install.is_none() {
+                if let Some(e) = p.partial.filter(|_| self.install.is_none()) {
+                    self.say(Tone::Bad, &format!("Lista incompleta ou guardada antes. {e}"));
+                } else if p.hidden > 0 && self.install.is_none() {
                     let msg = format!("{} mod(s) desta pagina ocultos pela classificacao de conteudo.", p.hidden);
                     self.say(Tone::Info, &msg);
                 }
@@ -296,31 +360,86 @@ impl ModsBrowser {
         self.quiet();
         match r {
             // Um arquivo só não precisa de escolha.
-            Ok(mut files) if files.len() == 1 => {
-                if let Some(f) = files.pop() {
+            Ok(mut d) if d.files.len() == 1 && d.mirrors.is_empty() => {
+                if let Some(f) = d.files.pop() {
                     self.start_install(entry, f, ctx);
                 }
             }
-            Ok(files) => {
-                let lines = files.iter().map(file_line).collect();
-                self.choosing = Some(Files { entry, files, selected: 0, lines });
+            Ok(d) => {
+                if d.files.is_empty() {
+                    self.say(Tone::Info, "Este mod so tem links: baixe por um deles e depois importe o arquivo.");
+                }
+                self.choosing = Some(Files::of(entry, d));
             }
             Err(e) => self.fail(&e),
         }
     }
 
     fn start_install(&mut self, entry: ModEntry, file: RemoteFile, ctx: &mut MenuContext) {
-        if let Some(why) = &file.blocked {
-            let why = why.clone();
+        if let Some(why) = file.blocked.clone().or_else(|| archive::can_open(&file.name).err()) {
             self.fail(&why);
             ctx.audio.play(MenuSfx::Cancel);
             return;
         }
         self.choosing = None;
         let name = entry.name.clone();
-        self.install = Some(Install { task: install_mod(self.http.clone(), self.mods_dir.clone(), entry, file), name, progress: None });
+        let task = install_mod(self.http.clone(), self.mods_dir.clone(), entry.clone(), file);
+        self.install = Some(Install { task, entry: Some(entry), name, progress: None, mirror: None });
         self.say(Tone::Info, "Preparando o download...");
         ctx.audio.play(MenuSfx::Confirm);
+    }
+
+    fn start_import(&mut self, entry: Option<ModEntry>, pack: LocalPack, ctx: &mut MenuContext) {
+        // Uma pasta não precisa de quem a abra.
+        if let Some(why) = archive::can_open(&pack.name).err().filter(|_| pack.size > 0) {
+            self.fail(&why);
+            ctx.audio.play(MenuSfx::Cancel);
+            return;
+        }
+        self.choosing = None;
+        let name = entry.as_ref().map_or(pack.name, |e| e.name.clone());
+        let task = install_local(self.mods_dir.clone(), pack.path, entry.clone());
+        self.install = Some(Install { task, entry, name, progress: None, mirror: None });
+        self.say(Tone::Info, "Lendo o pacote...");
+        ctx.audio.play(MenuSfx::Confirm);
+    }
+
+    /// Lista os pacotes deste computador. `entry` = o mod de cuja página se veio.
+    fn open_local(&mut self, entry: Option<ModEntry>) {
+        let root = self.mods_dir.parent().map(PathBuf::from).unwrap_or_default();
+        let rows: Vec<Choice> = local::find(&local::places(&root)).into_iter().map(Choice::Local).collect();
+        if rows.is_empty() {
+            self.say(Tone::Info, "Nenhum pacote em import/ nem nos downloads. Tab: digitar o caminho.");
+        } else {
+            self.quiet();
+        }
+        let title = entry.as_ref().map_or_else(|| tr("IMPORTAR ARQUIVO LOCAL", "IMPORT LOCAL FILE").to_string(), |e| format!("{}: {}", tr("IMPORTAR", "IMPORT"), e.name));
+        self.choosing = Some(Files::new(entry, title, rows, true));
+    }
+
+    /// Um arquivo do MediaFire é baixado daqui mesmo; os outros sites, e o que ele recusar, vão para o navegador.
+    fn choose_mirror(&mut self, m: Mirror, entry: Option<ModEntry>, ctx: &mut MenuContext) {
+        if !mediafire::is_file_link(&m.url) {
+            return self.open_mirror(&m, ctx);
+        }
+        self.choosing = None;
+        let name = entry.as_ref().map_or_else(|| m.host().to_string(), |e| e.name.clone());
+        let task = install_mirror(self.http.clone(), self.mods_dir.clone(), m.url.clone(), entry.clone());
+        self.install = Some(Install { task, entry, name, progress: None, mirror: Some(m) });
+        self.say(Tone::Info, "Procurando o link direto no MediaFire...");
+        ctx.audio.play(MenuSfx::Confirm);
+    }
+
+    fn open_mirror(&mut self, m: &Mirror, ctx: &mut MenuContext) {
+        // Os testes não abrem o navegador de ninguém.
+        let opened = cfg!(test) || crate::newgrounds::open_link(&m.url);
+        let text = if opened {
+            format!("Aberto no navegador: {}. Depois de baixar, use Importar arquivo local.", m.host())
+        } else {
+            format!("Nao consegui abrir o navegador. Link: {}", m.url)
+        };
+        self.say(if opened { Tone::Good } else { Tone::Bad }, &text);
+        ctx.audio.play(if opened { MenuSfx::Confirm } else { MenuSfx::Cancel });
     }
 
     fn poll_install(&mut self, ctx: &mut MenuContext) -> Option<Installed> {
@@ -341,18 +460,33 @@ impl ModsBrowser {
             }
         }
         let r = done?;
-        self.install = None;
+        let (entry, mirror) = self.install.take().map_or((None, None), |i| (i.entry, i.mirror));
         match r {
             Ok(i) => {
-                let verb = if i.replaced { "atualizado" } else { "instalado" };
-                self.say(Tone::Good, &format!("{} {verb} em mods/{}.", i.meta.name, i.folder));
-                self.installed.insert(i.meta.id, i.meta.clone());
+                let verb = if i.replaced { tr("atualizado em", "updated in") } else { tr("instalado em", "installed in") };
+                self.say(Tone::Good, &format!("{} {verb} mods/{}.", i.meta.name, i.folder));
+                if i.meta.id != 0 {
+                    self.installed.insert(i.meta.id, i.meta.clone());
+                }
                 self.rebuild_lines();
                 ctx.audio.play(MenuSfx::Confirm);
                 Some(i)
             }
             Err(e) => {
                 self.fail(&e);
+                if let Some(m) = mirror.filter(|_| matches!(e, DlError::NeedsBrowser(_) | DlError::Network(_) | DlError::Timeout | DlError::Tls(_) | DlError::Incomplete { .. })) {
+                    eprintln!("[mods] WARN: {}: {e} Abrindo no navegador.", m.url);
+                    self.open_mirror(&m, ctx);
+                    let rows = vec![Choice::Mirror(m), Choice::ImportLocal];
+                    let title = entry.as_ref().map_or_else(|| "MIRROR".to_string(), |e| e.name.clone());
+                    self.choosing = Some(Files::new(entry, title, rows, false));
+                    return None;
+                }
+                if let DlError::OnlyLinks(links) = e {
+                    let title = entry.as_ref().map_or_else(|| tr("LINKS DO PACOTE", "PACKAGE LINKS").to_string(), |e| e.name.clone());
+                    let rows = links.into_iter().map(Choice::Mirror).chain([Choice::ImportLocal]).collect();
+                    self.choosing = Some(Files::new(entry, title, rows, false));
+                }
                 ctx.audio.play(MenuSfx::Cancel);
                 None
             }
@@ -361,16 +495,28 @@ impl ModsBrowser {
 
     fn update_search(&mut self, input: &MenuInput, ctx: &mut MenuContext) {
         let Some(text) = &mut self.typing else { return };
+        let path = self.choosing.as_ref().is_some_and(|f| f.local);
         let clicked_out = input.pointer.click && !inside(SEARCH, input);
         for &c in input.text.typed.chars() {
-            if text.chars().count() < MAX_QUERY {
+            if text.chars().count() < if path { MAX_PATH } else { MAX_QUERY } {
                 text.push(c);
             }
         }
         if input.text.erase {
             text.pop();
         }
-        if input.text.enter {
+        if input.text.enter && path {
+            let Some(pack) = LocalPack::typed(text) else {
+                self.say(Tone::Bad, "Nao achei um pacote nem um jogo nesse caminho (use o caminho inteiro).");
+                ctx.audio.play(MenuSfx::Cancel);
+                return;
+            };
+            self.typing = None;
+            let entry = self.choosing.as_ref().and_then(|f| f.entry.clone());
+            if self.install.is_none() {
+                self.start_import(entry, pack, ctx);
+            }
+        } else if input.text.enter {
             let query = text.trim().to_string();
             // A API recusa uma letra só.
             if query.chars().count() == 1 {
@@ -396,7 +542,36 @@ impl ModsBrowser {
             return self.go_back();
         }
         let listing = self.choosing.is_none();
-        if input.tab || (input.pointer.click && inside(SEARCH, input)) {
+        let click = |a: Area| input.pointer.click && inside(a, input);
+        if self.choosing.as_ref().is_some_and(|f| f.local) && (input.tab || click(SEARCH)) {
+            self.typing = Some(String::new());
+            self.quiet();
+            self.relabel();
+            ctx.audio.play(MenuSfx::Scroll);
+            return BrowserAction::Stay;
+        }
+        if listing {
+            let key = |k: char| input.text.typed.chars().iter().any(|c| c.eq_ignore_ascii_case(&k));
+            let (category, sort) = (key('c') || click(CATEGORY), key('o') || click(ORDER));
+            if category || sort {
+                if category {
+                    self.category = self.category.next();
+                } else {
+                    self.sort = self.sort.next();
+                }
+                self.pages = 1;
+                self.request_page(1, PAGE_DELAY);
+                ctx.audio.play(MenuSfx::Scroll);
+                return BrowserAction::Stay;
+            }
+            if key('i') {
+                self.files = None;
+                self.open_local(None);
+                ctx.audio.play(MenuSfx::Scroll);
+                return BrowserAction::Stay;
+            }
+        }
+        if input.tab || click(SEARCH) {
             self.choosing = None;
             self.files = None;
             self.typing = Some(self.query.clone());
@@ -406,6 +581,7 @@ impl ModsBrowser {
             return BrowserAction::Stay;
         }
         if input.refresh && listing {
+            self.fresh = true;
             self.request_page(self.page, 0.0);
             return BrowserAction::Stay;
         }
@@ -432,7 +608,6 @@ impl ModsBrowser {
             ctx.audio.play(MenuSfx::Scroll);
         }
 
-        let click = |a: Area| input.pointer.click && inside(a, input);
         let turn = input.horizontal() + i32::from(click(NEXT)) - i32::from(click(PREV));
         if turn != 0 && listing {
             let page = if turn > 0 { self.page.saturating_add(1) } else { self.page - 1 };
@@ -470,9 +645,16 @@ impl ModsBrowser {
             return;
         }
         if let Some(f) = &self.choosing {
-            if let Some(file) = f.files.get(f.selected) {
-                let (entry, file) = (f.entry.clone(), file.clone());
-                self.start_install(entry, file, ctx);
+            let entry = f.entry.clone();
+            match (f.rows.get(f.selected).cloned(), entry) {
+                (Some(Choice::File(file)), Some(entry)) => self.start_install(entry, file, ctx),
+                (Some(Choice::Mirror(m)), entry) => self.choose_mirror(m, entry, ctx),
+                (Some(Choice::ImportLocal), entry) => {
+                    self.open_local(entry);
+                    ctx.audio.play(MenuSfx::Scroll);
+                }
+                (Some(Choice::Local(p)), entry) => self.start_import(entry, p, ctx),
+                (Some(Choice::File(_)) | None, _) => {}
             }
             return;
         }
@@ -514,10 +696,17 @@ impl ModsBrowser {
 
     pub fn render(&self, out: &mut RenderList, m: &dyn TextMetrics) {
         out.rect(0.0, 0.0, VIRTUAL_W, VIRTUAL_H, 0x0A0A_12C8);
-        let title = self.choosing.as_ref().map_or("BAIXAR MODS - GAMEBANANA", |f| f.entry.name.as_str());
-        out.text(FontId::Ui, title, LEFT, 40.0, fit(m, title, 34.0, RIGHT - LEFT), WHITE, Align::Left);
+        let title = self.choosing.as_ref().map_or("BAIXAR MODS - GAMEBANANA", |f| f.title.as_str());
+        let room = if self.choosing.is_none() { CATEGORY.0 - LEFT - 20.0 } else { RIGHT - LEFT };
+        out.text(FontId::Ui, title, LEFT, 40.0, fit(m, title, 34.0, room), WHITE, Align::Left);
         if self.choosing.is_none() {
             self.render_top_bar(out, m);
+            for ((x, y, w, h), label) in [(CATEGORY, &self.category_label), (ORDER, &self.sort_label)] {
+                out.rect(x, y, w, h, 0x0000_0090);
+                out.text(FontId::Ui, label, x + w / 2.0, y + 24.0, fit(m, label, 24.0, w - 16.0), ACCENT, Align::Center);
+            }
+        } else if self.typing.is_some() {
+            self.render_search(out, m);
         }
 
         let (lines, selected) = self.visible();
@@ -526,18 +715,25 @@ impl ModsBrowser {
             render_line(out, m, l, LIST_Y + (i - first) as f32 * ROW_H, i == selected);
         }
         if lines.is_empty() {
-            let msg = if self.list.is_some() || self.fetch_in.is_some() { "Carregando..." } else { "Nada por aqui. Enter: tentar de novo" };
-            out.text(FontId::Ui, msg, VIRTUAL_W / 2.0, 360.0, 30.0, GRAY, Align::Center);
+            let msg = if self.choosing.is_some() {
+                "Nenhum pacote encontrado"
+            } else if self.list.is_some() || self.fetch_in.is_some() { "Carregando..." } else { "Nada por aqui. Enter: tentar de novo" };
+            out.text(FontId::Ui, t(msg), VIRTUAL_W / 2.0, 360.0, 30.0, GRAY, Align::Center);
         }
         self.render_footer(out, m);
     }
 
-    fn render_top_bar(&self, out: &mut RenderList, m: &dyn TextMetrics) {
+    fn render_search(&self, out: &mut RenderList, m: &dyn TextMetrics) {
         let (x, y, w, h) = SEARCH;
         out.rect(x, y, w, h, 0x0000_0090);
         out.rect(x, y + h - 2.0, w, 2.0, if self.typing.is_some() { ACCENT } else { DIM });
         let color = if self.typing.is_some() || !self.query.is_empty() { WHITE } else { DIM };
         out.text(FontId::Ui, &self.search_label, x + 12.0, y + 26.0, fit(m, &self.search_label, 26.0, w - 24.0), color, Align::Left);
+    }
+
+    fn render_top_bar(&self, out: &mut RenderList, m: &dyn TextMetrics) {
+        self.render_search(out, m);
+        let y = PREV.1;
         for ((x, y, w, _), label, on) in [(PREV, "<", self.page > 1), (NEXT, ">", self.page < self.pages)] {
             out.text(FontId::Ui, label, x + w / 2.0, y + 28.0, 34.0, if on { WHITE } else { DIM }, Align::Center);
         }
@@ -556,21 +752,25 @@ impl ModsBrowser {
                 Tone::Bad => RED,
             })
         };
+        let text = t(text);
         out.text(FontId::Ui, text, LEFT, FOOTER_Y + 32.0, fit(m, text, 26.0, RIGHT - LEFT), color, Align::Left);
         if let Some(i) = &self.install {
             let y = FOOTER_Y + 45.0;
             out.rect(LEFT, y, RIGHT - LEFT, 14.0, 0xFFFF_FF28);
             let ratio = i.progress.map_or(0.0, |p| p.ratio());
-            let color = if i.progress.is_some_and(|p| p.phase == Phase::Extract) { GREEN } else { ACCENT };
+            let color = if i.progress.is_some_and(|p| p.phase != Phase::Download) { GREEN } else { ACCENT };
             out.rect(LEFT, y, (RIGHT - LEFT) * ratio, 14.0, color);
         }
         let help = match (&self.typing, &self.choosing, &self.install) {
+            (Some(_), Some(_), _) => HELP_PATH,
             (Some(_), ..) => HELP_SEARCH,
+            (_, Some(f), _) if f.local => HELP_LOCAL,
             (_, Some(_), _) => HELP_FILES,
             (.., Some(_)) => HELP_BUSY,
             _ => HELP_LIST,
         };
-        out.text(FontId::Ui, help, LEFT, VIRTUAL_H - 14.0, 20.0, DIM, Align::Left);
+        let help = t(help);
+        out.text(FontId::Ui, help, LEFT, VIRTUAL_H - 14.0, fit(m, help, 20.0, RIGHT - LEFT), DIM, Align::Left);
     }
 }
 
@@ -591,8 +791,9 @@ fn render_line(out: &mut RenderList, m: &dyn TextMetrics, l: &Line, y: f32, acti
         out.rect(LEFT - 16.0, y, 4.0, ROW_H, ACCENT);
     }
     let base = y + 23.0;
-    out.text(FontId::Ui, &l.name, LEFT, base, fit(m, &l.name, 26.0, NAME_W), if active { WHITE } else { GRAY }, Align::Left);
-    out.text(FontId::Ui, l.tag, LEFT + NAME_W + 20.0, base, 20.0, l.tag_color, Align::Left);
+    let name = t(&l.name);
+    out.text(FontId::Ui, name, LEFT, base, fit(m, name, 26.0, NAME_W), if active { WHITE } else { GRAY }, Align::Left);
+    out.text(FontId::Ui, t(l.tag), LEFT + NAME_W + 20.0, base, 20.0, l.tag_color, Align::Left);
     out.text(FontId::Ui, &l.right, RIGHT, base, fit(m, &l.right, 20.0, 300.0), DIM, Align::Right);
 }
 
@@ -602,26 +803,57 @@ fn mod_line(m: &ModEntry, installed: Option<&Meta>) -> Line {
         Some(_) => ("INSTALADO", GREEN),
         None => ("", 0),
     };
-    let version = if m.version.is_empty() { String::new() } else { format!("versao {}", m.version) };
-    let likes = format!("{} curtidas", m.likes);
-    let by = if m.author.is_empty() { String::new() } else { format!("por {}", m.author) };
+    let version = if m.version.is_empty() { String::new() } else { format!("{} {}", tr("versao", "version"), m.version) };
+    let likes = format!("{} {}", m.likes, tr("curtidas", "likes"));
+    let by = if m.author.is_empty() { String::new() } else { format!("{} {}", tr("por", "by"), m.author) };
     let info = [by, version, likes].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" | ");
     Line { name: m.name.clone(), right: m.category.clone(), tag, tag_color, info }
 }
 
+fn choice_line(c: &Choice) -> Line {
+    match c {
+        Choice::File(f) => file_line(f),
+        Choice::Mirror(m) => {
+            let name = if m.description.is_empty() { m.host().to_string() } else { m.description.clone() };
+            Line { name, right: m.host().into(), tag: "MIRROR", tag_color: ACCENT, info: format!("Enter: {} | {}", if mediafire::is_file_link(&m.url) { tr("baixar e instalar", "download and install") } else { tr("abrir no navegador", "open in the browser") }, m.url) }
+        }
+        Choice::ImportLocal => Line {
+            name: "Importar arquivo local...".into(),
+            tag: "LOCAL",
+            tag_color: GREEN,
+            info: "Usa um pacote que voce ja baixou (.zip, .7z, .rar ou pasta do jogo)".into(),
+            ..Line::default()
+        },
+        Choice::Local(p) => {
+            let mut right = String::new();
+            if p.size > 0 {
+                write_size(&mut right, p.size);
+            } else {
+                right.push_str("pasta");
+            }
+            let clean = crate::mod_download::api::clean;
+            Line { name: clean(&p.name), right, info: clean(&p.path.to_string_lossy()), ..Line::default() }
+        }
+    }
+}
+
 fn file_line(f: &RemoteFile) -> Line {
-    let (tag, tag_color) = match &f.blocked {
+    let tool = archive::can_open(&f.name).err();
+    let (tag, tag_color) = match f.blocked.as_ref().or(tool.as_ref()) {
+        None if f.unscanned => ("SEM ANTIVIRUS", YELLOW),
         None => ("", 0),
-        Some(DlError::Unsupported(_)) => ("SO .ZIP", YELLOW),
+        Some(DlError::Unsupported(_)) => ("FORMATO", YELLOW),
+        Some(DlError::NeedsTool(_)) => ("FALTA PROGRAMA", YELLOW),
         Some(_) => ("BLOQUEADO", RED),
     };
     let mut right = String::new();
     write_size(&mut right, f.size);
-    let info = match &f.blocked {
-        Some(why) => why.to_string(),
+    let info = match f.blocked.as_ref().or(tool.as_ref()) {
+        Some(why) => phrase(&why.to_string()).into_owned(),
+        None if f.unscanned => "O site nao passou o antivirus (arquivo grande). So os assets sao usados; nenhum programa e executado.".into(),
         None if f.version.is_empty() => f.description.clone(),
-        None if f.description.is_empty() => format!("versao {}", f.version),
-        None => format!("{} | versao {}", f.description, f.version),
+        None if f.description.is_empty() => format!("{} {}", tr("versao", "version"), f.version),
+        None => format!("{} | {} {}", f.description, tr("versao", "version"), f.version),
     };
     Line { name: f.name.clone(), right, tag, tag_color, info }
 }
@@ -633,13 +865,18 @@ fn write_size(out: &mut String, bytes: u64) {
 
 fn write_progress(out: &mut String, name: &str, p: Progress) {
     let verb = match p.phase {
-        Phase::Download => "Baixando",
-        Phase::Extract => "Extraindo",
+        Phase::Download => tr("Baixando", "Downloading"),
+        Phase::Extract => tr("Extraindo", "Extracting"),
+        Phase::Import => tr("Importando", "Importing"),
     };
     let _ = write!(out, "{verb} {name}: ");
+    if p.phase == Phase::Import {
+        let _ = write!(out, "{} {} {} {}", p.done, tr("de", "of"), p.total, tr("arquivos", "files"));
+        return;
+    }
     write_size(out, p.done);
     if p.total > 0 {
-        out.push_str(" de ");
+        out.push_str(tr(" de ", " of "));
         write_size(out, p.total);
         let _ = write!(out, " ({:.0}%)", p.ratio() * 100.0);
     }
@@ -670,10 +907,16 @@ mod tests {
         urls: Mutex<Vec<String>>,
         limit_next: AtomicBool,
         stall: AtomicBool,
+        exec: AtomicBool,
     }
 
     fn zip() -> Vec<u8> {
         make_zip(&[("Mod/pack.json", br#"{"name":"Alfa"}"#, 0), ("Mod/images/a.png", b"png", 0)])
+    }
+
+    /// Pacote que só aponta para outro site, como o do Mario's Madness.
+    fn links() -> Vec<u8> {
+        make_zip(&[("LINKS/Mediafire.txt", b"https://www.mediafire.com/file/s8/x.zip/file", 0)])
     }
 
     impl Http for Fake {
@@ -689,10 +932,13 @@ mod tests {
                 format!(r#"{{"_aFiles":[{}]}}"#, clean(10, "a.zip", zip().len())).into_bytes()
             } else if url.contains("/Mod/2/") {
                 format!(r#"{{"_aFiles":[{},{}]}}"#, clean(20, "b.7z", 5), clean(10, "b.zip", zip().len())).into_bytes()
+            } else if url.contains("/Mod/4/") {
+                let mirror = r#"{"url":"https://drive.google.com/file/d/1/view","description":"Mirror"}"#;
+                format!(r#"{{"_aFiles":[{}],"_aAlternateFileSources":[{mirror}]}}"#, clean(40, "links.zip", links().len())).into_bytes()
             } else if url.contains("/Mod/") && url.contains("DownloadPage") {
                 br#"{"_aFiles":[]}"#.to_vec()
             } else if url.contains("/dl/") {
-                let z = zip();
+                let z = if url.ends_with("/dl/40") { links() } else { zip() };
                 if self.stall.load(Ordering::Relaxed) {
                     sink(&z[..z.len() / 2], None)?;
                     loop {
@@ -704,6 +950,13 @@ mod tests {
             } else if url.contains("Generic_Name") {
                 br#"{"_aMetadata":{"_nRecordCount":0},"_aRecords":[]}"#.to_vec()
             } else {
+                if url.contains("=3827&") {
+                    // Só há "Executables" quando a tela pede essa categoria sozinha.
+                    let one = r#"{"_idRow":4,"_sName":"Jogo Completo","_nLikeCount":1}"#;
+                    let alone = self.exec.load(Ordering::Relaxed);
+                    let body = format!(r#"{{"_aMetadata":{{"_nRecordCount":{}}},"_aRecords":[{}]}}"#, if alone { 32697 } else { 0 }, if alone { one } else { "" });
+                    return sink(body.as_bytes(), None);
+                }
                 let page = if url.contains("_nPage=2&") { 100 } else { 0 };
                 let rec = |i: u32, n: &str| format!(r#"{{"_idRow":{},"_sName":"{n}","_sVersion":"1.0","_nLikeCount":5}}"#, i + page);
                 format!(r#"{{"_aMetadata":{{"_nRecordCount":31}},"_aRecords":[{},{},{}]}}"#, rec(1, "Alfa"), rec(2, "Beta"), rec(3, "Gama")).into_bytes()
@@ -791,7 +1044,7 @@ mod tests {
         r.step(|i| i.down = true);
         r.step(|i| i.accept = true);
         r.until(|b| b.choosing.is_some());
-        assert_eq!(r.b.names().collect::<Vec<_>>(), ["b.7z", "b.zip"]);
+        assert_eq!(r.b.names().collect::<Vec<_>>(), ["b.7z", "b.zip", "Importar arquivo local..."]);
         r.step(|i| i.accept = true);
         assert!(r.b.status().contains(".7z") && !r.b.is_installing());
         // Esc volta para a lista, no mesmo lugar.
@@ -861,7 +1114,7 @@ mod tests {
         r.step(|i| i.pointer = pointer(PREV.0 + 5.0, PREV.1 + 5.0, true));
         assert_eq!(r.b.page(), 2);
         r.until(|b| b.names().count() == 3);
-        assert_eq!(r.requests(), n + 1, "folhear depressa = um pedido");
+        assert_eq!(r.requests(), n + 2, "folhear depressa = um pedido por fatia");
         assert!(r.last_url().contains("_nPage=2&"));
     }
 
@@ -920,6 +1173,86 @@ mod tests {
         assert_eq!(r.step(|i| i.back = true), BrowserAction::Stay);
         r.until(|b| b.names().count() == 3);
         assert_eq!(r.step(|i| i.back = true), BrowserAction::Close);
+    }
+
+    fn letter(c: char) -> impl FnOnce(&mut MenuInput) {
+        move |i| i.text.typed.push(c)
+    }
+
+    #[test]
+    fn category_and_order_reach_the_request() {
+        let mut r = Rig::new("categoria");
+        r.fake.exec.store(true, Ordering::Relaxed);
+        r.step(letter('c'));
+        r.until(|b| b.names().count() == 1);
+        assert_eq!((r.b.category, r.b.names().next(), r.b.pages), (Category::Executables, Some("Jogo Completo"), 2180));
+        assert!(r.last_url().contains("=3827&"));
+        // Página muito além de 1.000 mods.
+        r.b.request_page(2180, 0.0);
+        r.until(|b| b.names().count() == 1);
+        assert!(r.last_url().contains("_nPage=2180&"));
+        r.step(|i| i.pointer = pointer(ORDER.0 + 5.0, ORDER.1 + 5.0, true));
+        assert_eq!((r.b.page(), r.b.sort), (1, Sort::Newest));
+        r.until(|b| b.names().count() == 1);
+        assert!(r.last_url().ends_with("_sSort=Generic_Newest"), "{}", r.last_url());
+    }
+
+    #[test]
+    fn link_only_mods_offer_mirrors_and_a_local_file() {
+        let mut r = Rig::new("mirror");
+        r.fake.exec.store(true, Ordering::Relaxed);
+        r.step(letter('c'));
+        r.until(|b| b.names().count() == 1);
+        r.step(|i| i.accept = true);
+        r.until(|b| b.choosing.is_some());
+        assert_eq!(r.b.names().collect::<Vec<_>>(), ["links.zip", "Mirror", "Importar arquivo local..."]);
+        // O "pacote" só tem links: eles viram as opções.
+        r.step(|i| i.accept = true);
+        assert!(r.until(|b| !b.is_installing()).is_none());
+        assert!(r.b.status().contains("so traz links"), "{}", r.b.status());
+        assert_eq!(r.b.names().collect::<Vec<_>>(), ["Mediafire", "Importar arquivo local..."]);
+        // A página não traz o botão: abre no navegador, como os outros mirrors.
+        r.step(|i| i.accept = true);
+        assert!(r.b.is_installing() && r.until(|b| !b.is_installing()).is_none());
+        assert!(r.b.status().contains("Aberto no navegador: mediafire.com"), "{}", r.b.status());
+        assert_eq!(r.b.names().collect::<Vec<_>>(), ["Mediafire", "Importar arquivo local..."]);
+        assert!(!r.dir.join("mods/.staging").exists());
+        // Com o arquivo baixado, ele aparece na lista e fica ligado ao mod.
+        std::fs::create_dir_all(r.dir.join("import")).expect("pasta");
+        let game = make_zip(&[("J/assets/images/a.png", b"x", 0), ("J/a.exe", b"MZ", 0)]);
+        std::fs::write(r.dir.join("import/baixado.zip"), game).expect("zip");
+        r.step(|i| i.down = true);
+        r.step(|i| i.accept = true);
+        assert_eq!(r.b.names().collect::<Vec<_>>(), ["baixado.zip"]);
+        r.step(|i| i.accept = true);
+        let got = r.until(|b| !b.is_installing()).expect("importado");
+        assert_eq!((got.meta.id, got.folder.as_str()), (4, "jogo-completo"));
+        assert!(r.dir.join("mods/jogo-completo/meta.json").is_file());
+        assert_eq!(r.b.lines[0].tag, "INSTALADO");
+    }
+
+    #[test]
+    fn a_typed_path_is_imported() {
+        let mut r = Rig::new("caminho");
+        r.step(letter('i'));
+        assert!(r.b.choosing.as_ref().is_some_and(|f| f.local) && r.b.status().contains("Nenhum pacote"));
+        r.step(|i| i.tab = true);
+        let zip_at = r.dir.join("Meu Mod.zip");
+        std::fs::write(&zip_at, zip()).expect("zip");
+        for c in zip_at.to_string_lossy().chars() {
+            r.step(letter(c));
+        }
+        // As letras são texto: nenhuma mudou a categoria.
+        assert_eq!(r.b.category, Category::default());
+        r.step(|i| i.text.enter = true);
+        let got = r.until(|b| !b.is_installing()).expect("importado");
+        assert_eq!((got.folder.as_str(), got.meta.source.as_str()), ("meu-mod", "local"));
+        // Um caminho errado avisa e continua a editar.
+        r.step(letter('i'));
+        r.step(|i| i.tab = true);
+        r.step(letter('x'));
+        r.step(|i| i.text.enter = true);
+        assert!(r.b.is_typing() && r.b.status().contains("Nao achei"));
     }
 
     #[test]

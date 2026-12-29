@@ -9,11 +9,137 @@ use serde_json::Value;
 const HOST: &str = "https://gamebanana.com";
 /// Friday Night Funkin' no GameBanana.
 pub const GAME_ID: u64 = 8694;
-/// Categoria raiz "Mod Folders": só pastas de mod, sem os jogos completos de "Executables".
-const MOD_FOLDERS: u64 = 43771;
-/// Linhas por página (a tela mostra todas de uma vez).
+/// Linhas por página de cada fatia (a tela mostra 15 de uma vez e rola). A API recusa mais de 50.
 pub const PER_PAGE: u32 = 15;
 const MAX_TEXT: usize = 80;
+
+/// Uma lista da API: tudo do jogo ou uma categoria. O servidor não corta a paginação de nenhuma delas; conferido em 2026-12-28
+/// até a última página de "Executables" (2.180 páginas, 32.697 mods).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Slice {
+    filter: &'static str,
+    id: u64,
+}
+
+const EXECUTABLES: Slice = Slice { filter: "Generic_Category", id: 3827 };
+const MOD_FOLDERS: Slice = Slice { filter: "Generic_Category", id: 43771 };
+const PSYCH: Slice = Slice { filter: "Generic_Category", id: 28367 };
+const BASE_GAME: Slice = Slice { filter: "Generic_Category", id: 29202 };
+const CODENAME: Slice = Slice { filter: "Generic_Category", id: 34764 };
+const MISC: Slice = Slice { filter: "Generic_Category", id: 3046 };
+const LEGACY: Slice = Slice { filter: "Generic_Category", id: 43772 };
+const WHOLE_GAME: Slice = Slice { filter: "Generic_Game", id: GAME_ID };
+
+/// O que a tela lista. Uma opção pode juntar mais de uma fatia.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Category {
+    /// Executáveis e pastas de mod, intercalados.
+    #[default]
+    Playable,
+    Executables,
+    ModFolders,
+    Psych,
+    BaseGame,
+    Codename,
+    Misc,
+    Legacy,
+    Everything,
+}
+
+impl Category {
+    pub const ALL: [Self; 9] = [
+        Self::Playable,
+        Self::Executables,
+        Self::ModFolders,
+        Self::Psych,
+        Self::BaseGame,
+        Self::Codename,
+        Self::Misc,
+        Self::Legacy,
+        Self::Everything,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Playable => "Jogaveis",
+            Self::Executables => "Executaveis",
+            Self::ModFolders => "Pastas de mod",
+            Self::Psych => "Pastas Psych",
+            Self::BaseGame => "Pastas V-Slice",
+            Self::Codename => "Pastas Codename",
+            Self::Misc => "Outros",
+            Self::Legacy => "Categorias antigas",
+            Self::Everything => "Tudo do FNF",
+        }
+    }
+
+    pub fn slices(self) -> &'static [Slice] {
+        match self {
+            Self::Playable => &[EXECUTABLES, MOD_FOLDERS],
+            Self::Executables => &[EXECUTABLES],
+            Self::ModFolders => &[MOD_FOLDERS],
+            Self::Psych => &[PSYCH],
+            Self::BaseGame => &[BASE_GAME],
+            Self::Codename => &[CODENAME],
+            Self::Misc => &[MISC],
+            Self::Legacy => &[LEGACY],
+            Self::Everything => &[WHOLE_GAME],
+        }
+    }
+
+    pub fn next(self) -> Self {
+        Self::ALL[(self as usize + 1) % Self::ALL.len()]
+    }
+}
+
+/// Ordem da lista (`_sSort`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Sort {
+    #[default]
+    Downloads,
+    Newest,
+    Updated,
+    Liked,
+    Name,
+}
+
+impl Sort {
+    pub const ALL: [Self; 5] = [Self::Downloads, Self::Newest, Self::Updated, Self::Liked, Self::Name];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Downloads => "Mais baixados",
+            Self::Newest => "Novos",
+            Self::Updated => "Atualizados",
+            Self::Liked => "Mais curtidos",
+            Self::Name => "A-Z",
+        }
+    }
+
+    fn alias(self) -> &'static str {
+        match self {
+            Self::Downloads => "Generic_MostDownloaded",
+            Self::Newest => "Generic_Newest",
+            Self::Updated => "Generic_LatestUpdated",
+            Self::Liked => "Generic_MostLiked",
+            Self::Name => "Generic_Alphabetically",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        Self::ALL[(self as usize + 1) % Self::ALL.len()]
+    }
+}
+
+/// Uma página pedida pela tela.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Query {
+    pub text: String,
+    pub category: Category,
+    pub sort: Sort,
+    /// A partir de 1.
+    pub page: u32,
+}
 
 /// Um mod da lista.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -35,12 +161,62 @@ pub struct Page {
     pub total: u64,
     /// Mods desta página escondidos pela classificação de conteúdo.
     pub hidden: usize,
+    /// Páginas da fatia mais comprida.
+    pub pages: u32,
+    /// Parte da lista não veio (rede), ou veio de um cache vencido.
+    pub partial: Option<DlError>,
 }
 
-impl Page {
-    pub fn pages(&self) -> u32 {
-        u32::try_from(self.total.div_ceil(u64::from(PER_PAGE))).unwrap_or(u32::MAX).max(1)
+/// Junta a mesma página de várias fatias: intercaladas, sem repetir um mod.
+pub fn merge_pages(parts: Vec<Page>) -> Page {
+    let mut out = Page { pages: 1, ..Page::default() };
+    let mut lists = Vec::with_capacity(parts.len());
+    for p in parts {
+        out.total += p.total;
+        out.hidden += p.hidden;
+        out.pages = out.pages.max(p.pages);
+        out.partial = out.partial.or(p.partial);
+        lists.push(p.mods.into_iter());
     }
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        let row: Vec<ModEntry> = lists.iter_mut().filter_map(Iterator::next).collect();
+        if row.is_empty() {
+            return out;
+        }
+        out.mods.extend(row.into_iter().filter(|m| seen.insert(m.id)));
+    }
+}
+
+/// Link para fora do GameBanana (Google Drive, MediaFire...).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mirror {
+    pub url: String,
+    pub description: String,
+}
+
+impl Mirror {
+    /// Só `https://`, sem usuário nem espaço: o link vai para o navegador do sistema.
+    pub fn new(url: &str, description: &str) -> Option<Self> {
+        let url = url.trim();
+        let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
+        let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        let good_host = host.contains('.') && host.chars().all(|c| c.is_ascii_alphanumeric() || ".-".contains(c));
+        let good = rest.len() < 1000 && rest.chars().all(|c| c.is_ascii_alphanumeric() || "-._~/?#&=+%:,@!$'()*;".contains(c));
+        (good_host && good).then(|| Self { url: format!("https://{rest}"), description: clean(description) })
+    }
+
+    pub fn host(&self) -> &str {
+        let h = self.url.trim_start_matches("https://").split(['/', '?', '#']).next().unwrap_or_default();
+        h.trim_start_matches("www.")
+    }
+}
+
+/// O que a página de download de um mod oferece.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Downloads {
+    pub files: Vec<RemoteFile>,
+    pub mirrors: Vec<Mirror>,
 }
 
 /// Um arquivo para baixar.
@@ -51,6 +227,8 @@ pub struct RemoteFile {
     pub size: u64,
     pub version: String,
     pub description: String,
+    /// O GameBanana não passou o antivírus (arquivo grande): a tela avisa.
+    pub unscanned: bool,
     /// Por que não pode ser instalado.
     pub blocked: Option<DlError>,
 }
@@ -66,17 +244,25 @@ pub fn profile_url(mod_id: u64) -> String {
     format!("{HOST}/mods/{mod_id}")
 }
 
-pub fn list_url(query: &str, page: u32) -> String {
+/// Uma URL por fatia da categoria.
+pub fn list_urls(q: &Query) -> Vec<String> {
+    q.category.slices().iter().map(|s| slice_url(*s, q)).collect()
+}
+
+fn slice_url(slice: Slice, q: &Query) -> String {
     let mut url = format!(
-        "{HOST}/apiv11/Mod/Index?_nPage={}&_nPerpage={PER_PAGE}&_aFilters%5BGeneric_Category%5D={MOD_FOLDERS}",
-        page.max(1)
+        "{HOST}/apiv11/Mod/Index?_nPage={}&_nPerpage={PER_PAGE}&_aFilters%5B{}%5D={}",
+        q.page.max(1),
+        slice.filter,
+        slice.id
     );
-    let query = query.trim();
+    let query = q.text.trim();
     if !query.is_empty() {
         url.push_str("&_aFilters%5BGeneric_Name%5D=contains%2C");
         percent_encode(query, &mut url);
     }
-    url.push_str("&_sSort=Generic_MostDownloaded");
+    url.push_str("&_sSort=");
+    url.push_str(q.sort.alias());
     url
 }
 
@@ -119,7 +305,9 @@ fn parse(body: &[u8]) -> Result<Value> {
 pub fn parse_page(body: &[u8]) -> Result<Page> {
     let v = parse(body)?;
     let records = v.get("_aRecords").and_then(Value::as_array).ok_or(DlError::BadResponse)?;
-    let mut page = Page { total: number(v.get("_aMetadata"), "_nRecordCount"), ..Default::default() };
+    let total = number(v.get("_aMetadata"), "_nRecordCount");
+    let pages = u32::try_from(total.div_ceil(u64::from(PER_PAGE))).unwrap_or(u32::MAX).max(1);
+    let mut page = Page { total, pages, ..Default::default() };
     for r in records {
         let id = number(Some(r), "_idRow");
         // Filtro ignorado pelo servidor traria mods de outros jogos.
@@ -146,11 +334,18 @@ pub fn parse_page(body: &[u8]) -> Result<Page> {
     Ok(page)
 }
 
-pub fn parse_files(body: &[u8]) -> Result<Vec<RemoteFile>> {
+pub fn parse_files(body: &[u8]) -> Result<Downloads> {
     let v = parse(body)?;
     let on = |v: &Value, key: &str| v.get(key) == Some(&Value::Bool(true));
-    let files: Vec<RemoteFile> = match v.get("_aFiles").and_then(Value::as_array) {
-        Some(list) if !on(&v, "_bIsTrashed") && !on(&v, "_bIsWithheld") => list
+    if on(&v, "_bIsTrashed") || on(&v, "_bIsWithheld") {
+        return Err(DlError::NoFiles);
+    }
+    let list = |key: &str| v.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let mirrors: Vec<Mirror> = list("_aAlternateFileSources")
+        .iter()
+        .filter_map(|m| Mirror::new(m.get("url")?.as_str()?, m.get("description").and_then(Value::as_str).unwrap_or_default()))
+        .collect();
+    let files: Vec<RemoteFile> = list("_aFiles")
             .iter()
             .filter(|f| !on(f, "_bIsArchived") && number(Some(f), "_idRow") != 0)
             .map(|f| {
@@ -160,28 +355,28 @@ pub fn parse_files(body: &[u8]) -> Result<Vec<RemoteFile>> {
                     size: number(Some(f), "_nFilesize"),
                     version: text(f, "_sVersion"),
                     description: text(f, "_sDescription"),
+                    unscanned: f.get("_sAvState").and_then(Value::as_str) == Some("skipped"),
                     blocked: blocked(f, &name),
                     name,
                 }
             })
-            .collect(),
-        _ => Vec::new(),
-    };
-    if files.is_empty() { Err(DlError::NoFiles) } else { Ok(files) }
+            .collect();
+    if files.is_empty() && mirrors.is_empty() { Err(DlError::NoFiles) } else { Ok(Downloads { files, mirrors }) }
 }
 
 fn blocked(f: &Value, name: &str) -> Option<DlError> {
     let field = |key: &str| f.get(key).and_then(Value::as_str).unwrap_or_default();
     let (state, result) = (field("_sAvState"), field("_sAvResult"));
-    if !state.is_empty() && state != "done" {
+    // `skipped`: grande demais para o antivírus do site. Nada do pacote é executado e os binários são jogados fora.
+    if !state.is_empty() && state != "done" && state != "skipped" {
         return Some(DlError::PendingScan);
     }
-    if !result.is_empty() && result != "clean" {
+    if state != "skipped" && !result.is_empty() && result != "clean" {
         return Some(DlError::Infected);
     }
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
     match ext.as_str() {
-        "zip" => None,
+        "zip" | "7z" | "rar" => None,
         "" => Some(DlError::Unsupported("sem extensao".into())),
         e => Some(DlError::Unsupported(format!(".{e}"))),
     }
@@ -248,7 +443,7 @@ mod tests {
     #[test]
     fn page_keeps_only_usable_mods() {
         let p = parse_page(PAGE.as_bytes()).expect("página");
-        assert_eq!((p.total, p.pages(), p.hidden), (16689, 1113, 1));
+        assert_eq!((p.total, p.pages, p.hidden), (16689, 1113, 1));
         assert_eq!(p.mods.len(), 2);
         assert_eq!(p.mods[0], ModEntry {
             id: 734431,
@@ -274,7 +469,7 @@ mod tests {
             assert_eq!(parse_page(bad.as_bytes()), Err(DlError::BadResponse), "{bad}");
         }
         let empty = parse_page(br#"{"_aRecords":[]}"#).expect("vazia");
-        assert_eq!((empty.mods.len(), empty.pages()), (0, 1));
+        assert_eq!((empty.mods.len(), empty.pages), (0, 1));
     }
 
     #[test]
@@ -286,12 +481,16 @@ mod tests {
             {"_idRow":3,"_sFile":"b.zip","_sAvState":"done","_sAvResult":"infected"},
             {"_idRow":4,"_sFile":"c.zip","_sAvState":"pending","_sAvResult":""},
             {"_idRow":5,"_sFile":"velho.zip","_bIsArchived":true},
-            {"_idRow":6,"_sFile":"semext"}]}"#;
-        let f = parse_files(body.as_bytes()).expect("arquivos");
-        assert_eq!(f.iter().map(|f| f.id).collect::<Vec<_>>(), [1888220, 2, 3, 4, 6]);
+            {"_idRow":6,"_sFile":"semext"},
+            {"_idRow":7,"_sFile":"grande.zip","_sAvState":"skipped","_sAvResult":"unknown"},
+            {"_idRow":8,"_sFile":"jogo.exe","_sAvState":"done","_sAvResult":"clean"}]}"#;
+        let f = parse_files(body.as_bytes()).expect("arquivos").files;
+        assert_eq!(f.iter().map(|f| f.id).collect::<Vec<_>>(), [1888220, 2, 3, 4, 6, 7, 8]);
         assert_eq!((f[0].size, f[0].blocked.as_ref()), (319695997, None));
         assert_eq!(f[0].url(), "https://gamebanana.com/dl/1888220");
-        assert_eq!(f[1].blocked, Some(DlError::Unsupported(".rar".into())));
+        assert_eq!(f[1].blocked, None, "quem abre .rar é o programa do sistema");
+        assert_eq!((f[5].unscanned, f[5].blocked.as_ref()), (true, None));
+        assert_eq!(f[6].blocked, Some(DlError::Unsupported(".exe".into())));
         assert_eq!(f[2].blocked, Some(DlError::Infected));
         assert_eq!(f[3].blocked, Some(DlError::PendingScan));
         assert!(matches!(f[4].blocked, Some(DlError::Unsupported(_))));
@@ -302,12 +501,48 @@ mod tests {
 
     #[test]
     fn urls_are_escaped() {
+        let q = |text: &str, page| Query { text: text.into(), page, category: Category::Executables, sort: Sort::Downloads };
+        let list_url = |text: &str, page| list_urls(&q(text, page)).remove(0);
         assert!(!list_url("  ", 0).contains("Generic_Name"));
-        assert!(list_url("", 0).contains("_nPage=1&"));
+        assert!(list_url("", 0).contains("_nPage=1&") && list_url("", 0).contains("Generic_Category%5D=3827"));
         let u = list_url(" vs é&_nPage=9 ", 3);
         assert!(u.contains("contains%2Cvs%20%C3%A9%26_nPage%3D9&_sSort"), "{u}");
         assert!(u.contains("_nPage=3&"));
         assert_eq!(files_url(7), "https://gamebanana.com/apiv11/Mod/7/DownloadPage");
+    }
+
+    #[test]
+    fn slices_page_past_a_thousand_mods_and_merge_without_repeats() {
+        // Página 2.180 de "Executables": nada no cliente limita o número.
+        let q = Query { page: 2180, category: Category::Playable, sort: Sort::Newest, ..Default::default() };
+        let urls = list_urls(&q);
+        assert_eq!(urls.len(), 2);
+        assert!(urls.iter().all(|u| u.contains("_nPage=2180&_nPerpage=15&") && u.ends_with("_sSort=Generic_Newest")));
+        assert!(urls[0].contains("=3827&") && urls[1].contains("=43771&"));
+        assert!(list_urls(&Query { category: Category::Everything, ..q })[0].contains("Generic_Game%5D=8694"));
+
+        let mods = |ids: &[u64]| ids.iter().map(|id| ModEntry { id: *id, ..Default::default() }).collect();
+        let a = Page { mods: mods(&[1, 2, 3]), total: 32697, pages: 2180, hidden: 1, partial: None };
+        let b = Page { mods: mods(&[9, 2]), total: 17023, pages: 1135, hidden: 0, partial: Some(DlError::Timeout) };
+        let m = merge_pages(vec![a, b]);
+        assert_eq!(m.mods.iter().map(|m| m.id).collect::<Vec<_>>(), [1, 9, 2, 3]);
+        assert_eq!((m.total, m.pages, m.hidden, m.partial), (49720, 2180, 1, Some(DlError::Timeout)));
+        // As opções dão a volta e nenhuma fica sem fatia.
+        assert_eq!(Category::ALL.iter().fold(Category::default(), |c, _| c.next()), Category::default());
+        assert!(Category::ALL.iter().all(|c| !c.slices().is_empty() && !c.label().is_empty()));
+        assert_eq!(Sort::ALL.iter().fold(Sort::default(), |s, _| s.next()), Sort::default());
+    }
+
+    #[test]
+    fn mirrors_are_read_and_checked() {
+        // Recorte da página de download real de um mod que só publica links.
+        let body = r#"{"_aFiles":[],"_aAlternateFileSources":[
+            {"url":"https:\/\/drive.google.com\/file\/d\/198K\/view?usp=sharing","description":"v2.0.1 Google Drive Mirror"},
+            {"url":"http:\/\/www.mediafire.com\/file\/s8\/Marios+Madness+v2.0.1.zip\/file","description":"Mediafire"},
+            {"url":"file:\/\/\/etc\/passwd"},{"url":"https:\/\/a.com@evil.example\/"},{"url":"https:\/\/x y.com"},{}]}"#;
+        let d = parse_files(body.as_bytes()).expect("só links também vale");
+        assert_eq!(d.mirrors.iter().map(Mirror::host).collect::<Vec<_>>(), ["drive.google.com", "mediafire.com"]);
+        assert!(d.mirrors[1].url.starts_with("https://www."));
     }
 
     #[test]

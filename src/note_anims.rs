@@ -71,17 +71,24 @@ fn anim_in_function(script: &str, name: &str) -> Option<NoteAnim> {
 
 /// Tipo da nota que gerou `ev` em `song_ms`. `None` = nota comum ou evento sem nota.
 pub fn kind_of<'a>(gameplay: &'a Gameplay, ev: &GameEvent, song_ms: f64) -> Option<&'a str> {
+    let usual = if matches!(ev, GameEvent::OpponentHit { .. }) { Side::Opponent } else { Side::Player };
+    kind_on(gameplay, ev, usual, song_ms)
+}
+
+/// [`kind_of`] para uma nota do lado `side`, que pode não ser o de sempre ([`Gameplay::take_sides`]).
+pub fn kind_on<'a>(gameplay: &'a Gameplay, ev: &GameEvent, side: Side, song_ms: f64) -> Option<&'a str> {
     let notes = |side: Side, dir: Direction| gameplay.notes.iter().filter(move |n| n.note.side == side && n.note.direction == dir);
     let live = match *ev {
-        GameEvent::PlayerHit { direction, diff_ms, .. } => {
+        GameEvent::PlayerHit { direction, diff_ms, .. } | GameEvent::TrapHit { direction, diff_ms } => {
+            let trap = matches!(ev, GameEvent::TrapHit { .. });
             let at = song_ms + diff_ms;
-            notes(Side::Player, direction)
-                .filter(|n| n.state != NoteState::Pending)
+            notes(side, direction)
+                .filter(|n| n.traits.avoid == trap && !matches!(n.state, NoteState::Pending | NoteState::Passed))
                 .min_by(|a, b| (a.note.time_ms - at).abs().total_cmp(&(b.note.time_ms - at).abs()))
         }
-        GameEvent::PlayerMiss { direction } => notes(Side::Player, direction).rfind(|n| n.state == NoteState::Missed),
+        GameEvent::PlayerMiss { direction } => notes(side, direction).rfind(|n| n.state == NoteState::Missed),
         GameEvent::OpponentHit { direction } => {
-            notes(Side::Opponent, direction).rfind(|n| n.state != NoteState::Pending && n.note.time_ms <= song_ms)
+            notes(side, direction).rfind(|n| n.state != NoteState::Pending && n.note.time_ms <= song_ms)
         }
         GameEvent::SustainDropped { .. } | GameEvent::GhostMiss { .. } => None,
     };

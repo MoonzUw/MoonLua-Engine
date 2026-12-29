@@ -104,6 +104,8 @@ pub struct FreeplayState {
     /// Dificuldade preferida pelo jogador.
     pub pref_diff: DiffId,
     pub from_char_select: bool,
+    /// Voltou de uma música: a tela já abre montada, sem a entrada do DJ (cartão rosa com o resto preto).
+    pub resumed: bool,
     /// Incrementa a cada reconstrução da lista (a view reinicia o jump-in).
     pub list_gen: u32,
     /// A última lista entra já no lugar, sem o salto das cápsulas (troca de dificuldade).
@@ -140,6 +142,7 @@ impl FreeplayState {
             filter: FILTER_ALL,
             pref_diff: DiffId(1),
             from_char_select: false,
+            resumed: false,
             list_gen: 0,
             no_jump: false,
             diff_dir: 0,
@@ -164,12 +167,22 @@ impl FreeplayState {
     /// Pré-aloca para `n` cápsulas: depois disso nenhuma reconstrução de lista aloca.
     pub fn reserve(&mut self, n: usize) { self.list.reserve(n.saturating_sub(self.list.len())); }
 
+    /// O que estava escolhido da última vez, antes de entrar na tela.
+    pub fn remember(&mut self, song: SongId, filter: Option<u8>) {
+        self.remembered_song = song;
+        self.filter = filter.filter(|f| (*f as usize) < FILTER_LABELS.len()).unwrap_or(FILTER_ALL);
+    }
+
+    /// A música escolhida (`NONE` = aleatória), também fora da tela.
+    pub fn remembered(&self) -> SongId { self.remembered_song }
+
     /// Entra na tela. Reutiliza os buffers (sem realocar após o 1º uso).
     pub fn enter(&mut self, cx: &mut FpCtx, ch: CharId, skin: u8, pref_diff: DiffId, from_cs: bool) {
         self.character = ch;
         self.skin = skin;
         self.pref_diff = pref_diff;
         self.from_char_select = from_cs;
+        self.resumed = false;
         self.phase = FpPhase::Intro(0.0);
         self.finished = false;
         self.chosen = None;
@@ -177,8 +190,13 @@ impl FreeplayState {
         self.dragging = false;
         self.hold = 0.0;
         self.spamming = false;
-        self.filter = FILTER_ALL;
-        self.rebuild(cx, self.remembered_song);
+        // O filtro escolhido vale até o jogador mudar; se não sobrou nenhuma música nele, a lista inteira.
+        let keep = self.remembered_song;
+        self.rebuild(cx, keep);
+        if self.filter != FILTER_ALL && self.list.iter().all(CapsuleSlot::is_random) {
+            self.filter = FILTER_ALL;
+            self.rebuild(cx, keep);
+        }
     }
 
     /// Sai da tela: para o áudio e esvazia a lista (capacidade mantida).

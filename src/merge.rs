@@ -67,7 +67,7 @@ pub fn merge_json<T, E: std::fmt::Display>(doc: Value, files: &[PathBuf], parse:
         let name = file.display().to_string();
         let patched = std::fs::read_to_string(file)
             .map_err(|e| Refused::from(e.to_string()))
-            .and_then(|t| serde_json::from_str::<Value>(t.trim_start_matches('\u{feff}')).map_err(|e| e.to_string().into()))
+            .and_then(|t| crate::json::from_str::<Value>(t.trim_start_matches('\u{feff}')).map_err(|e| e.to_string().into()))
             .and_then(|patch| apply_from(&name, &doc, &patch))
             .and_then(|v| parse(&v).map(|t| (v, t)).map_err(|e| format!("resultado inválido: {e}").into()));
         match patched {

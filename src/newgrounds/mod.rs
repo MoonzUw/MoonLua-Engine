@@ -10,7 +10,8 @@
 //! ```
 //!
 //! `boards` liga a chave do recorde (`<musica>-<dificuldade>`, como no `scores.json`) ao id do placar no site.
-//! A conta entra e sai pelo Options ([`login`], [`logout`]).
+//! A conta entra e sai pelo Options ([`login`], [`logout`]) e continua conectada entre uma abertura e outra
+//! ([`session`](self::session)), até o jogador sair ou o site encerrar a sessão.
 //!
 //! `medals` liga um gatilho ([`medals`](self::medals)) ao id da medalha.
 //!
@@ -29,6 +30,7 @@ mod aes;
 mod browser;
 pub(crate) mod icons;
 mod medals;
+mod session;
 mod worker;
 
 pub use medals::{Account, AccountView, MedalRow, MedalState, MedalView};
@@ -50,7 +52,7 @@ const DEFAULT_CONFIG: &str = include_str!("default.json");
 pub const CONFIG_FILE: &str = "newgrounds.json";
 /// As chamadas que o gateway quer cifradas.
 const SECURE: [&str; 2] = ["Medal.unlock", "ScoreBoard.postScore"];
-const SESSION_FILE: &str = "newgrounds-session";
+const SESSION_FILE: &str = "newgrounds-session.json";
 const MEDALS_FILE: &str = "newgrounds-medals.json";
 const GATEWAY_URL: &str = "https://www.newgrounds.io/gateway_v3.php";
 /// Caminho do `moonlua-server` que assina.
@@ -461,6 +463,11 @@ pub fn debug() -> bool {
 
 fn command(cmd: Cmd) -> bool {
     CLIENT.get().is_some_and(|c| c.tx.try_send(cmd).is_ok())
+}
+
+/// Abre um link `https://` no navegador do sistema. Quem chama já o conferiu.
+pub(crate) fn open_link(url: &str) -> bool {
+    url.starts_with("https://") && browser::open(url, Box::new(|| eprintln!("[mods] WARN: o navegador saiu com erro"))).is_ok()
 }
 
 /// Começa o login e abre o navegador (ou abre de novo, com um login já pendente). `true` = foi para a fila. Com a

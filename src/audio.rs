@@ -38,6 +38,8 @@ const RESYNC_COOLDOWN: Duration = Duration::from_millis(250);
 /// Frames seguidos com desvio acima do limite antes do seek: uma leitura
 /// desatualizada (callback de áudio entre as leituras) dura um frame só.
 const RESYNC_STRIKES: u8 = 3;
+/// Uma voz que continua a desviar depois de tantos seeks não vai alinhar: cada seek é um estalo, então ela para de ser mexida.
+const MAX_SEEKS: u8 = 8;
 /// Não ressincroniza no começo (posições perto de 0 ainda instáveis).
 const RESYNC_MIN_POS_S: f64 = 0.1;
 /// Stem que acaba antes do Inst: perto do fim dele não há seek nem resync.
@@ -65,6 +67,8 @@ struct KiraTracks {
     voice_lens: Vec<f64>,
     /// Frames seguidos com desvio, por voz (mesma ordem de `voices`).
     drift_strikes: Vec<u8>,
+    /// Seeks já feitos em cada voz nesta partida.
+    seeks: Vec<u8>,
     last_resync: Option<Instant>,
     clock: Option<ClockHandle>,
 }
@@ -189,6 +193,43 @@ fn matching_voices(s: &Stems, own_inst: bool) -> Vec<Vec<(Vec<String>, bool)>> {
         groups.retain(|g| g.iter().all(|(files, _)| files.iter().all(|f| f.ends_with(&end))));
     }
     groups
+}
+
+/// Abre as vozes do primeiro grupo que tem alguma que toque. Um arquivo estragado não cala a música: tenta o nome alternativo e,
+/// se o grupo inteiro falhar, o grupo seguinte. Devolve também os avisos.
+fn open_voices<S>(dir: &Path, groups: Vec<Vec<(Vec<String>, bool)>>, open: &mut dyn FnMut(&Path) -> Result<S, String>) -> (Vec<(S, bool)>, Vec<String>) {
+    let (mut warnings, mut tried): (Vec<String>, Vec<PathBuf>) = (Vec::new(), Vec::new());
+    // Se nada abrir, o aviso que conta é o dos arquivos que a música pediu, não o dos substitutos.
+    let mut asked = None;
+    for g in groups {
+        let (mut found, mut missing) = (Vec::new(), Vec::new());
+        for (alts, is_player) in g {
+            let files: Vec<PathBuf> = alts.iter().filter_map(|f| audio_file(dir, f)).filter(|p| !tried.contains(p)).collect();
+            if files.is_empty() {
+                missing.push(format!("sem {}", dir.join(alts.first().map_or("Voices.ogg", String::as_str)).display()));
+            }
+            for path in files {
+                let opened = open(&path);
+                tried.push(path.clone());
+                match opened {
+                    Ok(d) => {
+                        found.push((d, is_player));
+                        break;
+                    }
+                    Err(e) => warnings.push(format!("erro ao decodificar {}: {e}", path.display())),
+                }
+            }
+        }
+        if !found.is_empty() {
+            warnings.extend(missing);
+            return (found, warnings);
+        }
+        if asked.is_none() && !warnings.is_empty() {
+            asked = Some(warnings.len());
+        }
+    }
+    warnings.truncate(asked.unwrap_or(0));
+    (Vec::new(), warnings)
 }
 
 enum Phase {
@@ -352,6 +393,19 @@ impl SongAudio {
         }
     }
 
+    /// Há saída de som?
+    pub fn is_audible(&self) -> bool {
+        self.tracks.is_some()
+    }
+
+    /// A música desta partida, sem as vozes, a partir de `from_ms`, em laço. `None` = não há saída de som.
+    pub fn inst_from(&self, from_ms: f64) -> Option<StaticSoundData> {
+        let data = &self.tracks.as_ref()?.inst_data;
+        let from = (from_ms / 1000.0).max(0.0);
+        let from = if from < data.duration().as_secs_f64() { from } else { 0.0 };
+        Some(data.clone().start_position(from).loop_region(..))
+    }
+
     /// Toca um som já decodificado (o de uma cutscene), fora do relógio da música.
     pub fn play_clip(&mut self, data: StaticSoundData) -> Option<StaticSoundHandle> {
         let t = self.tracks.as_mut()?;
@@ -436,28 +490,17 @@ impl SongAudio {
         let inst_data =
             crate::preload::sound(&inst_path).map_err(|e| format!("erro ao decodificar {}: {e}", inst_path.display()))?;
 
-        let mut voices_data = Vec::new();
+        let mut voices_data: Vec<(StaticSoundData, bool)> = Vec::new();
         if needs_voices {
-            let group = matching_voices(&stems, found_own)
-                .into_iter()
-                .find(|g| g.iter().any(|(alts, _)| alts.iter().any(|f| audio_file(dir, f).is_some())));
-            match group {
-                Some(g) => {
-                    for (alts, is_player) in g {
-                        let Some(path) = alts.iter().find_map(|f| audio_file(dir, f)) else {
-                            warnings.push(format!("sem {}", dir.join(alts.first().map_or("Voices.ogg", String::as_str)).display()));
-                            continue;
-                        };
-                        match crate::preload::sound(&path) {
-                            Ok(d) => voices_data.push((d, is_player)),
-                            Err(e) => warnings.push(format!("erro ao decodificar {}: {e}", path.display())),
-                        }
-                    }
-                }
-                None => match stems.voices.filter(|_| found_own && !stems.common_voices) {
+            let (found, notes) = open_voices(dir, matching_voices(&stems, found_own), &mut |p| crate::preload::sound(p));
+            voices_data = found;
+            let none = notes.is_empty() && voices_data.is_empty();
+            warnings.extend(notes);
+            if none {
+                match stems.voices.filter(|_| found_own && !stems.common_voices) {
                     Some(v) => warnings.push(format!("sem vozes `-{v}` em {}: só o instrumental", dir.display())),
                     None => warnings.push(format!("nenhum arquivo de vozes em {}", dir.display())),
-                },
+                }
             }
         }
 
@@ -472,6 +515,7 @@ impl SongAudio {
             voices: Vec::new(),
             voice_lens: Vec::new(),
             drift_strikes: Vec::new(),
+            seeks: Vec::new(),
             last_resync: None,
             clock: None,
         })
@@ -547,6 +591,7 @@ impl SongAudio {
 
         t.inst = Some(inst);
         t.drift_strikes = vec![0; voices.len()];
+        t.seeks = vec![0; voices.len()];
         t.voices = voices;
         t.voice_lens = lens;
         t.last_resync = None;
@@ -612,7 +657,12 @@ impl SongAudio {
                                 && v.state() == PlaybackState::Playing
                                 && needs_resync(v.position(), inst_pos, len);
                             *strikes = if drift { strikes.saturating_add(1) } else { 0 };
+                            let Some(seeks) = t.seeks.get_mut(i).filter(|n| **n < MAX_SEEKS) else { continue };
                             if cooled && *strikes >= RESYNC_STRIKES {
+                                *seeks += 1;
+                                if *seeks == MAX_SEEKS {
+                                    eprintln!("[audio] WARN: a voz {i} não fica junto do Inst nem reposicionada; segue como está");
+                                }
                                 v.seek_to(inst_pos);
                                 *strikes = 0;
                                 did = true;
@@ -654,6 +704,18 @@ impl SongAudio {
             Some(t) => analyzer.update(&t.inst_data.frames, t.inst_data.sample_rate, at_s, dt),
             None => analyzer.approach(beat_levels(beat), dt),
         }
+    }
+
+    /// O volume do `Inst` neste instante, 0 a 1 (o `amplitude` de um `FlxSound`): o pico dos últimos 23 ms. Só lê as amostras já
+    /// decodificadas. Sem áudio, na contagem e com o volume no zero: 0.
+    pub fn amplitude(&self) -> f32 {
+        const WINDOW: usize = 1024;
+        let Some(t) = self.tracks.as_ref().filter(|_| !self.silenced && matches!(self.phase, Phase::Playing)) else { return 0.0 };
+        let end = (self.smoothed_ms.max(0.0) / 1000.0 * f64::from(t.inst_data.sample_rate)) as usize;
+        let all = &t.inst_data.frames;
+        let end = end.min(all.len());
+        let peak = |f: &kira::Frame| (f.left.abs() + f.right.abs()) * 0.5;
+        all[end.saturating_sub(WINDOW)..end].iter().map(peak).filter(|v| v.is_finite()).fold(0.0, f32::max).min(1.0)
     }
 
     pub fn is_playing(&self) -> bool {
@@ -775,12 +837,37 @@ pub fn decode_tolerant(path: &Path) -> Result<StaticSoundData, String> {
         Err(e) => e.to_string(),
     };
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let (kind, why) = diagnose(&bytes);
     match ogg_mark_eos(&bytes).map(|fixed| StaticSoundData::from_cursor(std::io::Cursor::new(fixed))) {
         Some(Ok(d)) => {
             eprintln!("[audio] {}: última página Ogg sem EOS, corrigido em memória", path.display());
             Ok(d)
         }
-        _ => Err(first),
+        // Outro formato com extensão `.ogg`, ou um arquivo cortado: o `ffmpeg` do sistema ainda tira o que há nele.
+        _ => match kind.and_then(|k| crate::video::read_audio(path, k)) {
+            Some(d) => {
+                let s = d.duration().as_secs_f64();
+                crate::song::warn_once(format!("[audio] WARN arquivo=\"{}\" motivo=\"{why}\" ação=lido pelo ffmpeg ({s:.1}s)", path.display()));
+                Ok(d)
+            }
+            None => Err(format!("{why} ({first})")),
+        },
+    }
+}
+
+/// O que há num arquivo de som que não abriu: o formato para o `ffmpeg`, se é um conhecido, e o motivo em palavras.
+fn diagnose(bytes: &[u8]) -> (Option<&'static str>, &'static str) {
+    match bytes {
+        [] => (None, "arquivo vazio"),
+        [b'O', b'g', b'g', b'S', ..] if bytes.len() < 64 * 1024 && !bytes.windows(7).any(|w| w == b"\x01vorbis") => (Some("ogg"), "Ogg sem Vorbis"),
+        [b'O', b'g', b'g', b'S', ..] => (Some("ogg"), "Ogg cortado ou corrompido"),
+        [b'I', b'D', b'3', ..] | [0xFF, 0xE0..=0xFF, ..] => (Some("mp3"), "é MP3, não Ogg"),
+        [b'R', b'I', b'F', b'F', ..] => (Some("wav"), "é WAV, não Ogg"),
+        [b'f', b'L', b'a', b'C', ..] => (Some("flac"), "é FLAC, não Ogg"),
+        [_, _, _, _, b'f', b't', b'y', b'p', ..] => (Some("mov"), "é M4A, não Ogg"),
+        _ if bytes.trim_ascii_start().starts_with(b"<") => (None, "é uma página HTML, não um som (download incompleto?)"),
+        _ if bytes.starts_with(b"version https://git-lfs") => (None, "é um ponteiro do Git LFS, sem o som"),
+        _ => (None, "formato desconhecido ou arquivo corrompido"),
     }
 }
 
@@ -957,6 +1044,14 @@ impl MenuAudio {
         }
     }
 
+    /// Toca o som de um vídeo, no volume dos menus.
+    pub fn play_clip(&mut self, data: StaticSoundData) -> Option<StaticSoundHandle> {
+        if !self.ensure_manager() {
+            return None;
+        }
+        self.manager.as_mut()?.play(data).map_err(|e| eprintln!("[audio] falha ao tocar o vídeo: {e}")).ok()
+    }
+
     pub fn pause_music(&mut self) {
         if let Some(h) = self.music.as_mut() {
             h.pause(Tween::default());
@@ -1129,6 +1224,35 @@ mod tests {
         let mut b = MenuAudio::load([Some("nao/existe.ogg".into()), None, None], None);
         b.play(MenuSfx::Scroll);
         assert_eq!(b.warnings().len(), 1);
+    }
+
+    #[test]
+    fn a_broken_stem_falls_back_and_says_why() {
+        let dir = std::env::temp_dir().join(format!("moonlua-stems-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["Voices-bf-car.ogg", "Voices-bf.ogg", "Voices-dad.ogg", "Voices-Player.ogg"] {
+            std::fs::write(dir.join(f), f).unwrap();
+        }
+        let groups = || voice_groups(Some("bf-car"), Some("dad"), None);
+        let run = |bad: &[&str]| {
+            open_voices(&dir, groups(), &mut |p: &Path| {
+                let n = p.file_name().unwrap().to_string_lossy().into_owned();
+                if bad.contains(&n.as_str()) { Err("estragado".into()) } else { Ok(n) }
+            })
+        };
+        assert_eq!(run(&[]), (vec![("Voices-bf-car.ogg".into(), true), ("Voices-dad.ogg".into(), false)], vec![]));
+        // O nome alternativo entra no lugar.
+        let (v, w) = run(&["Voices-bf-car.ogg"]);
+        assert_eq!((v[0].0.as_str(), w.len()), ("Voices-bf.ogg", 1));
+        assert!(w[0].contains("Voices-bf-car.ogg") && w[0].contains("estragado"), "{w:?}");
+        // O grupo todo falhou: o seguinte.
+        let (v, w) = run(&["Voices-bf-car.ogg", "Voices-bf.ogg", "Voices-dad.ogg"]);
+        assert_eq!((v.len(), v[0].0.as_str(), w.len()), (1, "Voices-Player.ogg", 4));
+        std::fs::remove_dir_all(&dir).unwrap();
+        // O motivo em palavras.
+        for (bytes, why) in [(&b""[..], "vazio"), (b"ID3xx", "MP3"), (b"RIFFxxxxWAVE", "WAV"), (b"<!doctype html>", "HTML"), (b"OggSxx", "Ogg"), (b"zzz", "desconhecido")] {
+            assert!(diagnose(bytes).1.contains(why), "{why}");
+        }
     }
 
     #[test]

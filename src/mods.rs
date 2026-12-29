@@ -55,7 +55,7 @@
 //! erro e sem aviso.
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::assets;
 use crate::script_entry::{self, ScriptEntry};
@@ -73,6 +73,9 @@ pub const POLYMOD_META: &str = "_polymod_meta.json";
 pub const CODENAME_META: &str = "meta.json";
 /// Pasta de remendos de um mod do V-Slice (Polymod), com os mesmos caminhos dos arquivos remendados.
 pub const MERGE_DIR: &str = "_merge";
+/// Arquivos que a engine acrescenta a um mod, fora da pasta dele: `mods/.overlay/<pasta>/<mesmo caminho>`. Vencem os do mod, e
+/// reinstalar ou atualizar o mod não os apaga.
+pub const OVERLAY: &str = ".overlay";
 /// Pasta de mods do NightmareVision, relativa à raiz do jogo.
 pub const CONTENT_DIR: &str = "content";
 
@@ -85,8 +88,156 @@ const GLOBAL_CONTENT_DIRS: [&str; 17] = [
     "videos", "weeks", "characters", "shaders", "achievements", "preload", "shared",
 ];
 
+/// Quantas pastas [`content_root`] desce.
+const MAX_NESTING: usize = 3;
+
 /// Bibliotecas expandidas dentro de cada mod (igual a `assets.rs`).
-const MOD_LIBRARIES: [&str; 2] = ["preload", "shared"];
+const MOD_LIBRARIES: [&str; 5] = ["preload", "shared", "assets", "assets/preload", "assets/shared"];
+
+/// Pasta de [`OVERLAY`] do mod em `mod_dir`.
+pub fn overlay_of(mod_dir: &Path) -> Option<PathBuf> {
+    // Uma pasta de dentro do mod (`mods/<mod>/<raiz aninhada>`) usa o overlay do mod.
+    let named = |d: &&Path| d.parent().and_then(Path::file_name).is_some_and(|n| n == MODS_DIR || n == CONTENT_DIR);
+    let owner = mod_dir.ancestors().find(named).unwrap_or(mod_dir);
+    Some(owner.parent()?.join(OVERLAY).join(owner.file_name()?))
+}
+
+/// Onde o conteúdo do mod em `mod_dir` começa. Quem extrai um pacote à mão fica muitas vezes com `mods/<mod>/<mod>/data/`, ou com
+/// o jogo inteiro numa subpasta: desce até a pasta mais rasa que tenha conteúdo. Sem nenhuma, a própria `mod_dir`.
+pub fn content_root(mod_dir: &Path) -> PathBuf {
+    let content = |d: &Path| assets::sub_dirs(d).iter().any(|n| GLOBAL_CONTENT_DIRS.iter().chain(&["_merge", "assets"]).any(|c| c.eq_ignore_ascii_case(n)));
+    let marked = |d: &Path| [PACK_JSON, POLYMOD_META].iter().any(|f| d.join(f).is_file()) && content(d);
+    let mut level = vec![mod_dir.to_path_buf()];
+    for _ in 0..=MAX_NESTING {
+        let found: Vec<&PathBuf> = level.iter().filter(|d| content(d)).collect();
+        if let Some(first) = found.iter().find(|d| marked(d)).or_else(|| found.first()) {
+            if found.len() > 1 {
+                crate::song::warn_once(format!("[mods] WARN: {} tem {} pastas de mod; usando {}", mod_dir.display(), found.len(), first.display()));
+            }
+            return first.to_path_buf();
+        }
+        level = level.iter().flat_map(|d| assets::visible_dirs(d)).take(200).collect();
+    }
+    mod_dir.to_path_buf()
+}
+
+/// Nome que o mod em `dir` dá a si mesmo (`pack.json`, `_polymod_meta.json` ou `meta.json`).
+pub fn name_of(dir: &Path) -> Option<String> {
+    let folder = dir.file_name()?.to_str()?.to_owned();
+    let info = ModManager::base_only(".").load_mod(dir.parent()?, folder, true);
+    info.pack?.name.filter(|n| !n.trim().is_empty())
+}
+
+/// Apaga o mod `folder` de `<base>/` (a pasta `mods/`) e o overlay dele. Nada fora de `base` é tocado: o nome tem de ser o de uma
+/// subpasta direta, conferido também no caminho real; se ela for um link, só o link sai. As pastas somem na hora (um `rename` para
+/// `mods/.staging/`) e o disco é liberado numa thread. Antes, o overlay vai para `overlays/` ([`crate::overlay_store`]); se a cópia
+/// falhar, nada é apagado.
+pub fn remove_mod(base: &Path, folder: &str) -> std::io::Result<std::thread::JoinHandle<()>> {
+    use std::io::{Error, ErrorKind};
+    let refuse = |why: &str| Error::new(ErrorKind::InvalidInput, format!("`{folder}`: {why}"));
+    let plain = matches!(Path::new(folder).components().collect::<Vec<_>>()[..], [Component::Normal(n)] if n == folder);
+    if !plain || folder.starts_with('.') || folder.contains(['/', '\\']) || GLOBAL_CONTENT_DIRS.iter().any(|d| d.eq_ignore_ascii_case(folder)) {
+        return Err(refuse("não é a pasta de um mod"));
+    }
+    let real = base.canonicalize()?;
+    // A pasta real de `<dir>/<folder>` está mesmo em `real`? `None` = não existe; `Some(true)` = é um link.
+    let inside = |dir: &Path| -> std::io::Result<Option<bool>> {
+        let Ok(meta) = std::fs::symlink_metadata(dir.join(folder)) else { return Ok(None) };
+        if meta.file_type().is_symlink() {
+            return Ok(Some(true));
+        }
+        let (parent, own) = (dir.canonicalize()?, dir.join(folder).canonicalize()?);
+        if !parent.starts_with(&real) || own.parent() != Some(&parent) || !meta.is_dir() {
+            return Err(refuse("fica fora da pasta de mods"));
+        }
+        Ok(Some(false))
+    };
+    let overlay = base.join(OVERLAY);
+    let mut targets = Vec::new();
+    for dir in [base, overlay.as_path()] {
+        match inside(dir)? {
+            Some(link) => targets.push((dir.join(folder), link)),
+            None if dir == base => return Err(Error::new(ErrorKind::NotFound, format!("`{folder}` não existe"))),
+            None => {}
+        }
+    }
+    let game = base.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    if let Some(s) = crate::overlay_store::snapshot(game, &overlay.join(folder), &crate::mod_identity::Identity::of_dir(&base.join(folder)))? {
+        eprintln!("[overlay] `{folder}`: {} arquivo(s) guardados em {}", s.manifest.files.len(), s.dir.display());
+    }
+    let staging = base.join(crate::mod_download::install::STAGING);
+    std::fs::create_dir_all(&staging)?;
+    if staging.canonicalize()?.parent() != Some(&real) {
+        return Err(refuse("a pasta temporária fica fora da pasta de mods"));
+    }
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let mut trash = Vec::new();
+    for (path, link) in targets {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let to = staging.join(format!("apagar-{}-{n}", std::process::id()));
+        std::fs::rename(&path, &to)?;
+        trash.push((to, link));
+    }
+    assets::clear_listing_cache();
+    std::thread::Builder::new().name("moonlua-apagar".into()).spawn(move || {
+        for (path, link) in trash {
+            let gone = if link { std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir(&path)) } else { std::fs::remove_dir_all(&path) };
+            if let Err(e) = gone {
+                eprintln!("[mods] WARN: sobrou {} ({e}); some na próxima instalação", path.display());
+            }
+        }
+        // Só saem se estiverem vazias.
+        let _ = std::fs::remove_dir(&staging);
+        let _ = std::fs::remove_dir(&overlay);
+    })
+}
+
+/// Onde procurar os arquivos do mod em `root`, ligado ou não no jogo: o overlay, a raiz dele e as pastas de biblioteca.
+pub fn roots_of(root: &Path) -> Vec<PathBuf> {
+    let root = &content_root(root);
+    let bases = overlay_of(root).into_iter().chain([root.to_path_buf()]);
+    bases.flat_map(|b| MOD_LIBRARIES.map(|l| b.join(l)).into_iter().fold(vec![b], |mut all, l| { all.push(l); all })).filter(|p| p.is_dir()).collect()
+}
+
+/// Arquivo `rel` do mod em `root`: o do overlay primeiro.
+pub fn data_file(root: &Path, rel: &str) -> Option<PathBuf> {
+    let over = overlay_of(root).and_then(|o| assets::find_case_insensitive(&o, rel));
+    over.or_else(|| assets::find_case_insensitive(&content_root(root), rel)).filter(|p| p.is_file())
+}
+
+/// Um arquivo que é da engine, e não do autor do mod.
+fn is_engine_file(rel: &Path) -> bool {
+    let name = rel.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    name == "encounters.json" || name.ends_with(".encounters.json") || name == crate::note_kinds::FILE || name == crate::event_hooks::FILE || name == crate::song_cast::FILE || name == "modifiers.json" || name == crate::video::FILE || name == crate::hud_theme::FILE || name == crate::gimmicks::FILE || name == crate::mod_hub::data::FILE
+}
+
+/// Antes de trocar `old` por `new`: copia para o overlay os arquivos da engine que só existem na versão antiga. O que já está no
+/// overlay fica. Devolve quantos copiou.
+pub fn save_overlay(old: &Path, new: &Path) -> std::io::Result<usize> {
+    fn walk(dir: &Path, rel: &Path, out: &mut Vec<PathBuf>) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let (p, rel) = (e.path(), rel.join(e.file_name()));
+            match e.file_type() {
+                Ok(t) if t.is_dir() => walk(&p, &rel, out),
+                Ok(t) if t.is_file() && is_engine_file(&rel) => out.push(rel),
+                _ => {}
+            }
+        }
+    }
+    let Some(over) = overlay_of(old) else { return Ok(0) };
+    let mut found = Vec::new();
+    walk(&old.join("data"), Path::new("data"), &mut found);
+    let mut n = 0;
+    for rel in found.into_iter().filter(|r| !new.join(r).exists() && !over.join(r).exists()) {
+        let to = over.join(&rel);
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(old.join(&rel), to)?;
+        n += 1;
+    }
+    Ok(n)
+}
 
 /// Extensões de script, na ordem de execução para o mesmo nome (Lua antes de HScript, como na Psych).
 const SCRIPT_EXTS: [&str; 4] = ["lua", "hx", "hxc", "hscript"];
@@ -195,6 +346,7 @@ impl SongMeta {
 pub struct ModInfo {
     /// Nome da pasta (`mods/<folder>`); `""` para a própria `mods/` global.
     pub folder: String,
+    /// Raiz do conteúdo ([`content_root`]): quase sempre `mods/<folder>`, às vezes uma pasta dentro dela.
     pub path: PathBuf,
     pub enabled: bool,
     /// `pack.json` do mod, se existir e for válido.
@@ -229,9 +381,13 @@ impl ModInfo {
         CONTENT_DIRS.iter().copied().filter(|d| self.path.join(d).is_dir()).collect()
     }
 
-    /// Raiz do mod + `preload/` e `shared/` dele (só as que existem).
+    /// Overlay da engine, raiz do mod e as bibliotecas dela (`preload/`, `shared/`, `assets/shared/`...), só as que existem.
     fn roots(&self) -> impl Iterator<Item = PathBuf> + '_ {
-        std::iter::once(self.path.clone()).chain(MOD_LIBRARIES.iter().map(|l| self.path.join(l)).filter(|p| p.is_dir()))
+        let over = overlay_of(&self.path).filter(|p| !self.global && p.is_dir());
+        // Um jogo inteiro extraído à mão: os pacotes do `mods/` dele por cima, as bibliotecas de semana por baixo.
+        let (above, below) = if self.global { Default::default() } else { crate::mod_download::import::extra_layers(&self.path) };
+        let own = std::iter::once(self.path.clone()).chain(MOD_LIBRARIES.iter().map(|l| self.path.join(l)).filter(|p| p.is_dir()));
+        over.into_iter().chain(above).chain(own).chain(below)
     }
 }
 
@@ -515,7 +671,7 @@ impl ModManager {
                 return None;
             }
         };
-        match serde_json::from_str::<serde_json::Value>(strip_bom(&text)) {
+        match crate::json::read::<serde_json::Value>(&text, &path.display()) {
             Ok(v) if v.is_object() => Some(SongMeta::from_value(&v)),
             Ok(_) | Err(_) => {
                 eprintln!("[mods] {} inválido; ignorado", path.display());
@@ -578,7 +734,7 @@ impl ModManager {
         }
         let pack = mods_dir.join(PACK_JSON);
         let Some(text) = self.read_meta(&pack) else { return Vec::new() };
-        match serde_json::from_str::<serde_json::Value>(strip_bom(&text)) {
+        match crate::json::read::<serde_json::Value>(&text, &pack.display()) {
             Ok(v) => parse_global_pack(&v),
             Err(e) => {
                 self.warn(format!("[mods] {} inválido ({e}); ignorado", pack.display()));
@@ -614,9 +770,9 @@ impl ModManager {
     }
 
     fn load_mod(&mut self, mods_dir: &Path, folder: String, enabled: bool) -> ModInfo {
-        let path = mods_dir.join(&folder);
+        let path = content_root(&mods_dir.join(&folder));
         let pack_path = path.join(PACK_JSON);
-        let pack = self.read_meta(&pack_path).and_then(|text| match serde_json::from_str::<serde_json::Value>(strip_bom(&text)) {
+        let pack = self.read_meta(&pack_path).and_then(|text| match crate::json::read::<serde_json::Value>(&text, &pack_path.display()) {
             Ok(v) if v.is_object() => Some(ModPack::from_value(&v)),
             Ok(_) => {
                 self.warn(format!("[mods] {}: esperado um objeto JSON; ignorado", pack_path.display()));
@@ -635,7 +791,7 @@ impl ModManager {
     fn read_polymod_meta(&mut self, mod_dir: &Path) -> Option<ModPack> {
         let path = mod_dir.join(POLYMOD_META);
         let text = self.read_meta(&path)?;
-        match serde_json::from_str::<serde_json::Value>(strip_bom(&text)) {
+        match crate::json::read::<serde_json::Value>(&text, &path.display()) {
             Ok(v) if v.is_object() => {
                 let text = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
                 Some(ModPack { name: text("title"), description: text("description"), ..ModPack::default() })
@@ -651,7 +807,7 @@ impl ModManager {
     fn read_codename_meta(&mut self, mod_dir: &Path) -> Option<ModPack> {
         let path = mod_dir.join(CODENAME_META);
         let text = self.read_meta(&path)?;
-        match serde_json::from_str::<serde_json::Value>(strip_bom(&text)) {
+        match crate::json::read::<serde_json::Value>(&text, &path.display()) {
             Ok(v) if v.is_object() => {
                 let text = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
                 let mut pack = ModPack::from_value(&v);
@@ -947,6 +1103,34 @@ mod tests {
         let mut plain = ModManager::discover(&t.0);
         plain.apply_prefs(&ModPrefs::default());
         assert_eq!(plain.all(), ModManager::discover(&t.0).all());
+    }
+
+    #[test]
+    fn removing_a_mod_takes_its_overlay_and_nothing_else() {
+        let t = Tmp::new("apagar");
+        for f in ["mods/A/images/a.png", "mods/.overlay/A/data/x.json", "mods/.overlay/B/data/x.json", "mods/B/images/b.png", "mods/images/g.png", "assets/x.json", "fora/x.json"] {
+            t.file(f, "{}");
+        }
+        let mods = t.0.join("mods");
+        for bad in ["", ".", "..", "../fora", "../assets", "A/../../fora", "/etc", ".overlay", "images", "A/images", "A/", "..\\fora", "nao-existe"] {
+            assert!(remove_mod(&mods, bad).is_err(), "{bad}");
+        }
+        remove_mod(&mods, "A").expect("apaga").join().expect("thread");
+        let left = |p: &str| t.0.join(p).exists();
+        assert!(!left("mods/A") && !left("mods/.overlay/A") && !left("mods/.staging"));
+        assert!(["mods/.overlay/B/data/x.json", "mods/B/images/b.png", "mods/images/g.png", "assets/x.json", "fora/x.json"].iter().all(|p| left(p)));
+        #[cfg(unix)]
+        {
+            // Um link em `mods/`: sai o link, fica o que ele aponta. Um overlay que é link para fora não é seguido.
+            std::os::unix::fs::symlink(t.0.join("fora"), mods.join("L")).expect("link");
+            remove_mod(&mods, "L").expect("apaga").join().expect("thread");
+            assert!(!left("mods/L") && left("fora/x.json"));
+            std::fs::create_dir_all(t.0.join("fora/B")).expect("pasta");
+            std::fs::remove_dir_all(mods.join(".overlay")).expect("limpa");
+            std::os::unix::fs::symlink(t.0.join("fora"), mods.join(".overlay")).expect("link");
+            assert!(remove_mod(&mods, "B").is_err());
+            assert!(left("mods/B/images/b.png") && left("fora/B"), "recusado inteiro");
+        }
     }
 
     #[test]

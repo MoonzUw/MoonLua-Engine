@@ -202,7 +202,7 @@ fn read_json<T: DeserializeOwned>(kind: &str, id: &str) -> Option<T> {
     let path = safe_name(id).then(|| assets::find_asset(&format!("data/dialogue/{kind}/{id}.json"))).flatten()?;
     let small = std::fs::metadata(&path).ok()?.len() <= MAX_JSON;
     let text = small.then(|| std::fs::read_to_string(&path).ok()).flatten()?;
-    serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| eprintln!("[dialogo] {}: {e}", path.display())).ok()
+    crate::json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| eprintln!("[dialogo] {}: {e}", path.display())).ok()
 }
 
 /// Um arquivo dos assets, também dentro das bibliotecas das semanas (`week6/images/...`), onde o jogo guarda os do Senpai.
@@ -722,6 +722,16 @@ impl DialogueScreen {
 
     pub fn is_playing(&self) -> bool {
         self.cue.is_some()
+    }
+
+    /// As imagens abriram? (Uma conversa que falta acaba sem nunca abrir.)
+    pub fn is_open(&self) -> bool {
+        self.talk.is_some()
+    }
+
+    /// Larga a conversa no meio. As texturas saem no próximo [`release`](Self::release).
+    pub fn cancel(&mut self) {
+        self.cue = None;
     }
 
     /// Uma vez por frame, fora do desenho: abre as imagens da conversa marcada. Sem ela, a tela acaba.

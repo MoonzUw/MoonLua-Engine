@@ -470,11 +470,11 @@ impl AnimateAtlas {
     /// Monta a partir dos textos de `Animation.json` e dos `spritemapN.json`.
     pub fn parse(animation: &str, spritemaps: &[&str]) -> Result<Self, AnimateError> {
         let raw: RawAnimation =
-            serde_json::from_str(strip_bom(animation)).map_err(|e| AnimateError::Json("Animation.json".into(), e))?;
+            crate::json::from_str(strip_bom(animation)).map_err(|e| AnimateError::Json("Animation.json".into(), e))?;
         let mut sprites = HashMap::new();
         for (texture, text) in spritemaps.iter().enumerate() {
             let map: RawSpritemap =
-                serde_json::from_str(strip_bom(text)).map_err(|e| AnimateError::Json(format!("spritemap{}", texture + 1), e))?;
+                crate::json::from_str(strip_bom(text)).map_err(|e| AnimateError::Json(format!("spritemap{}", texture + 1), e))?;
             for RawSpriteWrap { sprite: r } in map.atlas.sprites {
                 sprites.insert(r.name, SpriteRect { texture, x: r.x, y: r.y, w: r.w, h: r.h, rotated: r.rotated });
             }
@@ -522,7 +522,7 @@ impl AnimateAtlas {
                 break;
             }
             let text = read(&p)?;
-            let image = serde_json::from_str::<RawSpritemap>(strip_bom(&text))
+            let image = crate::json::from_str::<RawSpritemap>(strip_bom(&text))
                 .ok()
                 .and_then(|m| m.meta)
                 .and_then(|m| m.image)
@@ -547,7 +547,8 @@ impl AnimateAtlas {
             return Some(AnimSource::Main { start: *start, len: *len });
         }
         let symbol = self.symbols.get(prefix).map(|t| AnimSource::Symbol { name: prefix.into(), len: t.length });
-        symbol.or_else(|| (self.root.as_deref() == Some(prefix)).then(|| self.main_source()))
+        // Como no Sparrow, o começo do nome basta para a linha principal (`Texture` para `TextureAtlas`).
+        symbol.or_else(|| self.root.as_deref().is_some_and(|r| !prefix.is_empty() && r.starts_with(prefix)).then(|| self.main_source()))
     }
 
     /// Achata o quadro `frame` de uma linha do tempo em pedaços com matriz.

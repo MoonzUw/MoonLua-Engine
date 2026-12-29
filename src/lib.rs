@@ -37,6 +37,7 @@
 //! - [`spectrum`]: espectro leve do `Inst` (FFT própria) ou da batida; [`visualizer`]: barras de áudio presas ao apoio de um
 //!   personagem ([`support`]).
 //! - [`scene`]: stage + BF + GF + oponente ligados aos eventos do gameplay.
+//! - [`mechanics`]: esquiva e ataque que o script de um mod pede; [`event_hooks`]: os que o `data/eventhooks.json` dele descreve.
 //! - [`play`]: o gameplay de uma música ([`play::PlayState`]): `step(dt, input, out)` com o [`play::KeyFrame`]
 //!   do frame e `render` (mundo + HUD) numa única lista do contrato `gfx`.
 //! - [`select_adapter`]: liga o crate `moonz_select` (Character Select + Freeplay
@@ -55,32 +56,54 @@ pub mod alphabet;
 pub mod animate;
 pub mod assets;
 pub mod audio;
+pub mod cast_plan;
 pub mod character;
 pub mod button_text;
 pub mod cans;
 pub mod chart;
+pub mod codename_xml;
+pub mod compat;
+pub mod drift;
 pub mod color_adjust;
 pub mod dialogue;
 pub mod fight;
 pub mod frame_log;
+pub mod encounter;
+pub mod event_hooks;
+pub mod game_over;
 pub mod gfx;
+pub mod gimmicks;
 pub mod host_flow;
+pub mod hud_look;
+pub mod hud_theme;
+pub mod screen_fx;
+pub mod rings;
 pub mod healthicon;
 mod hx_read;
+pub mod debug_overlay;
+pub mod json;
 pub mod lua_runtime;
 pub mod menu;
 pub mod merge;
+pub mod mechanics;
 pub mod medals_menu;
+pub mod i18n;
+pub mod modchart;
 pub mod mod_download;
 pub mod mod_engine;
+pub mod mod_hub;
+pub mod mod_identity;
 pub mod mod_thumb;
+pub mod modifiers;
 pub mod mods;
 pub mod mods_browser;
 pub mod mods_menu;
 pub mod note_anims;
+pub mod note_kinds;
 pub mod newgrounds;
 pub mod noteskin;
 pub mod online;
+pub mod overlay_store;
 pub mod online_menu;
 pub mod options;
 pub mod play;
@@ -92,9 +115,14 @@ pub mod rhythm;
 pub mod rival_hud;
 pub mod scene;
 pub mod script_entry;
+pub mod script_keys;
 pub mod select_adapter;
+pub mod save;
+pub mod session;
 pub mod settings;
+pub mod storage;
 pub mod song;
+pub mod song_cast;
 pub mod song_fx;
 pub mod sparrow;
 pub mod stage;
@@ -104,7 +132,9 @@ pub mod story;
 pub mod spectrum;
 pub mod stage_look;
 pub mod stage_motion;
+pub mod stage_setup;
 pub mod support;
+pub mod temp_clean;
 pub mod video;
 pub mod visualizer;
 pub mod window_mode;

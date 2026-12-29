@@ -24,6 +24,8 @@
 //! - Sons: `sounds/{scrollMenu,confirmMenu,cancelMenu}.ogg`, `music/freakyMenu.ogg`
 //!   ou `music/freakyMenu/freakyMenu.ogg` (BPM lido do `-metadata.json`)
 
+use crate::i18n::t;
+use crate::settings::tr;
 use crate::alphabet::Alphabet;
 use crate::animate::{Affine, AnimateSprite, AnimateSprite2D};
 use crate::assets;
@@ -34,6 +36,8 @@ use crate::online::Online;
 use crate::render::{VIRTUAL_H, VIRTUAL_W};
 use crate::song::{order_by_weeks, Difficulty, SongEntry, Week};
 use crate::sparrow::{load_tex, try_load_sparrow_2d, Sprite2D};
+use crate::stage::{Stage, StageCamera};
+use crate::stage_setup::{Cue, StageSetup, TitleScreen, Track};
 use macroquad::prelude::*;
 use moonz_select::state::input::{Action, InputFrame};
 use std::path::PathBuf;
@@ -136,6 +140,8 @@ pub struct MenuInput {
     pub refresh: bool,
     /// Tab: abre o downloader no menu de mods e a busca dentro dele.
     pub tab: bool,
+    /// Delete: apagar o mod escolhido.
+    pub remove: bool,
     pub pointer: Pointer,
     pub text: TextInput,
 }
@@ -153,6 +159,7 @@ impl MenuInput {
             back: f.pressed(Action::Back),
             refresh: false,
             tab: f.pressed(Action::CharSelect),
+            remove: f.pressed(Action::Remove),
             pointer: Pointer::new(f.touch.x, f.touch.y, f.touch.just_pressed, f.wheel),
             text: TextInput::default(),
         }
@@ -181,6 +188,7 @@ impl MenuInput {
             back: any(&[KeyCode::Escape, KeyCode::Backspace]),
             refresh: any(&[KeyCode::F5]),
             tab: any(&[KeyCode::Tab]),
+            remove: any(&[KeyCode::Delete]),
             pointer: Pointer::new(mx * sx, my * sy, is_mouse_button_pressed(MouseButton::Left), -mouse_wheel().1),
             text: TextInput {
                 typed,
@@ -305,7 +313,7 @@ impl MenuAudioFiles {
     fn load(&self) -> (MenuAudio, BeatClock) {
         let audio = MenuAudio::load(self.sfx.clone(), self.music.clone());
         for w in audio.warnings() {
-            eprintln!("[menu audio] {w}");
+            eprintln!("[menu audio] WARN: {w}");
         }
         (audio, BeatClock::new(assets::music_bpm("freakyMenu").unwrap_or(MENU_BPM)))
     }
@@ -525,6 +533,7 @@ fn align_of(a: f32) -> Align {
 
 /// Texto com contorno preto no contrato (mesma sombra e contorno de [`draw_text_outlined`]); `y` = base.
 pub fn text_outlined(out: &mut RenderList, text: &str, x: f32, y: f32, size: f32, color: Color, align: f32) {
+    let text = t(text);
     let a = align_of(align);
     let outline = c32(Color::new(0.0, 0.0, 0.0, color.a));
     let o = (size / 16.0).max(2.0);
@@ -695,7 +704,7 @@ pub struct TitleState {
     /// "Press Enter" do FNF v0.8 (atlas do Animate, rótulos `Idle`/`Confirm`) no macroquad
     /// ([`LoadCaps::legacy_mq`], marcador [`legacy::TITLE_ENTER_ATLAS`]).
     enter_atlas: Option<AnimateSprite>,
-    /// O mesmo atlas no contrato (wgpu, [`LoadCaps::CONTRACT`]). Sem ele cai no texto "Press ENTER to Begin".
+    /// O mesmo atlas no contrato (wgpu, [`LoadCaps::CONTRACT`]). Sem ele cai no texto "Aperte ENTER para começar".
     enter_atlas2d: Option<AnimateSprite2D>,
     /// A intro (textos no beat) só roda na primeira vez, como no FNF.
     pub intro_done: bool,
@@ -705,6 +714,50 @@ pub struct TitleState {
     leaving: Option<f32>,
     flash: f32,
     time: f32,
+    /// Tela de título do mod, no lugar da comum depois da abertura.
+    custom: Option<ModTitle>,
+    /// Vídeo de abertura do mod que ainda não passou, e ele tocando.
+    opening: Option<PathBuf>,
+    video: crate::video::VideoScreen,
+}
+
+/// [`crate::stage_setup::TitleScreen`] com a arte carregada.
+struct ModTitle {
+    stage: Stage,
+    cues: Vec<Cue>,
+    track: Track,
+    /// Segundos desde que ela aparece.
+    t: f64,
+}
+
+impl ModTitle {
+    /// `None` = não há uma, ou falta uma imagem dela: a tela comum.
+    fn load(store: &mut dyn TextureStore) -> Option<Self> {
+        let TitleScreen { props, cues } = crate::stage_setup::title_of_mods()?;
+        let mut stage = Stage::of_props(store, "title", StageSetup { zoom: 1.0, props, ..Default::default() });
+        if stage.misses_images() {
+            eprintln!("[menu] tela de título do mod sem todas as imagens: vale a comum");
+            stage.release(store);
+            return None;
+        }
+        Some(Self::of(stage, cues))
+    }
+
+    fn of(stage: Stage, cues: Vec<Cue>) -> Self {
+        Self { stage, cues, track: Track::default(), t: 0.0 }
+    }
+
+    fn update(&mut self, dt: f32) {
+        self.t += f64::from(dt);
+        let now = self.t * 1000.0;
+        self.track.follow(&self.cues, now, &mut self.stage);
+        self.stage.set_song_ms(now);
+        self.stage.update(dt);
+    }
+
+    fn render(&self, out: &mut RenderList) {
+        self.stage.render_screen_layers(out, &StageCamera::new(1.0, 1.0));
+    }
 }
 
 impl TitleState {
@@ -721,6 +774,9 @@ impl TitleState {
             leaving: None,
             flash: 0.0,
             time: 0.0,
+            custom: None,
+            opening: None,
+            video: Default::default(),
         }
     }
 
@@ -733,6 +789,8 @@ impl TitleState {
     pub fn load_with(store: &mut dyn TextureStore, caps: LoadCaps) -> Self {
         let mut s = Self::empty();
         s.intro_pair = pick_intro_text();
+        s.custom = ModTitle::load(store);
+        s.opening = crate::video::opening().filter(|p| !crate::settings::opening_seen(p));
         s.logo = load_sprite(store, "logoBumpin").and_then(|mut sp| {
             sp.add_first_prefix("bump", &["logo bumpin", "logoBumpin", "logo"], 24.0, false).then(|| {
                 sp.play("bump", true);
@@ -789,10 +847,27 @@ impl TitleState {
         if let Some(e) = self.enter_atlas2d.as_mut() {
             e.play("idle", true);
         }
+        if let Some(p) = self.opening.take()
+            && self.video.start(&p)
+        {
+            // Como no mod: uma vez por instalação, mesmo que alguém o pule.
+            crate::settings::mark_opening(&p);
+            ctx.audio.pause_music();
+            return;
+        }
+        self.start_intro(ctx);
+    }
+
+    fn start_intro(&mut self, ctx: &mut MenuContext) {
         ctx.audio.start_music();
         if !self.intro_done && self.intro_start_beat.is_none() {
             self.intro_start_beat = Some(ctx.beat_number());
         }
+    }
+
+    /// Leva o quadro do vídeo de abertura para a textura, ou a devolve quando ele acaba. Uma vez por frame, antes do desenho.
+    pub fn sync_video(&mut self, store: &mut dyn TextureStore) {
+        self.video.sync(store);
     }
 
     /// Beat relativo ao começo da intro.
@@ -811,9 +886,18 @@ impl TitleState {
         if let Some(logo) = self.logo.as_mut() {
             logo.play("bump", true);
         }
+        if let Some(c) = self.custom.as_mut() {
+            c.stage.on_step(0);
+        }
     }
 
     pub fn update(&mut self, input: &MenuInput, dt: f32, ctx: &mut MenuContext, beat_hit: bool) -> Transition {
+        if self.video.is_playing() {
+            if !self.video.update(dt, input.accept || input.back, |d| ctx.audio.play_clip(d)) {
+                self.start_intro(ctx);
+            }
+            return Transition::Stay;
+        }
         self.time += dt;
         self.flash = (self.flash - dt).max(0.0);
         if beat_hit {
@@ -827,6 +911,10 @@ impl TitleState {
         }
         if let Some(e) = self.enter_atlas2d.as_mut() {
             e.update(dt);
+        }
+
+        if let Some(c) = self.custom.as_mut().filter(|_| self.intro_done) {
+            c.update(dt);
         }
 
         if !self.intro_done {
@@ -867,7 +955,8 @@ impl TitleState {
     }
 
     /// Desenha agora no macroquad (build padrão).
-    pub fn draw(&self, ctx: &MenuContext) {
+    pub fn draw(&mut self, ctx: &MenuContext) {
+        crate::gfx::mq::with_global(|p| self.sync_video(p));
         crate::gfx::mq::draw_now(|out, m| self.render(ctx, out, m), |slot, args| self.draw_legacy(ctx, slot, args));
     }
 
@@ -885,6 +974,9 @@ impl TitleState {
     /// Monta o frame no contrato.
     pub fn render(&self, ctx: &MenuContext, out: &mut RenderList, m: &dyn TextMetrics) {
         out.clear(0x0000_00FF);
+        if self.video.is_playing() {
+            return self.video.render(out);
+        }
 
         if !self.intro_done {
             if let Some(lines) = intro_lines(self.intro_beat(ctx), &self.intro_pair) {
@@ -894,6 +986,11 @@ impl TitleState {
                 }
             }
             return;
+        }
+
+        if let Some(c) = &self.custom {
+            c.render(out);
+            return self.render_flash(ctx, out);
         }
 
         let pulse = ctx.pulse();
@@ -917,10 +1014,14 @@ impl TitleState {
                     0.55 + 0.45 * (self.time * 3.0).sin().abs()
                 };
                 let color = if pressed { WHITE } else { Color::from_rgba(51, 255, 255, 255) };
-                text_outlined(out, "Press ENTER to Begin", VIRTUAL_W * 0.33, VIRTUAL_H * 0.92, 56.0, with_alpha(color, blink), 0.5);
+                text_outlined(out, "Aperte ENTER para começar", VIRTUAL_W * 0.33, VIRTUAL_H * 0.92, 56.0, with_alpha(color, blink), 0.5);
             }
         }
 
+        self.render_flash(ctx, out);
+    }
+
+    fn render_flash(&self, ctx: &MenuContext, out: &mut RenderList) {
         if self.flash > 0.0 && ctx.flashing_lights {
             out.rect(0.0, 0.0, VIRTUAL_W, VIRTUAL_H, c32(Color::new(1.0, 1.0, 1.0, self.flash)));
         }
@@ -1219,7 +1320,7 @@ impl MainMenuState {
                 let color = Color::from_hex(link.color() >> 8);
                 out.circle([cx + ONLINE_BADGE_X, y], 9.0, c32(Color::new(0.0, 0.0, 0.0, alpha)));
                 out.circle([cx + ONLINE_BADGE_X, y], 6.0, c32(with_alpha(color, alpha)));
-                let badge = ctx.online.badge();
+                let badge = t(ctx.online.badge());
                 let size = crate::mods_menu::fit(m, badge, 22.0, 200.0);
                 text_outlined(out, badge, cx + ONLINE_BADGE_X + 16.0, y + 7.0, size, with_alpha(color, alpha), 0.0);
             }
@@ -1387,8 +1488,8 @@ impl FreeplayState {
         ctx.render_gf(out, vec2(880.0, 300.0), 0.58);
 
         if self.songs.is_empty() {
-            ctx.alphabet.draw(out, m, "SEM MUSICAS", VIRTUAL_W * 0.4, VIRTUAL_H / 2.0 - 70.0, 70.0, WHITE, 0.5);
-            text_outlined(out, &format!("Crie pastas em {}/ e aperte F5", self.songs_dir.display()),
+            ctx.alphabet.draw(out, m, t("SEM MUSICAS"), VIRTUAL_W * 0.4, VIRTUAL_H / 2.0 - 70.0, 70.0, WHITE, 0.5);
+            text_outlined(out, &format!("{} {}/ {}", tr("Crie pastas em", "Create folders in"), self.songs_dir.display(), tr("e aperte F5", "and press F5")),
                 VIRTUAL_W * 0.4, VIRTUAL_H / 2.0 + 40.0, 30.0, WHITE, 0.5);
         }
 
@@ -1636,5 +1737,40 @@ mod tests {
 
         let mut empty = FreeplayState::new(PathBuf::from("nao/existe"));
         assert_eq!(empty.update(&press(|i| i.accept = true), 0.016, &mut c), Transition::Stay);
+    }
+
+    /// Um mod pode ter a própria tela de título; sem ela, a comum continua a mesma.
+    #[test]
+    fn a_mod_title_takes_the_place_of_the_common_one_after_the_intro() {
+        use crate::gfx::RenderCmd;
+        struct M;
+        impl TextMetrics for M {
+            fn measure(&self, _: FontId, size: f32, s: &str) -> f32 {
+                s.len() as f32 * size * 0.5
+            }
+        }
+        let TitleScreen { props, cues } = crate::stage_setup::tests::mod_title();
+        let stage = Stage::of_setup(StageSetup { zoom: 1.0, props, ..Default::default() }, 6);
+        let mut c = ctx();
+        let mut t = TitleState::empty();
+        let sprites = |t: &TitleState, c: &MenuContext| {
+            let mut out = RenderList::default();
+            out.begin(crate::gfx::LOGICAL_HD);
+            t.render(c, &mut out, &M);
+            out.cmds().iter().filter(|c| matches!(c, RenderCmd::Quad { tex, .. } if tex.0 == 9)).count()
+        };
+        t.intro_done = true;
+        assert_eq!(sprites(&t, &c), 0);
+        t.custom = Some(ModTitle::of(stage, cues));
+        t.intro_done = false;
+        t.intro_start_beat = Some(c.beat_number());
+        assert_eq!(sprites(&t, &c), 0, "a abertura é a mesma");
+        t.intro_done = true;
+        for i in 0..60 {
+            assert_eq!(t.update(&MenuInput::default(), 1.0 / 60.0, &mut c, i % 30 == 0), Transition::Stay);
+        }
+        assert_eq!(sprites(&t, &c), 1, "o logotipo (a arte de teste só tem folhas animadas)");
+        assert_eq!(t.update(&press(|i| i.accept = true), 0.016, &mut c, false), Transition::Stay);
+        assert_eq!(t.update(&MenuInput::default(), 10.0, &mut c, false), Transition::MainMenu);
     }
 }

@@ -130,6 +130,12 @@ impl Conductor {
         c.step + (time_ms - c.time_ms) / step_crochet(c.bpm)
     }
 
+    /// Tempo em que `step` começa: o inverso de [`step_at`](Self::step_at).
+    pub fn ms_at_step(&self, step: f64) -> f64 {
+        let c = self.changes.iter().rev().find(|c| step >= c.step).unwrap_or(&self.changes[0]);
+        c.time_ms + (step - c.step) * step_crochet(c.bpm)
+    }
+
     pub fn beat_at(&self, time_ms: f64) -> f64 {
         self.step_at(time_ms) / 4.0
     }
@@ -162,6 +168,7 @@ pub struct Stats {
     /// 0.0 ..= 2.0 (1.0 = meio da barra), igual ao FNF.
     pub health: f64,
     accuracy_sum: f64,
+    pub handicap: Handicap,
 }
 
 impl Default for Stats {
@@ -177,6 +184,7 @@ impl Default for Stats {
             shits: 0,
             health: 1.0,
             accuracy_sum: 0.0,
+            handicap: Handicap::default(),
         }
     }
 }
@@ -206,7 +214,7 @@ impl Stats {
         self.score += MISS_SCORE;
         self.combo = 0;
         self.misses += 1;
-        self.add_health(-MISS_HEALTH);
+        self.add_health(if self.handicap.sudden_death { -MAX_HEALTH } else { -MISS_HEALTH });
     }
 
     /// Sustain sendo segurado: pequeno ganho por frame, como o FNF.
@@ -214,8 +222,24 @@ impl Stats {
         self.add_health(HIT_HEALTH * dt_ms / 100.0);
     }
 
-    fn add_health(&mut self, delta: f64) {
-        self.health = (self.health + delta).clamp(0.0, MAX_HEALTH);
+    /// Soma na vida, com os multiplicadores do jogador. Vale também para o que as mecânicas e os scripts fazem com ela.
+    pub fn add_health(&mut self, delta: f64) {
+        if !delta.is_finite() {
+            return;
+        }
+        let times = if delta < 0.0 { self.handicap.loss } else { self.handicap.gain };
+        // A morte súbita não depende de quanto cada erro custa.
+        let times = if self.handicap.sudden_death && delta <= -MAX_HEALTH { 1.0 } else { times };
+        self.health = (self.health + delta * times).clamp(self.floor(), MAX_HEALTH);
+    }
+
+    /// O que zera a vida de uma vez.
+    pub fn kill(&mut self) {
+        self.health = self.floor();
+    }
+
+    fn floor(&self) -> f64 {
+        if self.handicap.no_fail { NO_FAIL_HEALTH } else { 0.0 }
     }
 
     pub fn total_judged(&self) -> u32 {
@@ -226,6 +250,12 @@ impl Stats {
     pub fn accuracy(&self) -> f64 {
         let n = self.total_judged();
         if n == 0 { 100.0 } else { self.accuracy_sum / n as f64 * 100.0 }
+    }
+
+    /// A precisão pela conta da Codename Engine, 0 a 1. `None` = nada foi julgado ainda.
+    pub fn codename_accuracy(&self) -> Option<f64> {
+        let worth = f64::from(self.sicks) + 0.75 * f64::from(self.goods) + 0.45 * f64::from(self.bads) + 0.25 * f64::from(self.shits);
+        Some(worth / f64::from(self.total_judged())).filter(|a| a.is_finite())
     }
 
     pub fn is_dead(&self) -> bool {
@@ -240,17 +270,49 @@ impl Stats {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoteState {
     Pending,
+    /// Armadilha que o jogador deixou passar: segue o caminho dela, sem custo.
+    Passed,
     /// Acertada; se for sustain, está sendo segurada.
     Holding,
     Done,
     Missed,
 }
 
+/// O que um tipo de nota tem de diferente ([`crate::note_kinds`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NoteTraits {
+    /// Armadilha: não deve ser tocada, e o oponente não a toca.
+    pub avoid: bool,
+    /// Tocar a armadilha conta como erro.
+    pub touch_misses: bool,
+    /// Um brinde: tocar vale como sempre, deixar passar não custa nada.
+    pub optional: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct LiveNote {
     pub note: Note,
     pub state: NoteState,
+    pub traits: NoteTraits,
 }
+
+/// Regras que o jogador mudou ([`crate::modifiers::ModifierSet`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Handicap {
+    pub gain: f64,
+    pub loss: f64,
+    pub no_fail: bool,
+    pub sudden_death: bool,
+}
+
+impl Default for Handicap {
+    fn default() -> Self {
+        Self { gain: 1.0, loss: 1.0, no_fail: false, sudden_death: false }
+    }
+}
+
+/// Vida que sobra quando a partida não pode ser perdida.
+const NO_FAIL_HEALTH: f64 = 0.02;
 
 /// Algo que aconteceu no frame, para áudio, render e (futuro) personagens.
 #[derive(Debug, Clone, PartialEq)]
@@ -262,6 +324,8 @@ pub enum GameEvent {
     /// Tecla apertada sem nota (só sem ghost tapping).
     GhostMiss { direction: Direction },
     OpponentHit { direction: Direction },
+    /// O jogador tocou uma nota que devia deixar passar. Não pontua.
+    TrapHit { direction: Direction, diff_ms: f64 },
 }
 
 /// Estado do teclado num frame, por direção.
@@ -281,22 +345,54 @@ pub struct Gameplay {
     /// Tolerância para soltar o fim de um sustain sem penalidade.
     pub sustain_release_grace_ms: f64,
     last_time_ms: Option<f64>,
+    /// Quem toca sozinho: as notas do oponente e as do jogador. Um script do mod pode trocar no meio da música.
+    auto: [bool; 2],
+    /// De que lado é a nota de cada evento da última volta de [`update_into`](Self::update_into).
+    sides: Vec<Side>,
 }
 
+/// A CPU toca o lado do oponente; o jogador, o dele.
+pub const USUAL_HANDS: [bool; 2] = [true, false];
+
 impl Gameplay {
+    fn is_auto(auto: [bool; 2], side: Side) -> bool {
+        auto[usize::from(side == Side::Player)]
+    }
+
+    pub fn auto(&self) -> [bool; 2] {
+        self.auto
+    }
+
+    /// Muda quem toca cada lado. Um sustain segurado acaba ali: quem o pega depois não paga por ele.
+    pub fn take_sides(&mut self, auto: [bool; 2]) {
+        let old = std::mem::replace(&mut self.auto, auto);
+        if old != auto {
+            for n in self.notes.iter_mut().filter(|n| n.state == NoteState::Holding && Self::is_auto(old, n.note.side) != Self::is_auto(auto, n.note.side)) {
+                n.state = NoteState::Done;
+            }
+        }
+    }
+
+    /// O lado da nota do evento `i` da última volta.
+    pub fn side_of(&self, i: usize) -> Option<Side> {
+        self.sides.get(i).copied()
+    }
+
     pub fn new(chart: &Chart) -> Self {
         Self {
             notes: chart
                 .notes
                 .iter()
                 .cloned()
-                .map(|note| LiveNote { note, state: NoteState::Pending })
+                .map(|note| LiveNote { note, state: NoteState::Pending, traits: NoteTraits::default() })
                 .collect(),
             windows: JudgementWindows::default(),
             stats: Stats::default(),
             ghost_tapping: true,
             sustain_release_grace_ms: 100.0,
             last_time_ms: None,
+            auto: USUAL_HANDS,
+            sides: Vec::with_capacity(16),
         }
     }
 
@@ -311,17 +407,23 @@ impl Gameplay {
     /// reaproveitado entre frames, não aloca depois que ele cresceu.
     pub fn update_into(&mut self, time_ms: f64, input: &LaneInput, events: &mut Vec<GameEvent>) {
         events.clear();
+        self.sides.clear();
+        let (auto, sides) = (self.auto, &mut self.sides);
+        // Sem nota (tecla à toa), o erro é do lado de quem joga.
+        let own = if auto == [false, true] { Side::Opponent } else { Side::Player };
         let dt = self.last_time_ms.map_or(0.0, |t| (time_ms - t).max(0.0));
         self.last_time_ms = Some(time_ms);
         let max_window = self.windows.max_window();
 
-        // 1. Oponente: acerta sozinho no tempo exato.
-        for live in self.notes.iter_mut().filter(|n| n.note.side == Side::Opponent) {
+        // 1. CPU: acerta sozinha no tempo exato.
+        for live in self.notes.iter_mut().filter(|n| Self::is_auto(auto, n.note.side)) {
             match live.state {
+                NoteState::Pending if time_ms >= live.note.time_ms && live.traits.avoid => live.state = NoteState::Done,
                 NoteState::Pending if time_ms >= live.note.time_ms => {
                     live.state =
                         if live.note.is_sustain() { NoteState::Holding } else { NoteState::Done };
                     events.push(GameEvent::OpponentHit { direction: live.note.direction });
+                    sides.push(live.note.side);
                 }
                 NoteState::Holding if time_ms >= live.note.end_ms() => live.state = NoteState::Done,
                 _ => {}
@@ -337,14 +439,28 @@ impl Gameplay {
                 .notes
                 .iter_mut()
                 .filter(|n| {
-                    n.note.side == Side::Player
+                    !Self::is_auto(auto, n.note.side)
                         && n.note.direction == dir
                         && n.state == NoteState::Pending
                         && (n.note.time_ms - time_ms).abs() <= max_window
                 })
-                .min_by(|a, b| a.note.time_ms.total_cmp(&b.note.time_ms));
+                // Com uma nota comum ao alcance, o toque é dela.
+                .min_by(|a, b| a.traits.avoid.cmp(&b.traits.avoid).then(a.note.time_ms.total_cmp(&b.note.time_ms)));
 
             match candidate {
+                Some(live) if live.traits.avoid => {
+                    live.state = NoteState::Done;
+                    if live.traits.touch_misses {
+                        let health = self.stats.health;
+                        self.stats.register_miss();
+                        // Quanto ela custa é a regra dela que diz.
+                        if !self.stats.handicap.sudden_death {
+                            self.stats.health = health;
+                        }
+                    }
+                    events.push(GameEvent::TrapHit { direction: dir, diff_ms: live.note.time_ms - time_ms });
+                    sides.push(live.note.side);
+                }
                 Some(live) => {
                     let diff = live.note.time_ms - time_ms;
                     // `judge` nunca falha aqui porque filtramos por max_window.
@@ -353,10 +469,12 @@ impl Gameplay {
                     live.state =
                         if live.note.is_sustain() { NoteState::Holding } else { NoteState::Done };
                     events.push(GameEvent::PlayerHit { direction: dir, judgement, diff_ms: diff });
+                    sides.push(live.note.side);
                 }
                 None if !self.ghost_tapping => {
                     self.stats.register_miss();
                     events.push(GameEvent::GhostMiss { direction: dir });
+                    sides.push(own);
                 }
                 None => {}
             }
@@ -364,7 +482,7 @@ impl Gameplay {
 
         // 3. Jogador: sustains segurados/soltos e notas que passaram.
         let grace = self.sustain_release_grace_ms;
-        for live in self.notes.iter_mut().filter(|n| n.note.side == Side::Player) {
+        for live in self.notes.iter_mut().filter(|n| !Self::is_auto(auto, n.note.side)) {
             let dir = live.note.direction;
             match live.state {
                 NoteState::Holding => {
@@ -376,14 +494,17 @@ impl Gameplay {
                         live.state = NoteState::Missed;
                         self.stats.register_miss();
                         events.push(GameEvent::SustainDropped { direction: dir });
+                        sides.push(live.note.side);
                     } else {
                         live.state = NoteState::Done;
                     }
                 }
+                NoteState::Pending if time_ms - live.note.time_ms > max_window && (live.traits.avoid || live.traits.optional) => live.state = NoteState::Passed,
                 NoteState::Pending if time_ms - live.note.time_ms > max_window => {
                     live.state = NoteState::Missed;
                     self.stats.register_miss();
                     events.push(GameEvent::PlayerMiss { direction: dir });
+                    sides.push(live.note.side);
                 }
                 _ => {}
             }
@@ -391,7 +512,7 @@ impl Gameplay {
     }
 
     pub fn is_finished(&self) -> bool {
-        self.notes.iter().all(|n| matches!(n.state, NoteState::Done | NoteState::Missed))
+        self.notes.iter().all(|n| matches!(n.state, NoteState::Done | NoteState::Missed | NoteState::Passed))
     }
 }
 
@@ -400,7 +521,7 @@ impl GameEvent {
     pub fn mutes_voices(&self) -> bool {
         matches!(
             self,
-            Self::PlayerMiss { .. } | Self::SustainDropped { .. } | Self::GhostMiss { .. }
+            Self::PlayerMiss { .. } | Self::SustainDropped { .. } | Self::GhostMiss { .. } | Self::TrapHit { .. }
         )
     }
 
@@ -556,5 +677,23 @@ mod tests {
         assert!(g.update(800.0, &press(0)).is_empty()); // 200 ms cedo: fora da janela
         let ev = g.update(990.0, &press(0));
         assert!(matches!(ev[..], [GameEvent::PlayerHit { judgement: Judgement::Sick, .. }]));
+    }
+
+    #[test]
+    fn a_script_can_hand_each_side_to_someone_else() {
+        let mut g = Gameplay::new(&chart());
+        g.take_sides([false, true]);
+        // A mesma tecla agora é a nota do oponente; a do jogador toca sozinha, e não pontua.
+        let ev = g.update(1000.0, &press(0));
+        let sides: Vec<_> = ev.iter().enumerate().map(|(i, e)| (g.side_of(i), matches!(e, GameEvent::PlayerHit { .. }))).collect();
+        assert_eq!(sides.len(), 2);
+        assert!(sides.contains(&(Some(Side::Opponent), true)) && sides.contains(&(Some(Side::Player), false)));
+        assert_eq!((g.stats.sicks, g.stats.misses), (1, 0));
+        // Um sustain no meio da troca acaba ali, sem erro.
+        g.take_sides(USUAL_HANDS);
+        g.update(2000.0, &press(1));
+        g.take_sides([false, true]);
+        g.update(2300.0, &LaneInput::default());
+        assert_eq!(g.stats.misses, 0);
     }
 }

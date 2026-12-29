@@ -87,6 +87,31 @@ pub struct SparrowAtlas {
     pub frames: Vec<SparrowFrame>,
 }
 
+/// Troca por `&amp;` cada `&` que não começa uma entidade (`bold &0000`, no alfabeto de vários mods). Devolve quantos eram.
+fn escape_ampersands(xml: &str) -> (std::borrow::Cow<'_, str>, usize) {
+    let entity = |rest: &str| {
+        let Some(name) = rest.get(..rest.len().min(12)).or(Some(rest)).and_then(|r| r.split_once(';')).map(|r| r.0) else { return false };
+        let digits = |s: &str, radix| !s.is_empty() && s.chars().all(|c| c.is_digit(radix));
+        match name.strip_prefix('#') {
+            Some(n) => n.strip_prefix(['x', 'X']).map_or(digits(n, 10), |h| digits(h, 16)),
+            None => ["amp", "lt", "gt", "quot", "apos"].contains(&name),
+        }
+    };
+    let loose: Vec<usize> = xml.match_indices('&').map(|(i, _)| i).filter(|i| !entity(&xml[i + 1..])).collect();
+    if loose.is_empty() {
+        return (xml.into(), 0);
+    }
+    let mut out = String::with_capacity(xml.len() + loose.len() * 4);
+    let mut from = 0;
+    for i in &loose {
+        out.push_str(&xml[from..=*i]);
+        out.push_str("amp;");
+        from = i + 1;
+    }
+    out.push_str(&xml[from..]);
+    (out.into(), loose.len())
+}
+
 fn attr_map(e: &BytesStart) -> Result<HashMap<String, String>, SparrowError> {
     let mut map = HashMap::new();
     for attr in e.attributes().with_checks(false) {
@@ -123,7 +148,7 @@ impl SparrowAtlas {
 
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, SparrowError> {
         let path = path.as_ref();
-        let text = std::fs::read_to_string(path)
+        let text = crate::assets::read_text(path)
             .map_err(|source| SparrowError::Io { path: path.to_path_buf(), source })?;
         if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("txt")) { Self::parse_packer(&text) } else { Self::parse(&text) }
     }
@@ -159,24 +184,44 @@ impl SparrowAtlas {
 
     pub fn parse(xml: &str) -> Result<Self, SparrowError> {
         let xml = xml.trim_start_matches('\u{feff}');
-        let mut reader = Reader::from_str(xml);
+        let (xml, loose) = escape_ampersands(xml);
+        let mut reader = Reader::from_str(&xml);
+        // `</TextureAtlas>` que falta ou sobra não importa.
+        let config = reader.config_mut();
+        (config.check_end_names, config.allow_unmatched_ends) = (false, true);
         let mut atlas = SparrowAtlas::default();
+        // O primeiro quadro ruim, e quantos.
+        let mut bad: Option<(SparrowError, usize)> = None;
         loop {
             match reader.read_event() {
                 Ok(Event::Start(e)) | Ok(Event::Empty(e)) => match e.local_name().as_ref() {
                     "TextureAtlas" => {
-                        atlas.image_path = attr_map(&e)?.remove("imagePath");
+                        atlas.image_path = attr_map(&e).ok().and_then(|mut m| m.remove("imagePath"));
                     }
-                    "SubTexture" => atlas.frames.push(Self::parse_frame(&attr_map(&e)?)?),
+                    "SubTexture" => match attr_map(&e).and_then(|a| Self::parse_frame(&a)) {
+                        Ok(f) => atlas.frames.push(f),
+                        Err(e) => bad = Some(bad.map_or((e, 1), |(first, n)| (first, n + 1))),
+                    },
                     _ => {}
                 },
                 Ok(Event::Eof) => break,
                 Ok(_) => {}
-                Err(e) => return Err(SparrowError::Xml(e.to_string())),
+                // Daqui em diante não dá para ler; os quadros de antes valem.
+                Err(e) => {
+                    bad.get_or_insert((SparrowError::Xml(e.to_string()), 1));
+                    break;
+                }
             }
         }
         if atlas.frames.is_empty() {
-            return Err(SparrowError::NoFrames);
+            return Err(bad.map_or(SparrowError::NoFrames, |b| b.0));
+        }
+        let sheet = atlas.image_path.as_deref().unwrap_or("folha sem nome");
+        if loose > 0 {
+            crate::song::warn_once(format!("[sparrow] WARN: {sheet}: {loose} `&` solto(s) no XML, lido(s) como `&amp;`"));
+        }
+        if let Some((e, n)) = bad {
+            crate::song::warn_once(format!("[sparrow] WARN: {sheet}: {n} quadro(s) ignorado(s): {e}"));
         }
         Ok(atlas)
     }
@@ -344,6 +389,50 @@ impl AnimationPlayer {
                 break;
             }
         }
+    }
+
+    /// Põe `name` no quadro que ela mostraria `seconds` depois de começar no quadro `first`. Só depende dos argumentos: o
+    /// mesmo instante dá sempre o mesmo quadro.
+    pub fn seek(&mut self, name: &str, seconds: f32, first: u32) -> bool {
+        if self.current.as_deref() != Some(name) && !self.play(name, true) {
+            return false;
+        }
+        let Some(anim) = self.anims.get(name) else { return false };
+        let at = first as usize + (seconds.max(0.0) * anim.fps.max(0.0)) as usize;
+        let len = anim.frames.len();
+        self.cursor = if anim.looped { at % len } else { at.min(len - 1) };
+        self.finished = !anim.looped && at >= len;
+        self.timer = 0.0;
+        true
+    }
+
+    /// Segundos que `name` dura.
+    pub fn length_of(&self, name: &str) -> Option<f32> {
+        self.anims.get(name).filter(|a| a.fps > 0.0).map(|a| a.frames.len() as f32 / a.fps)
+    }
+
+    /// Quadro do atlas que `name` mostra `seconds` depois de começar, sem mexer no que está tocando.
+    pub fn frame_at(&self, name: &str, seconds: f32) -> Option<usize> {
+        let a = self.anims.get(name)?;
+        let at = (seconds.max(0.0) * a.fps.max(0.0)) as usize;
+        a.frames.get(if a.looped { at % a.frames.len() } else { at.min(a.frames.len() - 1) }).copied()
+    }
+
+    /// Pula para um quadro da animação atual: um laço dá a volta, as outras param no último.
+    pub fn go_to(&mut self, frame: usize) {
+        let Some(anim) = self.current.as_ref().and_then(|n| self.anims.get(n)) else { return };
+        let len = anim.frames.len();
+        self.cursor = if anim.looped { frame % len } else { frame.min(len - 1) };
+    }
+
+    /// Quantos quadros a animação atual tem. 0 = nenhuma.
+    pub fn current_len(&self) -> usize {
+        self.current.as_ref().and_then(|n| self.anims.get(n)).map_or(0, |a| a.frames.len())
+    }
+
+    /// Posição na sequência de quadros da animação atual.
+    pub fn cursor(&self) -> usize {
+        self.cursor
     }
 
     /// Índice do quadro atual no atlas (quadro 0 sem animação ativa).
@@ -536,7 +625,7 @@ impl Sprite2D {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn frame_blend(&self, out: &mut RenderList, index: usize, pos: Vec2, scale: Vec2, color: u32, flip_x: bool, blend: Blend) {
+    pub(crate) fn frame_blend(&self, out: &mut RenderList, index: usize, pos: Vec2, scale: Vec2, color: u32, flip_x: bool, blend: Blend) {
         let Some(f) = self.atlas.frame_clamped(index) else { return };
         let (p, params) = frame_draw_xy(f, pos, scale, flip_x);
         out.sprite(self.tex, p.x, p.y, color, &params, blend);
@@ -757,5 +846,25 @@ mod tests {
         assert!(p.is_finished());
         assert_eq!(p.frame_index(), 2);
         assert!(!p.play("inexistente", true));
+    }
+
+    #[test]
+    fn a_loose_ampersand_is_a_character_of_the_name() {
+        let a = SparrowAtlas::parse(
+            r##"<TextureAtlas><SubTexture name="bold &0000" x="0" y="0" width="1" height="1"/><SubTexture name="a &amp; b &#33; &#x21; &é" x="0" y="0" width="1" height="1"/>
+               <SubTexture name="fim &" x="0" y="0" width="1" height="1"/></TextureAtlas>"##,
+        )
+        .expect("a folha inteira");
+        assert_eq!(a.frames.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["bold &0000", "a & b ! ! &é", "fim &"]);
+    }
+
+    #[test]
+    fn a_bad_frame_or_a_cut_file_keeps_the_good_frames() {
+        let a = SparrowAtlas::parse(
+            r#"<TextureAtlas><SubTexture name="a0" x="0" y="0" width="1" height="1"/><SubTexture name="a1" x="z" y="0" width="1" height="1"/>
+               <SubTexture name="a2" x="0" y="0" width="1" height="1"/><SubTexture name="a3" x="#,
+        )
+        .expect("dois quadros bons");
+        assert_eq!(a.frames.len(), 2);
     }
 }

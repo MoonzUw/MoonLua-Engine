@@ -37,6 +37,7 @@ Thumbs.db
 # Mods instalados pelo jogador (arte e músicas de terceiros): só o guia da pasta vai para o repositório.
 /mods/*
 !/mods/README.md
+/overlays/
 # Configuração antiga e logs locais do jogo e do launcher.
 /launcher.toml.bak
 /moonlua_*.txt

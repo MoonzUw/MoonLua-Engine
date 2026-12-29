@@ -524,6 +524,9 @@ impl Online {
                 self.badge.push('@');
                 self.badge.push_str(&self.view.me);
             }
+            // Com o "(local)" junto, para a tradução ser uma busca só.
+            Link::Guest if self.view.local => return self.badge.push_str("convidado (local)"),
+            Link::Connecting if self.view.local => return self.badge.push_str("conectando (local)"),
             Link::Guest => self.badge.push_str("convidado"),
             Link::Connecting => self.badge.push_str("conectando"),
             Link::Offline(Offline::Disabled) => self.badge.push_str("desativado"),

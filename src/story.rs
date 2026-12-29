@@ -87,7 +87,7 @@ pub fn parse_hex_color(s: &str) -> Option<Color> {
 }
 
 pub fn parse_story_week(id: &str, text: &str) -> Option<StoryWeek> {
-    story_week_from_value(id, &serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?)
+    story_week_from_value(id, &crate::json::from_str(text.trim_start_matches('\u{feff}')).ok()?)
 }
 
 fn story_week_from_value(id: &str, v: &serde_json::Value) -> Option<StoryWeek> {
@@ -151,7 +151,7 @@ pub fn load_story_weeks(levels_dir: &Path) -> Vec<StoryWeek> {
         .filter(|p| p.extension().is_some_and(|e| e == "json"))
         .filter_map(|p| {
             let id = p.file_stem()?.to_string_lossy().into_owned();
-            let w = parse_story_week(&id, &std::fs::read_to_string(&p).ok()?);
+            let w = parse_story_week(&id, &crate::assets::read_text(&p).ok()?);
             if w.is_none() {
                 eprintln!("[story] semana inválida: {}", p.display());
             }
@@ -629,6 +629,7 @@ pub struct StoryRun {
 
 impl StoryRun {
     pub fn new(week_id: String, songs: Vec<PathBuf>, difficulty: Difficulty) -> Option<Self> {
+        crate::save::week_started();
         (!songs.is_empty()).then_some(Self { week_id, songs, index: 0, difficulty, score: 0, misses: 0 })
     }
 

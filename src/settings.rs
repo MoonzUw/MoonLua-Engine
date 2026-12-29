@@ -1,7 +1,7 @@
 //! Preferências do jogador e recordes, salvos em JSON.
 //!
 //! - [`Settings`]: opções do menu Options (downscroll, ghost tapping, offset...).
-//! - [`SaveData`]: recordes por semana e por música, separados por dificuldade.
+//! - [`SaveData`]: recordes e semanas concluídas, por mod ([`crate::save`]).
 //! - [`ModPrefs`]: ordem e ativação dos mods escolhidas no menu de mods.
 //!
 //! Os arquivos ficam em `$XDG_CONFIG_HOME/moonlua-engine/` (ou `~/.config/moonlua-engine/`,
@@ -9,11 +9,15 @@
 //! executável (pasta atual). Arquivos ausentes ou inválidos viram o padrão,
 //! e campos desconhecidos/ausentes são tolerados (`#[serde(default)]`).
 
+use crate::mechanics::ActionKey;
+use crate::modifiers::ModifierSet;
 use crate::online::OnlineConfig;
-use crate::song::Difficulty;
+use crate::storage;
+pub use crate::save::{PlayDetails, SaveData};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+#[cfg(not(test))]
+use std::sync::atomic::{AtomicU8, Ordering};
 
 pub const SETTINGS_FILE: &str = "settings.json";
 pub const SAVE_FILE: &str = "scores.json";
@@ -22,6 +26,69 @@ pub const MODS_FILE: &str = "mods.json";
 /// Limites do offset (ms) e da velocidade fixa.
 pub const OFFSET_RANGE: (i32, i32) = (-500, 500);
 pub const SPEED_RANGE: (f32, f32) = (1.0, 5.0);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Language {
+    #[default]
+    #[serde(rename = "pt")]
+    Portuguese,
+    #[serde(rename = "en")]
+    English,
+}
+
+impl Language {
+    pub const ALL: [Self; 2] = [Self::Portuguese, Self::English];
+
+    /// Nome no próprio idioma.
+    pub fn name(self) -> &'static str {
+        self.pick(["PORTUGUÊS", "ENGLISH"])
+    }
+
+    pub fn next(self, delta: i32) -> Self {
+        let n = Self::ALL.len() as i32;
+        Self::ALL[(self as i32 + delta).rem_euclid(n) as usize]
+    }
+
+    /// `[português, inglês]`.
+    pub fn pick(self, texts: [&'static str; 2]) -> &'static str {
+        texts[self as usize]
+    }
+
+    /// O idioma das telas passa a ser este.
+    pub fn apply(self) {
+        #[cfg(not(test))]
+        {
+            LANGUAGE.store(self as u8, Ordering::Relaxed);
+            moonz_select::lang::set_english(self == Self::English);
+        }
+        // Nos testes, cada thread tem o seu: um teste em inglês não muda o texto dos outros.
+        #[cfg(test)]
+        LANGUAGE.set(self);
+    }
+
+    /// O das telas agora ([`apply`](Self::apply)); português até alguém escolher.
+    pub fn current() -> Self {
+        #[cfg(not(test))]
+        return Self::ALL.get(LANGUAGE.load(Ordering::Relaxed) as usize).copied().unwrap_or_default();
+        #[cfg(test)]
+        LANGUAGE.get()
+    }
+}
+
+#[cfg(not(test))]
+static LANGUAGE: AtomicU8 = AtomicU8::new(0);
+#[cfg(test)]
+thread_local! {
+    static LANGUAGE: std::cell::Cell<Language> = const { std::cell::Cell::new(Language::Portuguese) };
+}
+
+/// O texto no idioma das telas. Sem a versão em inglês (vazia), vale a portuguesa.
+pub fn tr<'a>(pt: &'a str, en: &'a str) -> &'a str {
+    match Language::current() {
+        Language::English if !en.is_empty() => en,
+        _ => pt,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -44,8 +111,19 @@ pub struct Settings {
     /// Volume geral, 0..=100.
     pub volume: u8,
     pub show_fps: bool,
+    pub show_memory: bool,
+    pub show_build: bool,
+    /// Idioma da tela de opções.
+    pub language: Language,
     /// Tela cheia (F11 alterna em qualquer tela).
     pub fullscreen: bool,
+    /// Teclas das mecânicas dos mods ([`crate::mechanics`]).
+    #[serde(deserialize_with = "ActionKey::dodge")]
+    pub dodge_key: ActionKey,
+    #[serde(deserialize_with = "ActionKey::attack")]
+    pub attack_key: ActionKey,
+    /// Regras da partida que o jogador mudou.
+    pub modifiers: ModifierSet,
     /// Servidor de lobby e identidade ([`crate::online`]).
     #[serde(deserialize_with = "OnlineConfig::lenient")]
     pub online: OnlineConfig,
@@ -63,7 +141,13 @@ impl Default for Settings {
             camera_zoom: true,
             volume: 100,
             show_fps: false,
+            show_memory: false,
+            show_build: false,
+            language: Language::default(),
             fullscreen: true,
+            dodge_key: ActionKey::Space,
+            attack_key: ActionKey::LeftShift,
+            modifiers: ModifierSet::default(),
             online: OnlineConfig::default(),
         }
     }
@@ -88,15 +172,40 @@ impl Settings {
         }
         self.scroll_speed = self.scroll_speed.min(SPEED_RANGE.1);
         self.volume = self.volume.min(100);
+        self.modifiers = self.modifiers.sanitized();
+        if self.dodge_key == self.attack_key {
+            self.attack_key = self.dodge_key.next(1, self.dodge_key);
+        }
         self
     }
 
     pub fn from_json(text: &str) -> Self {
-        serde_json::from_str::<Settings>(text.trim_start_matches('\u{feff}')).unwrap_or_default().sanitized()
+        Self::read(text).unwrap_or_default()
     }
 
+    /// `None` = o arquivo não é JSON. Um campo estragado volta ao padrão dele sem levar os outros junto.
+    fn read(text: &str) -> Option<Self> {
+        let text = text.trim_start_matches('\u{feff}');
+        if let Ok(s) = serde_json::from_str::<Self>(text) {
+            return Some(s.sanitized());
+        }
+        let file: serde_json::Map<String, serde_json::Value> = crate::json::read(text, &SETTINGS_FILE).ok()?;
+        let mut good = serde_json::Map::new();
+        for (k, v) in file {
+            good.insert(k.clone(), v);
+            if serde_json::from_value::<Self>(good.clone().into()).is_err() {
+                good.remove(&k);
+                eprintln!("[settings] WARN: `{k}` inválido em {SETTINGS_FILE}; usando o padrão dele");
+            }
+        }
+        serde_json::from_value::<Self>(good.into()).ok().map(Self::sanitized)
+    }
+
+    /// As opções salvas; ilegíveis, as da cópia de segurança ([`storage`]); sem nada, o padrão.
     pub fn load() -> Self {
-        read_file(SETTINGS_FILE).map(|t| Self::from_json(&t)).unwrap_or_default()
+        let s: Self = storage::read(&config_dir().join(SETTINGS_FILE), Self::read).unwrap_or_default();
+        s.language.apply();
+        s
     }
 
     pub fn save(&self) {
@@ -104,101 +213,25 @@ impl Settings {
     }
 }
 
-/// Recordes: `"<id>-<dificuldade>"` -> pontuação.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SaveData {
-    pub weeks: BTreeMap<String, i64>,
-    pub songs: BTreeMap<String, i64>,
-    /// Precisão e erros da partida de cada recorde de `songs`, com a mesma chave. Recordes antigos não têm.
-    pub details: BTreeMap<String, PlayDetails>,
+const OPENINGS_FILE: &str = "openings.json";
+
+/// O vídeo de abertura `path` já passou nesta instalação?
+pub fn opening_seen(path: &Path) -> bool {
+    let seen: Vec<String> = read_file(OPENINGS_FILE).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    seen.iter().any(|s| *s == opening_key(path))
 }
 
-/// O que uma partida teve além da pontuação.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PlayDetails {
-    /// Em %, 0..=100.
-    pub accuracy: f64,
-    pub misses: u32,
-}
-
-fn score_key(id: &str, difficulty: Difficulty) -> String {
-    named_key(id, difficulty.as_str())
-}
-
-fn named_key(id: &str, difficulty: &str) -> String {
-    format!("{}-{}", id.to_lowercase(), difficulty.to_lowercase())
-}
-
-impl SaveData {
-    pub fn week_score(&self, week: &str, d: Difficulty) -> i64 {
-        self.weeks.get(&score_key(week, d)).copied().unwrap_or(0)
-    }
-
-    pub fn song_score(&self, song: &str, d: Difficulty) -> i64 {
-        self.songs.get(&score_key(song, d)).copied().unwrap_or(0)
-    }
-
-    /// Guarda se for recorde; retorna `true` quando mudou.
-    pub fn submit_week(&mut self, week: &str, d: Difficulty, score: i64) -> bool {
-        submit(&mut self.weeks, score_key(week, d), score)
-    }
-
-    pub fn submit_song(&mut self, song: &str, d: Difficulty, score: i64) -> bool {
-        submit(&mut self.songs, score_key(song, d), score)
-    }
-
-    /// Recorde numa dificuldade fora de Easy/Normal/Hard (`erect`, `insane`...).
-    pub fn song_score_named(&self, song: &str, difficulty: &str) -> i64 {
-        self.songs.get(&named_key(song, difficulty)).copied().unwrap_or(0)
-    }
-
-    pub fn submit_song_named(&mut self, song: &str, difficulty: &str, score: i64) -> bool {
-        let key = named_key(song, difficulty);
-        let new = submit(&mut self.songs, key.clone(), score);
-        if new {
-            // Os detalhes são do recorde anterior.
-            self.details.remove(&key);
-        }
-        new
-    }
-
-    /// Precisão e erros do recorde de `song` em `difficulty` (qualquer nome). `None` = sem recorde, ou recorde antigo.
-    pub fn song_details(&self, song: &str, difficulty: &str) -> Option<PlayDetails> {
-        self.details.get(&named_key(song, difficulty)).copied()
-    }
-
-    /// Como [`submit_song_named`](Self::submit_song_named), guardando também a precisão e os erros da partida.
-    pub fn submit_play(&mut self, song: &str, difficulty: &str, score: i64, details: PlayDetails) -> bool {
-        let new = self.submit_song_named(song, difficulty, score);
-        if new {
-            self.details.insert(named_key(song, difficulty), details);
-        }
-        new
-    }
-
-    pub fn from_json(text: &str) -> Self {
-        serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default()
-    }
-
-    pub fn load() -> Self {
-        read_file(SAVE_FILE).map(|t| Self::from_json(&t)).unwrap_or_default()
-    }
-
-    pub fn save(&self) {
-        let _ = write_file(SAVE_FILE, &serde_json::to_string_pretty(self).unwrap_or_default());
+/// Anota que ele passou. Apagar o `openings.json` o mostra de novo.
+pub fn mark_opening(path: &Path) {
+    let mut seen: Vec<String> = read_file(OPENINGS_FILE).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    if !opening_seen(path) {
+        seen.push(opening_key(path));
+        write_file(OPENINGS_FILE, &serde_json::to_string_pretty(&seen).unwrap_or_default());
     }
 }
 
-fn submit(map: &mut BTreeMap<String, i64>, key: String, score: i64) -> bool {
-    let best = map.entry(key).or_insert(i64::MIN);
-    if score > *best {
-        *best = score;
-        true
-    } else {
-        false
-    }
+fn opening_key(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/").trim_start_matches("./").to_string()
 }
 
 /// Um mod em [`ModPrefs`].
@@ -259,23 +292,11 @@ pub fn config_dir() -> PathBuf {
 }
 
 fn read_file(name: &str) -> Option<String> {
-    std::fs::read_to_string(config_dir().join(name)).ok()
+    storage::read(&config_dir().join(name), |t| serde_json::from_str::<serde::de::IgnoredAny>(t.trim_start_matches('\u{feff}')).ok().map(|_| t.to_owned()))
 }
 
 fn write_file(name: &str, text: &str) -> bool {
-    let dir = config_dir();
-    if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| write_atomic(&dir.join(name), text)) {
-        eprintln!("[settings] não foi possível salvar {}: {e}", dir.join(name).display());
-        return false;
-    }
-    true
-}
-
-/// Escreve num `.tmp` e renomeia, para não deixar o arquivo pela metade.
-fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)
+    storage::save(&config_dir().join(name), text)
 }
 
 #[cfg(test)]
@@ -291,6 +312,23 @@ mod tests {
         let partial = Settings::from_json(r#"{"downscroll": true, "campo_novo": 1}"#);
         assert!(partial.downscroll && partial.ghost_tapping && partial.volume == 100 && partial.fullscreen);
         assert_eq!(Settings::from_json("nada"), Settings::default());
+        // Um campo estragado não leva os outros.
+        let one = Settings::from_json(r#"{"downscroll": true, "volume": "alto", "language": "klingon", "offset_ms": 40, "flashing_lights": false,}"#);
+        assert_eq!(one, Settings { downscroll: true, offset_ms: 40, flashing_lights: false, ..Default::default() });
+        let all = Settings { language: Language::English, flashing_lights: false, offset_ms: -35, volume: 30, show_fps: true, show_memory: true, show_build: true, ..Default::default() };
+        assert_eq!(Settings::from_json(&serde_json::to_string_pretty(&all).unwrap()), all);
+    }
+
+    #[test]
+    fn a_bad_key_keeps_the_other_options() {
+        let keys = |t: &str| {
+            let s = Settings::from_json(t);
+            assert!(s.downscroll, "{t}");
+            (s.dodge_key, s.attack_key)
+        };
+        assert_eq!(keys(r#"{"downscroll": true}"#), (ActionKey::Space, ActionKey::LeftShift));
+        assert_eq!(keys(r#"{"downscroll": true, "dodge_key": "q", "attack_key": 7}"#), (ActionKey::Q, ActionKey::LeftShift));
+        assert_eq!(keys(r#"{"downscroll": true, "dodge_key": "e", "attack_key": "e"}"#), (ActionKey::E, ActionKey::F));
     }
 
     #[test]
@@ -312,8 +350,8 @@ mod tests {
 
     #[test]
     fn details_follow_the_record_and_old_saves_still_load() {
-        let old = SaveData::from_json(r#"{"weeks":{},"songs":{"a:hard":50}}"#);
-        assert_eq!((old.songs["a:hard"], old.song_details("a", "hard")), (50, None));
+        let old = SaveData::from_json(r#"{"weeks":{},"songs":{"a-hard":50}}"#);
+        assert_eq!((old.song_score_named("a", "hard"), old.song_details("a", "hard")), (50, None));
         let mut d = SaveData::default();
         let (good, bad) = (PlayDetails { accuracy: 97.5, misses: 1 }, PlayDetails { accuracy: 60.0, misses: 20 });
         assert!(d.submit_play("a-erect", "nightmare", 100, good));
@@ -324,19 +362,5 @@ mod tests {
         // Recorde novo sem detalhes não fica com os do antigo.
         assert!(d.submit_song_named("a-erect", "erect", 95));
         assert_eq!(d.song_details("a-erect", "erect"), None);
-    }
-
-    #[test]
-    fn scores_keep_the_best() {
-        let mut d = SaveData::default();
-        assert_eq!(d.week_score("week1", Difficulty::Hard), 0);
-        assert!(d.submit_week("week1", Difficulty::Hard, 1200));
-        assert!(!d.submit_week("week1", Difficulty::Hard, 800));
-        assert!(d.submit_week("Week1", Difficulty::Hard, 1500));
-        assert_eq!(d.week_score("week1", Difficulty::Hard), 1500);
-        assert_eq!(d.week_score("week1", Difficulty::Easy), 0);
-        assert!(d.submit_song("bopeebo", Difficulty::Normal, 10));
-        let back = SaveData::from_json(&serde_json::to_string(&d).unwrap());
-        assert_eq!(back, d);
     }
 }

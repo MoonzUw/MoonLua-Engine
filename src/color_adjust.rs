@@ -101,6 +101,21 @@ impl ColorAdjust {
     }
 }
 
+/// Maior separação que cabe em [`draw_split`], em fração da largura da tela.
+const MAX_SPLIT: f32 = 0.05;
+
+/// Aberração cromática sobre tudo que já está na lista: o vermelho sai `amount` (fração da largura) para a direita e o azul para a
+/// esquerda. A câmera da tela tem que estar ativa.
+pub fn draw_split(out: &mut RenderList, amount: f32) {
+    let v = (amount / MAX_SPLIT * 65535.0).round();
+    if v.is_finite() && v >= 1.0 {
+        let v = v.min(65535.0) as u32;
+        let [w, h] = out.logical();
+        let pos = [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]];
+        out.quad(TexId::WHITE, pos, [[0.0; 2]; 4], [(v << 16) | 0xFF; 4], Blend::Backdrop(BlendFn::Split));
+    }
+}
+
 /// Store que ajusta a cor de cada imagem antes de enviá-la. Imagem que ele não consegue ler vai direto ao store de baixo,
 /// que decide o que fazer com ela.
 pub struct AdjustStore<'a> {

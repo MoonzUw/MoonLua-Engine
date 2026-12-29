@@ -77,6 +77,11 @@ pub fn song_ids(name: &str) -> Vec<String> {
     if !ids.contains(&kebab) {
         ids.push(kebab);
     }
+    // Psych: a pontuação sai (`I Hate You!` -> `i-hate-you`).
+    let path = crate::compat::song_path(name);
+    if !ids.contains(&path) {
+        ids.push(path);
+    }
     ids.retain(|i| !i.is_empty() && !i.contains('/') && !i.contains(".."));
     ids
 }
@@ -96,15 +101,44 @@ fn file_in(dir: &Path, file: &str) -> Option<PathBuf> {
 fn chart_dirs(song_dir: &Path) -> Vec<PathBuf> {
     let mut dirs = vec![song_dir.to_path_buf()];
     if let (Some(name), Some(root)) = (song_dir.file_name(), song_dir.parent().and_then(Path::parent)) {
-        for id in song_ids(&name.to_string_lossy()) {
-            for d in [root.join("data").join(&id), root.join("preload/data/songs").join(&id), root.join("data/songs").join(&id)] {
-                if !dirs.contains(&d) {
-                    dirs.push(d);
+        // O que a engine guardou para o mod vence o que veio nele.
+        let bases = crate::mods::overlay_of(root).filter(|o| o.is_dir()).into_iter().chain([root.to_path_buf()]);
+        for base in bases {
+            for id in song_ids(&name.to_string_lossy()) {
+                for d in [base.join("data").join(&id), base.join("preload/data/songs").join(&id), base.join("data/songs").join(&id)] {
+                    if !dirs.contains(&d) {
+                        dirs.push(d);
+                    }
+                }
+                for d in grouped_data_dirs(&base, &id) {
+                    if !dirs.contains(&d) {
+                        dirs.push(d);
+                    }
                 }
             }
         }
     }
     dirs
+}
+
+/// `data/<grupo>/<id>`: mods que mudaram a Psych para guardar as músicas numa pasta só delas dentro de `data/` (`songData/`,
+/// `charts/`...). Só conta a que tem um `.json`.
+fn grouped_data_dirs(root: &Path, id: &str) -> Vec<PathBuf> {
+    let data = root.join("data");
+    crate::assets::sub_dirs(&data)
+        .into_iter()
+        .filter(|g| !g.eq_ignore_ascii_case("songs"))
+        .filter_map(|g| sub_dir(&data.join(g), id))
+        .filter(|d| crate::assets::holds_json(d))
+        .collect()
+}
+
+/// As pastas de dados da música `id` numa raiz (charts, eventos e scripts da Psych): a comum e as agrupadas.
+pub fn song_data_dirs(root: &Path, id: &str) -> Vec<PathBuf> {
+    let common = crate::assets::find_case_insensitive(root, &format!("data/{id}")).filter(|p| p.is_dir());
+    let mut out: Vec<PathBuf> = common.into_iter().collect();
+    out.extend(grouped_data_dirs(root, id));
+    out
 }
 
 fn dir_ids(song_dir: &Path) -> Vec<String> {
@@ -208,8 +242,8 @@ pub struct Mix {
 /// Metadata de um chart v0.8, com os remendos dos mods.
 fn read_meta(chart: &Path) -> Option<serde_json::Value> {
     let (path, merges) = vslice_meta(chart)?;
-    let text = std::fs::read_to_string(path).ok()?;
-    let json = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    let text = crate::assets::read_text(path).ok()?;
+    let json = crate::json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
     crate::merge::merge_json(json, &merges, |v| Ok::<_, String>(v.clone())).ok()
 }
 
@@ -339,7 +373,7 @@ pub fn vslice_chart(song_dir: &Path) -> Option<PathBuf> {
 
 /// Dificuldades de um chart v0.8 (lendo só as chaves de `notes`).
 fn vslice_difficulties(path: &Path) -> Vec<String> {
-    let mut d: Vec<String> = std::fs::read_to_string(path)
+    let mut d: Vec<String> = crate::assets::read_text(path)
         .map(|t| crate::chart::Chart::vslice_difficulties(&t))
         .unwrap_or_default()
         .into_iter()
@@ -395,6 +429,14 @@ pub fn codename_charts(song_dir: &Path) -> Vec<(String, PathBuf)> {
     for dir in sorted_entries(&charts).into_iter().filter(|p| p.is_dir()) {
         let var = lower_name(&dir);
         out.extend(json_stems(&dir).into_iter().map(|(d, p)| (if d == var { d } else { format!("{var}-{d}") }, p)));
+    }
+    // Os papéis que o mod deixa escolher ([`crate::gimmicks::Role`]) tocam o mesmo chart com outra linha.
+    if let Some(rules) = song_dir.file_name().and_then(|n| Some((crate::gimmicks::GimmickFile::of_song(song_dir)?, n.to_string_lossy()))) {
+        let roles = rules.0.song(&rules.1).map(|s| s.roles.keys().filter(|r| *r != crate::gimmicks::DEFAULT_ROLE).cloned().collect::<Vec<_>>());
+        let common = out.clone();
+        for r in roles.into_iter().flatten() {
+            out.extend(common.iter().map(|(d, p)| (format!("{r}-{d}").to_lowercase(), p.clone())));
+        }
     }
     let mut seen = std::collections::HashSet::new();
     out.retain(|(id, _)| seen.insert(id.clone()));
@@ -464,9 +506,9 @@ pub fn codename_meta(song_dir: &Path, variant: Option<&str>, difficulty: Option<
     names.extend(difficulty.map(|d| format!("meta-{d}.json")));
     names.push(crate::mods::CODENAME_META.to_string());
     names.iter().filter_map(|n| file_in(song_dir, n)).find_map(|p| {
-        let v = std::fs::read_to_string(&p)
+        let v = crate::assets::read_text(&p)
             .ok()
-            .and_then(|t| serde_json::from_str::<serde_json::Value>(t.trim_start_matches('\u{feff}')).ok())
+            .and_then(|t| crate::json::from_str::<serde_json::Value>(t.trim_start_matches('\u{feff}')).ok())
             .filter(serde_json::Value::is_object);
         if v.is_none() {
             eprintln!("[chart] {} inválido; ignorado", p.display());
@@ -519,12 +561,19 @@ fn is_song_data(p: &Path, ids: &[String]) -> bool {
 /// `.json` soltos na pasta da música que podem ser um chart, em ordem.
 fn loose_charts(song_dir: &Path) -> Vec<PathBuf> {
     let ids = dir_ids(song_dir);
-    let mut v: Vec<PathBuf> = std::fs::read_dir(song_dir)
-        .map(|rd| rd.flatten().map(|e| e.path()).collect())
-        .unwrap_or_default();
-    v.retain(|p| p.extension().is_some_and(|e| e == "json") && !is_song_data(p, &ids));
-    v.sort();
-    v
+    let jsons = |dir: &Path| {
+        let mut v: Vec<PathBuf> = std::fs::read_dir(dir).map(|rd| rd.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+        v.retain(|p| p.extension().is_some_and(|e| e == "json") && !is_song_data(p, &ids));
+        v.sort();
+        v
+    };
+    let own = jsons(song_dir);
+    if !own.is_empty() {
+        return own;
+    }
+    // Pasta de dados da música com o chart noutro nome (`promotion/somari-hard.json`): só o que é mesmo um chart.
+    let dirs = chart_dirs(song_dir);
+    dirs[1..].iter().flat_map(|d| jsons(d)).filter(|p| crate::compat::is_old_chart(p)).collect()
 }
 
 /// Chart exato para a dificuldade, sem fallback (formato antigo/Psych, v0.8,
@@ -630,7 +679,10 @@ pub fn find_chart(arg: &Path, difficulty: Option<&str>) -> Option<(PathBuf, Path
     if let Some(path) = codename_fallback(arg) {
         return Some((path, codename_audio_dir(arg)));
     }
-    Some((loose_charts(arg).into_iter().next()?, arg.to_path_buf()))
+    // Falta a dificuldade pedida: antes de um `.json` qualquer da pasta (um rascunho, um diálogo), as que têm nome de dificuldade.
+    // `<música>.json` é o normal, e é o que o jogo do mod abre quando ele só tem uma.
+    let known = [Difficulty::Normal, Difficulty::Hard, Difficulty::Easy].into_iter().find_map(|d| exact_chart(arg, Some(d.as_str())));
+    Some((known.or_else(|| loose_charts(arg).into_iter().next())?, arg.to_path_buf()))
 }
 
 /// Uma subpasta de `assets/songs/`.
@@ -806,13 +858,13 @@ fn same_song(a: &str, b: &str) -> bool {
 pub fn psych_weeks_in(dirs: &[PathBuf]) -> Vec<PsychWeek> {
     let mut out: Vec<PsychWeek> = Vec::new();
     for dir in dirs {
-        let list = std::fs::read_to_string(dir.join("weekList.txt")).unwrap_or_default().to_lowercase();
+        let list = crate::assets::read_text(dir.join("weekList.txt")).unwrap_or_default().to_lowercase();
         let listed: Vec<&str> = list.lines().map(str::trim).collect();
         let mut files = json_stems(dir);
         files.sort_by_key(|(id, _)| listed.iter().position(|l| l.eq_ignore_ascii_case(id)).unwrap_or(usize::MAX));
         for (id, path) in files {
-            let Ok(text) = std::fs::read_to_string(&path) else { continue };
-            match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
+            let Ok(text) = crate::assets::read_text(&path) else { continue };
+            match crate::json::from_str(text.trim_start_matches('\u{feff}')) {
                 Ok(v) => out.extend(PsychWeek::from_value(&id, &v)),
                 Err(e) => eprintln!("[weeks] {}: {e}", path.display()),
             }
@@ -830,7 +882,7 @@ pub struct Week {
 }
 
 pub fn parse_week(id: &str, text: &str) -> Option<Week> {
-    week_from_value(id, &serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?)
+    week_from_value(id, &crate::json::from_str(text.trim_start_matches('\u{feff}')).ok()?)
 }
 
 fn week_from_value(id: &str, v: &serde_json::Value) -> Option<Week> {
@@ -861,7 +913,7 @@ pub fn load_weeks(levels_dir: &Path) -> Vec<Week> {
         .filter(|p| p.extension().is_some_and(|e| e == "json"))
         .filter_map(|p| {
             let id = p.file_stem()?.to_string_lossy().into_owned();
-            parse_week(&id, &std::fs::read_to_string(&p).ok()?)
+            parse_week(&id, &crate::assets::read_text(&p).ok()?)
         })
         .collect();
     weeks.sort_by_key(|w| week_sort_key(&w.id));
@@ -915,6 +967,21 @@ mod tests {
         assert_eq!(chart_file_name("Bopeebo", Some("normal")), "bopeebo.json");
         assert_eq!(chart_file_name("bopeebo", Some("Hard")), "bopeebo-hard.json");
         assert_eq!(chart_file_name("bopeebo", None), "bopeebo.json");
+    }
+
+    #[test]
+    fn a_draft_never_takes_the_place_of_the_song() {
+        let root = temp_root("rascunho");
+        let song = root.join("unbeatable");
+        std::fs::create_dir_all(&song).unwrap();
+        let name = |d: &str| find_chart(&song, Some(d)).map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned());
+        std::fs::write(song.join("unbeatable-antigo.json"), "{}").unwrap();
+        assert_eq!(name("hard").as_deref(), Some("unbeatable-antigo.json"), "sem outro, serve o que houver");
+        std::fs::write(song.join("unbeatable.json"), "{}").unwrap();
+        assert_eq!(name("hard").as_deref(), Some("unbeatable.json"));
+        std::fs::write(song.join("unbeatable-hard.json"), "{}").unwrap();
+        assert_eq!((name("hard").as_deref(), name("easy").as_deref()), (Some("unbeatable-hard.json"), Some("unbeatable.json")));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

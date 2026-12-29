@@ -6,7 +6,12 @@
 //! a próxima busca de imagem, música, `_merge/` ou script já vê o conjunto novo. O que os menus já tinham carregado
 //! é recarregado pelo laço (`main.rs` / `wgpu_host`) ao sair da tela, se [`ModsState::changed`].
 //!
+//! Delete (ou o botão da linha) apaga o mod, depois de perguntar: a pasta e o overlay dele saem do disco ([`crate::mods::remove_mod`]),
+//! o progresso fica no save.
+//!
 //! Tab abre o downloader do GameBanana ([`crate::mods_browser`]) por cima da lista.
+//!
+//! M (ou o botão da linha) abre os menus próprios de um mod que os tenha ([`crate::mod_hub`]).
 //!
 //! A tela só usa o contrato [`crate::gfx`]: é a mesma no macroquad e no wgpu.
 
@@ -17,9 +22,11 @@ use crate::menu::{c32, menu_backdrop, text_outlined, wrap_index, MenuContext, Me
 use crate::mod_download::net::{CurlHttp, Http};
 use crate::mod_engine::{self, ModEngine};
 use crate::mod_thumb;
+use crate::mod_hub::{HubAction, ModHub};
 use crate::mods::{ModInfo, ModManager, MODS_DIR};
 use crate::mods_browser::{BrowserAction, ModsBrowser};
 use crate::render::{VIRTUAL_H, VIRTUAL_W};
+use crate::i18n::t;
 use crate::settings::ModPrefs;
 use macroquad::prelude::*;
 use std::path::PathBuf;
@@ -28,11 +35,31 @@ use std::sync::Arc;
 /// Botão "baixar mods" (`x, y, largura, altura`).
 const GET_MODS: (f32, f32, f32, f32) = (VIRTUAL_W - 360.0, 26.0, 300.0, 50.0);
 
+/// Pergunta antes de apagar: caixa e os dois botões.
+const ASK: (f32, f32, f32, f32) = (VIRTUAL_W / 2.0 - 380.0, 230.0, 760.0, 250.0);
+const ASK_NO: (f32, f32, f32, f32) = (ASK.0 + 60.0, ASK.1 + 165.0, 300.0, 56.0);
+const ASK_YES: (f32, f32, f32, f32) = (ASK.0 + 400.0, ASK.1 + 165.0, 300.0, 56.0);
+/// Botão "apagar" ao lado do de baixar.
+const DELETE: (f32, f32, f32, f32) = (GET_MODS.0 - 240.0, GET_MODS.1, 220.0, GET_MODS.3);
+
+/// Botão dos menus do mod escolhido.
+const HUB: (f32, f32, f32, f32) = (DELETE.0 - 300.0, DELETE.1, 280.0, DELETE.3);
+
+fn hit((x, y, w, h): (f32, f32, f32, f32), p: crate::menu::Pointer) -> bool {
+    p.click && (x..x + w).contains(&f32::from(p.x)) && (y..y + h).contains(&f32::from(p.y))
+}
+
+const DELETED: &str = "Mod apagado. Os recordes dele ficam guardados.";
+const DELETE_FAILED: &str = "Nao foi possivel apagar este mod (o motivo esta no terminal).";
+const DELETE_GLOBAL: &str = "A pasta mods/ global nao pode ser apagada daqui.";
+
 /// Limites de texto por linha (o desenho ainda encolhe o que passar da largura).
 const MAX_NAME: usize = 48;
 const MAX_DESCRIPTION: usize = 110;
 
 const SAVE_FAILED: &str = "Nao foi possivel gravar mods.json: a mudanca vale so ate fechar o jogo.";
+const HUB_OFF: &str = "Ative o mod para abrir os menus dele.";
+const HUB_BROKEN: &str = "Os menus deste mod nao abriram (o motivo esta no terminal). As musicas estao no Freeplay.";
 const NO_PRIORITY: &str = "Este mod ja esta no limite da lista de prioridade.";
 
 /// Miniatura de uma linha.
@@ -56,6 +83,8 @@ struct Row {
     thumb: Thumb,
     engine: ModEngine,
     enabled: bool,
+    /// Tem menus próprios.
+    hub: bool,
 }
 
 impl Row {
@@ -71,6 +100,7 @@ impl Row {
             description: one_line(description, MAX_DESCRIPTION),
             engine: mod_engine::detect(m),
             enabled: m.enabled,
+            hub: !m.global && crate::mod_hub::exists(&m.path),
         }
     }
 }
@@ -102,6 +132,17 @@ pub struct ModsState {
     browser: Option<ModsBrowser>,
     /// Um mod que já estava em uso mudou por dentro: as raízes são as mesmas, mas os menus precisam recarregar.
     updated: bool,
+    /// Perguntando se apaga o mod escolhido; `true` = o cursor está no "Apagar".
+    asking: Option<bool>,
+    /// Os menus de um mod, abertos por cima da lista.
+    hub: Option<Box<ModHub>>,
+    /// Os que abriram uma música: esperam por ela sem nada na placa. `resume` = voltar para eles na próxima entrada.
+    resting: Option<Box<ModHub>>,
+    resume: bool,
+    /// Os que acabaram de fechar, até a arte deles voltar para o `store`.
+    closing: Option<Box<ModHub>>,
+    /// Uma música vai abrir no próximo quadro.
+    starting: bool,
 }
 
 impl ModsState {
@@ -125,6 +166,12 @@ impl ModsState {
             lerp_selected: 0.0,
             browser: None,
             updated: false,
+            asking: None,
+            hub: None,
+            resting: None,
+            resume: false,
+            closing: None,
+            starting: false,
         };
         s.rebuild_rows();
         s
@@ -162,6 +209,15 @@ impl ModsState {
         }
         for id in self.old_thumbs.drain(..) {
             store.release(id);
+        }
+        for h in [&mut self.resting, &mut self.hub].into_iter().take(if visible { 1 } else { 2 }).flatten() {
+            h.release(store);
+        }
+        if let Some(mut h) = self.closing.take() {
+            h.release(store);
+        }
+        if let Some(h) = self.hub.as_mut().filter(|_| visible) {
+            return h.sync(store);
         }
         if visible && let Some(r) = self.rows.iter_mut().find(|r| r.thumb == Thumb::Pending) {
             r.thumb = mod_thumb::load(store, &r.path).map_or(Thumb::Missing, Thumb::Ready);
@@ -214,6 +270,29 @@ impl ModsState {
         }
     }
 
+    pub fn hub(&self) -> Option<&ModHub> {
+        self.hub.as_deref()
+    }
+
+    /// Há menus de mod à espera do fim da música que eles abriram? Então a próxima entrada volta para eles.
+    pub fn resume_hub(&mut self) -> bool {
+        self.resume = self.resting.is_some();
+        self.resume
+    }
+
+    /// Abre os menus do mod escolhido.
+    fn open_hub(&mut self, ctx: &mut MenuContext) {
+        let Some(m) = self.manager.all().get(self.selected).filter(|_| self.rows.get(self.selected).is_some_and(|r| r.hub)) else { return };
+        if !m.enabled {
+            self.message = Some(HUB_OFF);
+            return ctx.audio.play(MenuSfx::Cancel);
+        }
+        let owner = assets::ModOwner { dir: m.path.clone(), folder: m.folder.clone(), name: m.display_name().to_owned(), gb_id: crate::mod_identity::gb_id_of(&m.path) };
+        self.hub = ModHub::open(&owner).map(Box::new);
+        self.message = self.hub.is_none().then_some(HUB_BROKEN);
+        ctx.audio.play(if self.hub.is_some() { MenuSfx::Confirm } else { MenuSfx::Cancel });
+    }
+
     /// Relê a pasta de mods: um mod copiado com o jogo aberto já aparece.
     pub fn on_enter(&mut self, ctx: &mut MenuContext) {
         if self.live {
@@ -225,6 +304,12 @@ impl ModsState {
         self.message = None;
         self.browser = None;
         self.updated = false;
+        self.asking = None;
+        self.starting = false;
+        self.hub = self.resting.take().filter(|_| std::mem::take(&mut self.resume));
+        if let Some(h) = &mut self.hub {
+            h.refresh();
+        }
         self.lerp_selected = self.selected as f32;
         ctx.audio.start_music();
     }
@@ -237,6 +322,47 @@ impl ModsState {
             assets::set_mods(self.manager.clone());
         }
         self.rebuild_rows();
+    }
+
+    /// Apaga do disco o mod escolhido. O save fica: só passa a dizer que ele não está instalado.
+    fn delete_selected(&mut self) {
+        let Some(m) = self.manager.all().get(self.selected).cloned() else { return };
+        let base = self.manager.game_root().join(if m.content { crate::mods::CONTENT_DIR } else { MODS_DIR });
+        if let Err(e) = crate::mods::remove_mod(&base, &m.folder) {
+            eprintln!("[mods] WARN: não apaguei {}: {e}", m.path.display());
+            self.message = Some(DELETE_FAILED);
+            return;
+        }
+        // Reinstalado, ele volta ligado e na ordem de um mod novo.
+        self.prefs.mods.retain(|p| !p.id.eq_ignore_ascii_case(&m.id()));
+        self.updated |= m.enabled;
+        if self.live {
+            let saved = self.prefs.save();
+            self.rescan();
+            assets::set_mods(self.manager.clone());
+            crate::settings::SaveData::load().save();
+            self.message = Some(if saved { DELETED } else { SAVE_FAILED });
+        } else {
+            self.manager = ModManager::discover(self.manager.game_root().to_path_buf());
+            self.rebuild_rows();
+            self.message = Some(DELETED);
+        }
+        self.lerp_selected = self.selected as f32;
+    }
+
+    fn update_question(&mut self, yes: bool, input: &MenuInput, ctx: &mut MenuContext) {
+        let p = input.pointer;
+        if input.back || hit(ASK_NO, p) || (input.accept && !yes) {
+            self.asking = None;
+            ctx.audio.play(MenuSfx::Cancel);
+        } else if hit(ASK_YES, p) || (input.accept && yes) {
+            self.asking = None;
+            self.delete_selected();
+            ctx.audio.play(MenuSfx::Confirm);
+        } else if input.horizontal() != 0 {
+            self.asking = Some(input.horizontal() > 0);
+            ctx.audio.play(MenuSfx::Scroll);
+        }
     }
 
     /// Grava e passa a usar o estado atual.
@@ -261,10 +387,45 @@ impl ModsState {
             }
             return Transition::Stay;
         }
-        let (x, y, w, h) = GET_MODS;
-        let p = input.pointer;
-        let clicked = p.click && (x..x + w).contains(&f32::from(p.x)) && (y..y + h).contains(&f32::from(p.y));
-        if input.tab || clicked {
+        if let Some(h) = &mut self.hub {
+            return match h.update(input, dt, ctx) {
+                HubAction::Stay => Transition::Stay,
+                HubAction::Close => {
+                    // A arte volta para o `store` na próxima sincronia.
+                    (self.closing, self.resume) = (self.hub.take(), false);
+                    Transition::Stay
+                }
+                HubAction::Start(t) => {
+                    self.resting = self.hub.take();
+                    self.starting = true;
+                    t
+                }
+            };
+        }
+        if let Some(yes) = self.asking {
+            self.update_question(yes, input, ctx);
+            return Transition::Stay;
+        }
+        if input.text.typed.chars().iter().any(|c| c.eq_ignore_ascii_case(&'m')) || hit(HUB, input.pointer) {
+            self.open_hub(ctx);
+            return Transition::Stay;
+        }
+        if input.remove || hit(DELETE, input.pointer) {
+            // Começa no "Não": um Enter a mais não apaga nada.
+            match self.manager.all().get(self.selected) {
+                Some(m) if !m.global => {
+                    self.asking = Some(false);
+                    self.message = None;
+                    ctx.audio.play(MenuSfx::Scroll);
+                }
+                m => {
+                    self.message = m.map(|_| DELETE_GLOBAL);
+                    ctx.audio.play(MenuSfx::Cancel);
+                }
+            }
+            return Transition::Stay;
+        }
+        if input.tab || hit(GET_MODS, input.pointer) {
             self.open_browser(Arc::new(CurlHttp::default()));
             ctx.audio.play(MenuSfx::Confirm);
             return Transition::Stay;
@@ -321,6 +482,13 @@ impl ModsState {
 
     /// Monta o frame no contrato.
     pub fn render(&self, ctx: &MenuContext, out: &mut RenderList, m: &dyn TextMetrics) {
+        if self.starting {
+            // A música vai entrar: a lista não pisca no quadro que falta.
+            return out.rect(0.0, 0.0, VIRTUAL_W, VIRTUAL_H, 0x0000_00FF);
+        }
+        if let Some(h) = &self.hub {
+            return h.render(out, m);
+        }
         let tint = Color::from_rgba(113, 160, 253, 255);
         match self.bg {
             Some(bg) => {
@@ -349,7 +517,17 @@ impl ModsState {
         ctx.alphabet.draw(out, m, "MODS", 60.0, 26.0, 60.0, WHITE, 0.0);
         let (x, y, w, h) = GET_MODS;
         out.rect(x, y, w, h, c32(Color::new(0.0, 0.0, 0.0, 0.6)));
-        out.text(FontId::Ui, "Baixar mods (Tab)", x + w / 2.0, y + 33.0, 28.0, 0xFFFF_FFFF, Align::Center);
+        out.text(FontId::Ui, t("Baixar mods (Tab)"), x + w / 2.0, y + 33.0, 28.0, 0xFFFF_FFFF, Align::Center);
+        if !self.rows.is_empty() {
+            let (x, y, w, h) = DELETE;
+            out.rect(x, y, w, h, 0x4A08_10B0);
+            if self.rows.get(self.selected).is_some_and(|r| r.hub) {
+                let (x, y, w, h) = HUB;
+                out.rect(x, y, w, h, 0x3A20_60D0);
+                out.text(FontId::Ui, t("Menus do mod (M)"), x + w / 2.0, y + 33.0, 28.0, 0xE8D8_FFFF, Align::Center);
+            }
+            out.text(FontId::Ui, t("Apagar (Del)"), x + w / 2.0, y + 33.0, 28.0, 0xFFB8_B8FF, Align::Center);
+        }
 
         if self.rows.is_empty() {
             text_outlined(out, "Nenhum mod encontrado", VIRTUAL_W / 2.0, VIRTUAL_H / 2.0 - 20.0, 48.0, WHITE, 0.5);
@@ -357,13 +535,16 @@ impl ModsState {
         }
 
         out.rect(0.0, VIRTUAL_H - 92.0, VIRTUAL_W, 92.0, c32(Color::new(0.0, 0.0, 0.0, 0.6)));
-        let info = self.message.or_else(|| self.rows.get(self.selected).map(|r| r.description.as_str())).unwrap_or_default();
+        let info = self.message.map(t).or_else(|| self.rows.get(self.selected).map(|r| r.description.as_str())).unwrap_or_default();
         if !info.is_empty() {
             let size = fit(m, info, 28.0, VIRTUAL_W - 80.0);
             text_outlined(out, info, VIRTUAL_W / 2.0, VIRTUAL_H - 52.0, size, WHITE, 0.5);
         }
-        text_outlined(out, "Cima/Baixo: escolher | Enter: ativar/desativar | Esq/Dir: prioridade (o de cima vence) | Tab: baixar mods | Esc: voltar",
+        text_outlined(out, "Cima/Baixo: escolher | Enter: ativar/desativar | Esq/Dir: prioridade (o de cima vence) | Del: apagar | Tab: baixar | Esc: voltar",
             VIRTUAL_W / 2.0, VIRTUAL_H - 14.0, 22.0, LIGHTGRAY, 0.5);
+        if let (Some(yes), Some(row)) = (self.asking, self.rows.get(self.selected)) {
+            render_question(out, m, row, yes);
+        }
     }
 
     fn render_row(&self, ctx: &MenuContext, out: &mut RenderList, m: &dyn TextMetrics, i: usize, row: &Row, y: f32) {
@@ -409,6 +590,23 @@ impl ModsState {
             ("OFF", Color::new(1.0, 0.55, 0.55, alpha))
         };
         text_outlined(out, state, VIRTUAL_W - 90.0, y + H / 2.0 + 13.0, 44.0, state_color, 1.0);
+    }
+}
+
+fn render_question(out: &mut RenderList, m: &dyn TextMetrics, row: &Row, yes: bool) {
+    out.rect(0.0, 0.0, VIRTUAL_W, VIRTUAL_H, 0x0000_00A0);
+    let (x, y, w, h) = ASK;
+    out.rect(x - 3.0, y - 3.0, w + 6.0, h + 6.0, 0xFFFF_FFFF);
+    out.rect(x, y, w, h, 0x1C16_30FF);
+    text_outlined(out, "Apagar este mod do disco?", x + w / 2.0, y + 48.0, 36.0, WHITE, 0.5);
+    text_outlined(out, &row.name, x + w / 2.0, y + 94.0, fit(m, &row.name, 34.0, w - 60.0), Color::new(1.0, 0.85, 0.5, 1.0), 0.5);
+    text_outlined(out, "Os recordes e os ajustes ficam guardados e voltam se ele for instalado de novo.", x + w / 2.0, y + 134.0, 22.0, LIGHTGRAY, 0.5);
+    for ((bx, by, bw, bh), label, on, color) in [(ASK_NO, "Nao", !yes, 0x3A3A_58FF), (ASK_YES, "Apagar", yes, 0xA01E_2EFF)] {
+        if on {
+            out.rect(bx - 4.0, by - 4.0, bw + 8.0, bh + 8.0, 0xFFFF_FFFF);
+        }
+        out.rect(bx, by, bw, bh, color);
+        out.text(FontId::Ui, t(label), bx + bw / 2.0, by + 38.0, 32.0, if on { 0xFFFF_FFFF } else { 0xFFFF_FF90 }, Align::Center);
     }
 }
 
@@ -557,6 +755,34 @@ mod tests {
         out.begin(LOGICAL_HD);
         s.render(&ctx, &mut out, &Mono);
         assert_eq!(out.capacities(), caps);
+    }
+
+    #[test]
+    fn deleting_asks_first_and_starts_on_no() {
+        let t = Tmp::new("apaga");
+        let mut ctx = MenuContext::new(MenuAudio::silent());
+        let mut s = ModsState::detached(ModManager::discover(&t.0));
+        s.on_enter(&mut ctx);
+        let mut send = |s: &mut ModsState, f: fn(&mut MenuInput)| s.update(&press(f), 0.016, &mut ctx);
+        // C, B, A, global. Enter logo depois do Delete é um "não", e Esc fecha só a pergunta.
+        send(&mut s, |i| i.remove = true);
+        send(&mut s, |i| i.accept = true);
+        send(&mut s, |i| i.remove = true);
+        assert_eq!(send(&mut s, |i| i.back = true), Transition::Stay);
+        assert_eq!((order(&s).len(), s.asking), (4, None));
+        send(&mut s, |i| i.down = true);
+        send(&mut s, |i| i.remove = true);
+        send(&mut s, |i| i.right = true);
+        send(&mut s, |i| i.accept = true);
+        assert_eq!(order(&s).iter().map(|o| o.0.as_str()).collect::<Vec<_>>(), ["mods/C", "mods/A", "mods"]);
+        assert!(!t.0.join("mods/B").exists() && t.0.join("mods/A").exists() && s.changed());
+        // A pasta global não.
+        send(&mut s, |i| i.up = true);
+        send(&mut s, |i| i.up = true);
+        send(&mut s, |i| i.remove = true);
+        assert_eq!((s.asking, s.message), (None, Some(DELETE_GLOBAL)));
+        send(&mut s, |i| (i.pointer.click, i.pointer.x, i.pointer.y) = (true, 0, 0));
+        assert_eq!(order(&s).len(), 3);
     }
 
     #[test]

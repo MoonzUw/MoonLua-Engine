@@ -18,6 +18,8 @@ pub enum Action {
     Favorite,
     /// Tab — volta ao Character Select (Freeplay).
     CharSelect,
+    /// Delete — apagar (menu de mods).
+    Remove,
 }
 
 impl Action {

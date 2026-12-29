@@ -112,7 +112,7 @@ pub fn load_style(roots: &Roots, key: &str) -> Option<FreeplayStyleData> {
 
 fn read_json(path: &Path) -> Option<Value> {
     let text = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
+    crate::json::from_str(text.trim_start_matches('\u{feff}')).ok()
 }
 
 /// Primeiro arquivo `data/<rel>` das raízes (overlay), por nome, com os remendos `_merge/` dos mods ativos.

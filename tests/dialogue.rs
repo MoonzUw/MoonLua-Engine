@@ -98,11 +98,14 @@ impl Rig {
 const ENTER: KeyFrame = KeyFrame { pause: true, ..NONE };
 const SKIP: KeyFrame = KeyFrame { restart: true, ..NONE };
 const NONE: KeyFrame = KeyFrame {
+    typed: moonlua_engine::gimmicks::Typed::NONE,
+    script: moonlua_engine::script_keys::Taps::NONE,
     lanes: moonlua_engine::rhythm::LaneInput { held: [false; 4], pressed: [false; 4] },
     restart: false,
     toggle_debug: false,
     pause: false,
     back: false,
+    taps: moonlua_engine::mechanics::Taps::NONE,
 };
 
 #[test]

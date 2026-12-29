@@ -57,6 +57,7 @@ use self::vfs::{EngineVfs, Roots, SoundTable};
 use crate::audio::{decode_tolerant, MenuSfx};
 use crate::menu::MenuContext;
 use crate::play::SongPick;
+use crate::session::Session;
 use crate::settings::{config_dir, SaveData};
 use crate::song::Difficulty;
 
@@ -165,10 +166,13 @@ fn favorites_path() -> PathBuf {
     config_dir().join("favorites.json")
 }
 
+fn read_favorites() -> Option<Vec<String>> {
+    crate::storage::read(&favorites_path(), |t| serde_json::from_str(t).ok())
+}
+
 fn load_favorites(cat: &Catalog) -> Favorites {
     let mut favs = Favorites::with_capacity(cat.songs.len());
-    let Ok(text) = std::fs::read_to_string(favorites_path()) else { return favs };
-    let Ok(keys) = serde_json::from_str::<Vec<String>>(&text) else { return favs };
+    let Some(keys) = read_favorites() else { return favs };
     for k in keys {
         if let Some(s) = cat.songs.iter().find(|s| *s.key == *k) {
             favs.set(s.id, true);
@@ -187,20 +191,10 @@ fn favorite_keys<'a>(songs: &[(&'a str, bool)], old: &'a [String]) -> Vec<&'a st
 
 fn save_favorites(cat: &Catalog, favs: &Favorites) {
     let path = favorites_path();
-    let old: Vec<String> = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let old = read_favorites().unwrap_or_default();
     let songs: Vec<(&str, bool)> = cat.songs.iter().map(|s| (&*s.key, favs.is_fav(s.id))).collect();
     let keys = favorite_keys(&songs, &old);
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    match serde_json::to_string(&keys) {
-        Ok(json) => {
-            if let Err(e) = std::fs::write(&path, json) {
-                eprintln!("[select] não salvou favoritos em {}: {e}", path.display());
-            }
-        }
-        Err(e) => eprintln!("[select] favoritos: {e}"),
-    }
+    crate::storage::save(&path, &serde_json::to_string(&keys).unwrap_or_default());
 }
 
 impl SelectScreen<EngineVfs> {
@@ -334,9 +328,9 @@ impl<V: ScreenVfs> SelectScreen<V> {
             );
         }
 
-        let pref_diff = (0..cat.diff_names.len())
-            .find(|i| &*cat.diff_names[*i] == "normal")
-            .map_or(DiffId(0), |i| DiffId(i as u32));
+        let last = Session::load();
+        let diff = |name: &str| (0..cat.diff_names.len()).find(|i| *cat.diff_names[*i] == *name).map(|i| DiffId(i as u32));
+        let pref_diff = diff(&last.difficulty).or_else(|| diff("normal")).unwrap_or(DiffId(0));
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0x9E37_79B9, |d| (d.as_nanos() as u32) | 1);
@@ -352,8 +346,11 @@ impl<V: ScreenVfs> SelectScreen<V> {
             true => Resume { ch: CharId(cat.chars.iter().position(|c| &*c.key == "bf").unwrap_or(0) as _), ..r },
             false => r,
         });
-        let remembered = resume.map_or(CharId::NONE, |r| r.ch);
-        let module = SelectModule::new(bank, ui, cat, remembered, pref_diff, CsConfig::default(), seed);
+        let known = cat.chars.iter().position(|c| *c.key == *last.character).map_or(CharId::NONE, |i| CharId(i as _));
+        let remembered = resume.map_or(known, |r| r.ch);
+        let song = cat.songs.iter().find(|s| *s.key == *last.song).map_or(SongId::NONE, |s| s.id);
+        let mut module = SelectModule::new(bank, ui, cat, remembered, pref_diff, CsConfig::default(), seed);
+        module.flow.fp.remember(song, last.filter);
 
         let mut s = Self {
             vfs,
@@ -375,13 +372,24 @@ impl<V: ScreenVfs> SelectScreen<V> {
             sfx,
         };
         if let Some(r) = resume {
-            s.module.start_at_freeplay(r.ch, r.skin, &s.scores, &mut s.favs, &mut s.worker, &s.clock);
+            s.module.resume_freeplay(r.ch, r.skin, &s.scores, &mut s.favs, &mut s.worker, &s.clock);
         }
         s
     }
 
     pub fn last_choice(&self) -> Option<Resume> {
         self.last_choice
+    }
+
+    /// Grava o que está escolhido, para a próxima vez que o Select abrir.
+    fn save_session(&self) {
+        let (cat, fp) = (&self.module.cat, &self.module.flow.fp);
+        let old = Session::load();
+        // Quem só passou pelo Character Select não escolheu música: fica a de antes.
+        let character = cat.chars.get(fp.character.idx()).map_or_else(|| old.character.clone(), |c| c.key.to_string());
+        let song = cat.songs.get(fp.remembered().idx()).map(|s| s.key.to_string()).unwrap_or_default();
+        let now = Session { character, skin: fp.skin, song, difficulty: cat.diff_name(fp.pref_diff).to_owned(), filter: Some(fp.filter), ..old.clone() };
+        now.save(&old);
     }
 
     pub fn catalog(&self) -> &Catalog {
@@ -394,6 +402,7 @@ impl<V: ScreenVfs> SelectScreen<V> {
         if std::mem::take(&mut self.favs_dirty) {
             save_favorites(&self.module.cat, &self.favs);
         }
+        self.save_session();
         moonz_select::engine::AudioPreview::stop(&mut self.worker, 0.0);
     }
 
@@ -402,7 +411,7 @@ impl<V: ScreenVfs> SelectScreen<V> {
     pub fn resume(&mut self, save: &SaveData) {
         self.scores.rebuild(&self.module.cat, save);
         if let Some(r) = self.last_choice {
-            self.module.start_at_freeplay(r.ch, r.skin, &self.scores, &mut self.favs, &mut self.worker, &self.clock);
+            self.module.resume_freeplay(r.ch, r.skin, &self.scores, &mut self.favs, &mut self.worker, &self.clock);
         }
     }
 
@@ -499,6 +508,7 @@ impl<V: ScreenVfs> SelectScreen<V> {
 
     /// Fecha a tela: para o preview, devolve todas as texturas ao VFS e grava os favoritos.
     pub fn close(mut self, ctx: &mut MenuContext) {
+        self.save_session();
         self.module.unload(&mut self.vfs, &self.scores, &mut self.favs, &mut self.worker, &self.clock);
         if self.favs_dirty {
             save_favorites(&self.module.cat, &self.favs);

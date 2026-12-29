@@ -3,15 +3,24 @@
 //! - [`net`]: transporte HTTP atrás do trait [`net::Http`]. A implementação padrão é o cliente nativo
 //!   [`net::HttpClient`], o mesmo do modo Online e do Newgrounds.
 //! - [`api`]: URLs e leitura das respostas do GameBanana (funções puras).
-//! - [`inflate`] / [`unzip`]: leitor de `.zip` só com `std`. `.rar` e `.7z` são recusados com aviso.
+//! - [`catalog`]: a lista por fatias (categoria, ordem, busca), com cache em disco e novas tentativas.
+//! - [`inflate`] / [`unzip`]: leitor de `.zip` só com `std`. [`archive`] abre também `.rar` e `.7z`, pelo programa do sistema.
+//! - [`mediafire`]: link direto e download de um mirror do MediaFire.
+//! - [`import`]: transforma um jogo completo (executável) numa pasta de mod, só com os assets. [`local`]: pacotes no computador.
 //! - [`install`]: guarda de caminhos, `mods/.staging/`, `mods/<slug>` e `.moonlua-meta.json`.
 //!
 //! Nada aqui roda no laço de desenho: cada operação é uma [`Task`] numa thread própria, que manda [`Event`]s por um
 //! canal. A tela só chama [`Task::poll`], que nunca espera.
 
 pub mod api;
+pub mod archive;
+pub mod catalog;
+pub mod diag;
+pub mod import;
 pub mod inflate;
 pub mod install;
+pub mod local;
+pub mod mediafire;
 pub mod net;
 pub mod unzip;
 
@@ -44,8 +53,16 @@ pub enum DlError {
     BadResponse,
     #[error("Este mod nao tem arquivo para baixar.")]
     NoFiles,
-    #[error("Formato {0} nao suportado (so .zip). Extraia a mao em mods/.")]
+    #[error("Formato {0} nao suportado (.zip, .7z ou .rar).")]
     Unsupported(String),
+    #[error("Para abrir {0}, instale o bsdtar (libarchive), o 7-Zip ou o unrar.")]
+    NeedsTool(&'static str),
+    /// O pacote só traz links para outro site.
+    #[error("Este pacote so traz links. Baixe por um deles e use Importar arquivo local.")]
+    OnlyLinks(Vec<api::Mirror>),
+    /// O download direto não dá: o motivo. A tela abre o link no navegador.
+    #[error("Download direto indisponivel: {0}.")]
+    NeedsBrowser(&'static str),
     #[error("Bloqueado: o antivirus do GameBanana acusou este arquivo.")]
     Infected,
     #[error("O GameBanana ainda esta analisando este arquivo. Tente mais tarde.")]
@@ -97,6 +114,8 @@ impl Cancel {
 pub enum Phase {
     Download,
     Extract,
+    /// Copiando os assets de um executável para o formato de mod.
+    Import,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,22 +213,35 @@ impl<T> Drop for Task<T> {
     }
 }
 
-/// Uma página da lista (ou da busca).
-pub fn list_mods(http: Arc<dyn net::Http>, query: &str, page: u32) -> Task<api::Page> {
-    let url = api::list_url(query, page);
-    Task::spawn("moonlua-mods-lista", move |cancel, _| api::parse_page(&net::get_bytes(&*http, &url, cancel)?))
+/// Uma página da lista (ou da busca). `fresh` = sem o cache.
+pub fn list_mods(http: Arc<dyn net::Http>, cache: Option<catalog::Cache>, query: api::Query, fresh: bool) -> Task<api::Page> {
+    Task::spawn("moonlua-mods-lista", move |cancel, _| catalog::fetch(&*http, cache.as_ref(), &query, fresh, cancel))
 }
 
 /// Arquivos publicados de um mod.
-pub fn list_files(http: Arc<dyn net::Http>, mod_id: u64) -> Task<Vec<api::RemoteFile>> {
+pub fn list_files(http: Arc<dyn net::Http>, mod_id: u64) -> Task<api::Downloads> {
     let url = api::files_url(mod_id);
-    Task::spawn("moonlua-mods-arquivos", move |cancel, _| api::parse_files(&net::get_bytes(&*http, &url, cancel)?))
+    Task::spawn("moonlua-mods-arquivos", move |cancel, _| api::parse_files(&catalog::get_retrying(&*http, &url, cancel)?))
 }
 
 /// Baixa, extrai e instala em `mods_dir`.
 pub fn install_mod(http: Arc<dyn net::Http>, mods_dir: PathBuf, entry: api::ModEntry, file: api::RemoteFile) -> Task<install::Installed> {
     Task::spawn("moonlua-mods-download", move |cancel, rep| {
         install::download_and_install(&*http, &mods_dir, &entry, &file, cancel, &mut |p| rep.progress(p))
+    })
+}
+
+/// Baixa um mirror ([`mediafire::is_file_link`]) e instala como qualquer pacote. `entry` = o mod do GameBanana de que ele é.
+pub fn install_mirror(http: Arc<dyn net::Http>, mods_dir: PathBuf, url: String, entry: Option<api::ModEntry>) -> Task<install::Installed> {
+    Task::spawn("moonlua-mods-mirror", move |cancel, rep| {
+        install::install_mirror(&*http, &mods_dir, &url, entry.as_ref(), cancel, &mut |p| rep.progress(p))
+    })
+}
+
+/// Instala um pacote (ou pasta) deste computador. `entry` = o mod do GameBanana a que ele pertence, se for um mirror.
+pub fn install_local(mods_dir: PathBuf, source: PathBuf, entry: Option<api::ModEntry>) -> Task<install::Installed> {
+    Task::spawn("moonlua-mods-importar", move |cancel, rep| {
+        install::install_local(&mods_dir, &source, entry.as_ref(), cancel, &mut |p| rep.progress(p))
     })
 }
 

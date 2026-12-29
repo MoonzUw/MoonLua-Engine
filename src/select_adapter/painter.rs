@@ -144,6 +144,12 @@ pub fn scissor_px(camera: Option<&Camera2D>, x0: f32, y0: f32, x1: f32, y1: f32,
     (l as i32, t as i32, (r.ceil() - l).max(0.0) as i32, (btm.ceil() - t).max(0.0) as i32)
 }
 
+/// A parte comum de dois scissors.
+fn intersect_px(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+    let (x, y) = (a.0.max(b.0), a.1.max(b.1));
+    (x, y, ((a.0 + a.2).min(b.0 + b.2) - x).max(0), ((a.1 + a.3).min(b.1 + b.3) - y).max(0))
+}
+
 /// Maior prefixo de `s` (em fronteira de char) cuja largura `measure` cabe em `max_w`.
 /// Busca binária: ~log2(n) medições, nenhuma alocação.
 pub fn fit_prefix(s: &str, max_w: f32, measure: impl Fn(&str) -> f32) -> &str {
@@ -162,7 +168,7 @@ impl MqPainter<'_> {
     /// `cmd` precisa ser `DrawCmd::Text`; `s` é o texto da arena.
     /// Com `clip_w > 0` e texto maior que a faixa, o texto começa na borda esquerda da
     /// faixa e o excesso é cortado de verdade (scissor da GPU), sem reticências.
-    fn text(&self, cmd: &DrawCmd, s: &str) {
+    fn text(&self, cmd: &DrawCmd, s: &str, outer: Option<(i32, i32, i32, i32)>) {
         let DrawCmd::Text { font, size, x, y, color, clip_w, align, .. } = *cmd else { return };
         let fnt = self.gfx.font(font);
         let px = size.round().clamp(4.0, 200.0) as u16;
@@ -189,11 +195,12 @@ impl MqPainter<'_> {
             // (acentos/descendentes). O corte "de verdade" já foi feito na fronteira da letra.
             let pad = moonz_select::tuning::layout::text::CLIP_PAD;
             let rect = scissor_px(self.camera, l - pad, y - size, r + pad, y + size * 2.0, screen_dpi_scale());
+            let rect = outer.map_or(rect, |o| intersect_px(rect, o));
             let gl = unsafe { get_internal_gl() };
             gl.quad_gl.scissor(Some(rect));
             draw_text_ex(s, left, base, params);
             let gl = unsafe { get_internal_gl() };
-            gl.quad_gl.scissor(None);
+            gl.quad_gl.scissor(outer);
         } else {
             draw_text_ex(s, left, base, params);
         }
@@ -238,6 +245,7 @@ impl Painter for MqPainter<'_> {
     fn submit(&mut self, list: &DrawList) {
         // Material ativo: None = padrão. Troca só quando muda (preserva o batching).
         let mut active: Option<Blend> = None;
+        let mut clip: Option<(i32, i32, i32, i32)> = None;
         for cmd in list.cmds() {
             let want = match cmd {
                 DrawCmd::Sprite { blend: Blend::Additive, .. } | DrawCmd::Quad { blend: Blend::Additive, .. } if self.additive.is_some() => Some(Blend::Additive),
@@ -299,12 +307,21 @@ impl Painter for MqPainter<'_> {
                 }
                 DrawCmd::Text { start, len, .. } => {
                     let s = list.text_of(start, len);
-                    self.text(cmd, s);
+                    self.text(cmd, s, clip);
+                }
+                DrawCmd::Clip(r) => {
+                    clip = r.map(|r| scissor_px(self.camera, r.x, r.y, r.x + r.w, r.y + r.h, screen_dpi_scale()));
+                    let gl = unsafe { get_internal_gl() };
+                    gl.quad_gl.scissor(clip);
                 }
             }
         }
         if active.is_some() {
             gl_use_default_material();
+        }
+        if clip.is_some() {
+            let gl = unsafe { get_internal_gl() };
+            gl.quad_gl.scissor(None);
         }
     }
 }
@@ -328,6 +345,12 @@ mod tests {
         assert_eq!(fit_prefix("ação longa", 35.0, w), "açã");
         assert_eq!(fit_prefix("abc", 5.0, w), "");
         assert_eq!(fit_prefix("abc", 100.0, w), "abc");
+    }
+
+    #[test]
+    fn a_text_clip_never_leaves_the_outer_clip() {
+        assert_eq!(intersect_px((0, 0, 100, 50), (20, 10, 200, 20)), (20, 10, 80, 20));
+        assert_eq!(intersect_px((0, 0, 10, 10), (50, 50, 5, 5)), (50, 50, 0, 0));
     }
 
     #[test]

@@ -10,6 +10,7 @@
 
 use crate::audio::MenuSfx;
 use crate::gfx::{Align, Blend, FontId, RenderList, SpriteParams, Tex, TextMetrics, TextureStore};
+use crate::i18n::{phrase, t};
 use crate::menu::{c32, menu_backdrop, song_color, text_outlined, wrap_index, MenuContext, MenuInput, Transition};
 use crate::mods_menu::fit;
 use crate::online::protocol::{
@@ -17,7 +18,7 @@ use crate::online::protocol::{
 };
 use crate::online::{Link, Offline, Online, Op};
 use crate::render::{VIRTUAL_H, VIRTUAL_W};
-use crate::settings::{SaveData, Settings};
+use crate::settings::{tr, SaveData, Settings};
 use crate::song::{order_by_weeks, Difficulty, SongEntry};
 use crate::story::WeekEntry;
 use macroquad::prelude::*;
@@ -452,7 +453,7 @@ impl OnlineState {
 
     fn say(&mut self, text: &str, bad: bool) {
         self.status.0.clear();
-        self.status.0.push_str(text);
+        self.status.0.push_str(&phrase(text));
         self.status.1 = bad;
     }
 
@@ -495,6 +496,8 @@ impl OnlineState {
         self.field = None;
         self.countdown = None;
         ctx.audio.play(MenuSfx::Confirm);
+        // Quem monta a partida usa as regras padrão.
+        crate::play::rival_is_next();
         Some(Transition::StartRival { dir, difficulty })
     }
 
@@ -822,44 +825,44 @@ impl OnlineState {
 
     fn rebuild(&mut self, ctx: &MenuContext, save: &SaveData) {
         let v = ctx.online.view();
-        let line = |name: &str, value: String| Line { name: name.into(), value, color: WHITE32, ..Line::default() };
+        let line = |name: &str, value: String| Line { name: t(name).into(), value, color: WHITE32, ..Line::default() };
         let choice = |s: &str| format!("< {s} >");
         self.lines.form = match self.tab {
             Tab::Create => {
                 let song = self.form.kind == TargetKind::Song;
-                let empty = if song { "nenhuma musica instalada" } else { "nenhuma semana completa" };
+                let empty = t(if song { "nenhuma musica instalada" } else { "nenhuma semana completa" });
                 vec![
-                    line("Tipo", choice(if song { "Musica" } else { "Semana" })),
+                    line("Tipo", choice(t(if song { "Musica" } else { "Semana" }))),
                     line(if song { "Musica" } else { "Semana" }, self.entry().map_or(empty.into(), |e| choice(&e.title))),
                     line("Dificuldade", choice(self.form.difficulty.label())),
                     line("Modo", choice(mode_label(self.form.mode))),
-                    line("Sala", choice(if self.form.private { "Privada (so com codigo)" } else { "Publica" })),
+                    line("Sala", choice(t(if self.form.private { "Privada (so com codigo)" } else { "Publica" }))),
                     line("CRIAR SALA", String::new()),
                 ]
             }
             Tab::Search => {
                 let code = match &self.field {
                     Some(f) if f.code => format!("{}_", f.text),
-                    _ => "Enter: digitar".into(),
+                    _ => t("Enter: digitar").into(),
                 };
                 vec![
                     line("Entrar por codigo", code),
-                    line("Modo", choice(self.filter.mode.map_or("Todos", mode_label))),
-                    line("Dificuldade", choice(self.filter.difficulty.map_or("Todas", Difficulty::label))),
-                    line("Salas", choice(if self.filter.only_free { "So com vaga" } else { "Todas" })),
+                    line("Modo", choice(self.filter.mode.map_or(t("Todos"), mode_label))),
+                    line("Dificuldade", choice(self.filter.difficulty.map_or(t("Todas"), Difficulty::label))),
+                    line("Salas", choice(t(if self.filter.only_free { "So com vaga" } else { "Todas" }))),
                 ]
             }
         };
         self.lines.rooms = (0..self.shown.len())
             .filter_map(|i| self.room(&ctx.online, i))
             .map(|r| {
-                let t = &r.spec.target;
-                let list = if t.kind == TargetKind::Song { &self.songs } else { &self.weeks };
-                let have = list.iter().any(|e| e.id.eq_ignore_ascii_case(&t.id));
-                let week = if t.kind == TargetKind::Week { "Semana: " } else { "" };
-                let missing = if have { "" } else { " | falta instalar" };
+                let goal = &r.spec.target;
+                let list = if goal.kind == TargetKind::Song { &self.songs } else { &self.weeks };
+                let have = list.iter().any(|e| e.id.eq_ignore_ascii_case(&goal.id));
+                let week = if goal.kind == TargetKind::Week { tr("Semana: ", "Week: ") } else { "" };
+                let missing = if have { "" } else { tr(" | falta instalar", " | not installed") };
                 Line {
-                    name: format!("{week}{} [{}]", t.title, r.spec.difficulty.label()),
+                    name: format!("{week}{} [{}]", goal.title, r.spec.difficulty.label()),
                     value: format!("{} | {} | {}/{}{missing}", mode_label(r.spec.mode), r.host, r.players.len(), r.slots),
                     color: if r.free() > 0 && have { WHITE32 } else { DIM32 },
                     ..Line::default()
@@ -869,27 +872,27 @@ impl OnlineState {
 
         self.lines.identity = match (ctx.online.shares_identity(), ctx.online.account_nick()) {
             (true, Some(n)) => format!("< @{n} >"),
-            (true, None) => "< Newgrounds (sem login) >".into(),
-            (false, _) => "< Convidado >".into(),
+            (true, None) => choice(t("Newgrounds (sem login)")),
+            (false, _) => choice(t("Convidado")),
         };
         self.lines.friends = v.snap.friends.iter().map(|f| {
             let (value, color) = match f.status {
                 Presence::Online => ("online", 0x7CF0_8CFF),
-                Presence::Room => ("em uma sala", 0xFFD8_66FF),
+                Presence::Room => (t("em uma sala"), 0xFFD8_66FF),
                 Presence::Offline => ("offline", DIM32),
             };
             Line { friend: f.id, ..avatar_line(&f.nick, value.into(), color) }
         }).collect();
         self.lines.inbox = v.snap.inbox.iter().map(|p| {
             let value = match &p.kind {
-                PendingKind::Friend => "quer ser seu amigo".into(),
-                PendingKind::Invite { code } => format!("convidou para a sala {code}"),
+                PendingKind::Friend => t("quer ser seu amigo").into(),
+                PendingKind::Invite { code } => format!("{} {code}", tr("convidou para a sala", "invited you to room")),
                 PendingKind::Challenge { spec, score } => format!("{} {}: {score}", spec.target.title, spec.difficulty.label()),
             };
             avatar_line(&p.from, value, GRAY32)
         }).collect();
-        self.lines.friends_title = format!("AMIGOS ({})", self.friends);
-        self.lines.inbox_title = format!("PEDIDOS ({})", self.inbox);
+        self.lines.friends_title = format!("{} ({})", tr("AMIGOS", "FRIENDS"), self.friends);
+        self.lines.inbox_title = format!("{} ({})", tr("PEDIDOS", "REQUESTS"), self.inbox);
 
         self.lines.room.clear();
         self.lines.room_code.clear();
@@ -901,27 +904,27 @@ impl OnlineState {
         } else { "ESTOU PRONTO" };
         if let Some(r) = &v.snap.room {
             self.lines.room_code.push_str(&r.code);
-            let kind = if r.spec.target.kind == TargetKind::Week { "Semana" } else { "Musica" };
+            let kind = t(if r.spec.target.kind == TargetKind::Week { "Semana" } else { "Musica" });
             self.lines.room.extend([
                 format!("{kind}: {} [{}]", r.spec.target.title, r.spec.difficulty.label()),
-                format!("Modo: {} | Sala {}", mode_label(r.spec.mode), if r.spec.public { "publica" } else { "privada" }),
+                format!("{}: {} | {}", t("Modo"), mode_label(r.spec.mode), if r.spec.public { tr("Sala publica", "Public room") } else { tr("Sala privada", "Private room") }),
             ]);
             for (i, p) in r.players.iter().enumerate() {
-                let you = if v.snap.seat == Some(i) { " (voce)" } else { "" };
-                let ready = if r.ready.get(i) == Some(&true) { "PRONTO" } else { "esperando" };
+                let you = if v.snap.seat == Some(i) { tr(" (voce)", " (you)") } else { "" };
+                let ready = if r.ready.get(i) == Some(&true) { tr("PRONTO", "READY") } else { tr("esperando", "waiting") };
                 self.lines.room.push(format!("{p}{you}: {ready}"));
             }
             if r.free() > 0 {
-                self.lines.room.push("Aguardando outro jogador...".into());
+                self.lines.room.push(t("Aguardando outro jogador...").into());
             }
             if let Some((title, text)) = ctx.online.last_result().filter(|_| self.countdown.is_none()) {
-                self.lines.room.push(format!("Ultima partida: {title} {text}"));
+                self.lines.room.push(format!("{}: {} {text}", tr("Ultima partida", "Last match"), t(title)));
             }
             let _ = match (r.spec.playable(), self.countdown) {
-                (Err(why), _) => write!(self.lines.note, "{why}"),
-                (_, Some(s)) => write!(self.lines.note, "A partida comeca em {s}..."),
-                _ if r.playing => write!(self.lines.note, "O rival ainda esta tocando a ultima partida."),
-                _ => write!(self.lines.note, "{ROOM_NOTE}"),
+                (Err(why), _) => write!(self.lines.note, "{}", t(why)),
+                (_, Some(s)) => write!(self.lines.note, "{} {s}...", tr("A partida comeca em", "The match starts in")),
+                _ if r.playing => write!(self.lines.note, "{}", t("O rival ainda esta tocando a ultima partida.")),
+                _ => write!(self.lines.note, "{}", t(ROOM_NOTE)),
             };
         }
         self.write_info(ctx, save);
@@ -948,7 +951,7 @@ impl OnlineState {
             let friend = matches!(self.side_item(self.side_row), SideRow::Friend(_));
             if let Some(d) = self.draft().filter(|_| friend && self.action == 1) {
                 let best = record(save, &d);
-                let _ = write!(info, "Desafiar com seu recorde em {} {}: {best}", d.target.title, d.difficulty.label());
+                let _ = write!(info, "{} {} {}: {best}", tr("Desafiar com seu recorde em", "Challenge with your record on"), d.target.title, d.difficulty.label());
                 ""
             } else if link == Link::Guest {
                 "Convidados nao tem lista de amigos: use a identidade do Newgrounds."
@@ -966,7 +969,7 @@ impl OnlineState {
                 _ => "",
             }
         };
-        info.push_str(text);
+        info.push_str(t(text));
         self.lines.info = info;
     }
 
@@ -1008,7 +1011,7 @@ impl OnlineState {
         }
         ctx.alphabet.draw(out, m, "ONLINE", MAIN_X, 24.0, 60.0, WHITE, 0.0);
         let link = ctx.online.view().link;
-        let badge = ctx.online.badge();
+        let badge = t(ctx.online.badge());
         text_outlined(out, badge, VIRTUAL_W - MAIN_X, 66.0, 30.0, Color::from_hex(link.color() >> 8), 1.0);
         let w = m.measure(FontId::Ui, 30.0, badge);
         out.circle([VIRTUAL_W - MAIN_X - w - 18.0, 58.0], 10.0, 0x0000_00FF);
@@ -1049,7 +1052,7 @@ impl OnlineState {
             if on {
                 out.rect(x, TOP + 43.0, half, 3.0, ACCENT);
             }
-            out.text(FontId::Ui, label, x + half / 2.0, TOP + 32.0, 30.0, if on { WHITE32 } else { DIM32 }, Align::Center);
+            out.text(FontId::Ui, t(label), x + half / 2.0, TOP + 32.0, 30.0, if on { WHITE32 } else { DIM32 }, Align::Center);
         }
     }
 
@@ -1081,7 +1084,7 @@ impl OnlineState {
             } else {
                 "Nenhuma sala com estes filtros"
             };
-            out.text(FontId::Ui, text, MAIN_X + MAIN_W / 2.0, ROOMS_Y + 110.0, 28.0, DIM32, Align::Center);
+            out.text(FontId::Ui, t(text), MAIN_X + MAIN_W / 2.0, ROOMS_Y + 110.0, 28.0, DIM32, Align::Center);
         }
         let first = self.first_room();
         for (r, l) in self.lines.rooms.iter().enumerate().skip(first).take(ROOMS_FIT) {
@@ -1097,11 +1100,11 @@ impl OnlineState {
 
     fn render_room(&self, out: &mut RenderList, m: &dyn TextMetrics) {
         let cx = MAIN_X + MAIN_W / 2.0;
-        out.text(FontId::Ui, "CODIGO DA SALA", cx, TOP + 50.0, 26.0, GRAY32, Align::Center);
+        out.text(FontId::Ui, t("CODIGO DA SALA"), cx, TOP + 50.0, 26.0, GRAY32, Align::Center);
         out.text(FontId::Ui, &self.lines.room_code, cx, TOP + 130.0, 92.0, WHITE32, Align::Center);
-        for (i, t) in self.lines.room.iter().enumerate() {
+        for (i, l) in self.lines.room.iter().enumerate() {
             let y = TOP + 186.0 + i as f32 * 36.0;
-            out.text(FontId::Ui, t, cx, y, fit(m, t, 30.0, MAIN_W - 60.0), WHITE32, Align::Center);
+            out.text(FontId::Ui, l, cx, y, fit(m, l, 30.0, MAIN_W - 60.0), WHITE32, Align::Center);
         }
         let size = if self.countdown.is_some() { 40.0 } else { 26.0 };
         out.text(FontId::Ui, &self.lines.note, cx, BOTTOM - 142.0, fit(m, &self.lines.note, size, MAIN_W - 60.0), 0xFFD8_66FF, Align::Center);
@@ -1111,23 +1114,23 @@ impl OnlineState {
             if i == 0 {
                 out.rect(a.0, a.1, a.2, a.3, if on { 0x2E8F_D0FF } else { 0x2E8F_D070 });
             }
-            out.text(FontId::Ui, label, cx, a.1 + 34.0, 30.0, WHITE32, Align::Center);
+            out.text(FontId::Ui, t(label), cx, a.1 + 34.0, 30.0, WHITE32, Align::Center);
         }
     }
 
     fn render_side(&self, out: &mut RenderList, m: &dyn TextMetrics) {
         out.text(FontId::Ui, &self.lines.friends_title, SIDE_X + PAD, TOP + 30.0, 28.0, WHITE32, Align::Left);
         let typing = self.field.as_ref().filter(|f| !f.code);
-        let nick = typing.map_or("Enter: digitar nick", |f| f.text.as_str());
+        let nick = typing.map_or(t("Enter: digitar nick"), |f| f.text.as_str());
         for (i, name, value) in [(0, "Voce", self.lines.identity.as_str()), (1, "Adicionar", nick)] {
             let Some(a) = self.side_area(i) else { continue };
             self.focus(out, true, i, a);
-            out.text(FontId::Ui, name, a.0 + 12.0, a.1 + 23.0, 22.0, GRAY32, Align::Left);
+            out.text(FontId::Ui, t(name), a.0 + 12.0, a.1 + 23.0, 22.0, GRAY32, Align::Left);
             let color = if i == 1 && typing.is_none() { DIM32 } else { WHITE32 };
             out.text(FontId::Ui, value, a.0 + a.2 - 12.0, a.1 + 23.0, fit(m, value, 22.0, a.2 - 120.0), color, Align::Right);
         }
         if self.lines.friends.is_empty() {
-            out.text(FontId::Ui, "Ninguem por aqui ainda", SIDE_X + SIDE_W / 2.0, FRIENDS_Y + 90.0, 24.0, DIM32, Align::Center);
+            out.text(FontId::Ui, t("Ninguem por aqui ainda"), SIDE_X + SIDE_W / 2.0, FRIENDS_Y + 90.0, 24.0, DIM32, Align::Center);
         }
         for (k, l) in self.lines.friends.iter().enumerate() {
             self.render_person(out, m, 2 + k, l, ["Convidar", "Desafiar"]);
@@ -1150,9 +1153,9 @@ impl OnlineState {
         let side = a.3 - 10.0;
         let (x, y) = (a.0 + 10.0, a.1 + 5.0);
         match self.avatars.iter().find(|a| a.0 == l.friend).and_then(|a| a.2) {
-            Some(t) => {
+            Some(pic) => {
                 let p = SpriteParams { dest_size: Some([side, side]), ..Default::default() };
-                out.sprite(t, x, y, WHITE32, &p, Blend::Alpha);
+                out.sprite(pic, x, y, WHITE32, &p, Blend::Alpha);
             }
             None => {
                 out.rect(x, y, side, side, l.tint);
@@ -1169,7 +1172,7 @@ impl OnlineState {
                 let (bx, by) = (a.0 + a.2 - 104.0, a.1 + 3.0 + k as f32 * 22.0);
                 let picked = k == self.action;
                 out.rect(bx, by, 98.0, 21.0, if picked { 0x2E8F_D0FF } else { 0x0000_0070 });
-                out.text(FontId::Ui, label, bx + 49.0, by + 16.0, 19.0, if picked { WHITE32 } else { GRAY32 }, Align::Center);
+                out.text(FontId::Ui, t(label), bx + 49.0, by + 16.0, 19.0, if picked { WHITE32 } else { GRAY32 }, Align::Center);
             }
         }
     }
@@ -1185,7 +1188,7 @@ impl OnlineState {
             (.., true) => HELP_ROOM,
             _ => HELP_MAIN,
         };
-        out.text(FontId::Ui, help, VIRTUAL_W / 2.0, VIRTUAL_H - 12.0, 21.0, GRAY32, Align::Center);
+        out.text(FontId::Ui, t(help), VIRTUAL_W / 2.0, VIRTUAL_H - 12.0, 21.0, GRAY32, Align::Center);
     }
 }
 

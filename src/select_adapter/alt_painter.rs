@@ -167,6 +167,8 @@ impl Painter for AltPainter {
                     self.touch(BatchKey::Sprite { tex, blend });
                     self.pending.sprites += 1;
                 }
+                // TODO(alt-backend): scissor.
+                DrawCmd::Clip(_) => {}
                 DrawCmd::Text { font, size, x, y, color: _, clip_w: _, align: _, start, len } => {
                     if !(size > 0.0 && x.is_finite() && y.is_finite()) {
                         self.pending.skipped += 1;

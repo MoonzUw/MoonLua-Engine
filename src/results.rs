@@ -128,6 +128,18 @@ impl Rank {
         }
     }
 
+    /// Nome gravado no save.
+    pub fn id(self) -> &'static str {
+        match self {
+            Rank::Shit => "loss",
+            Rank::Good => "good",
+            Rank::Great => "great",
+            Rank::Excellent => "excellent",
+            Rank::Perfect => "perfect",
+            Rank::PerfectGold => "perfect-gold",
+        }
+    }
+
     /// Valores em quadros para [PERFECT, EXCELLENT, GREAT, GOOD, SHIT].
     fn pick(self, v: [f32; 5]) -> f32 {
         f24(match self {
@@ -322,7 +334,7 @@ struct AnimData {
 fn load_player(character_id: &str) -> PlayerJson {
     let read = |p: &std::path::Path| -> Option<PlayerJson> {
         let text = std::fs::read_to_string(p).ok()?;
-        serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| eprintln!("[results] {}: {e}", p.display())).ok()
+        crate::json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| eprintln!("[results] {}: {e}", p.display())).ok()
     };
     // Mods primeiro (um personagem jogável de mod vence o do base), depois o base.
     let dirs = assets::find_all("data/players");

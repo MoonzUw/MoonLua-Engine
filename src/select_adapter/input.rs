@@ -7,6 +7,8 @@
 use macroquad::prelude::*;
 use moonz_select::state::input::{Action, ActionSet, InputFrame, InputTracker};
 #[cfg(feature = "wgpu-backend")]
+use crate::mechanics::{ActionKey, Taps};
+#[cfg(feature = "wgpu-backend")]
 use crate::menu::TextInput;
 
 pub struct InputPoller {
@@ -22,7 +24,7 @@ impl Default for InputPoller {
 }
 
 /// Teclas por ação (setas/WASD como no menu antigo).
-const KEYMAP: [(Action, &[KeyCode]); 10] = [
+const KEYMAP: [(Action, &[KeyCode]); 11] = [
     (Action::Up, &[KeyCode::Up, KeyCode::W]),
     (Action::Down, &[KeyCode::Down, KeyCode::S]),
     (Action::Left, &[KeyCode::Left, KeyCode::A]),
@@ -33,6 +35,7 @@ const KEYMAP: [(Action, &[KeyCode]); 10] = [
     (Action::FilterNext, &[KeyCode::E]),
     (Action::Favorite, &[KeyCode::F]),
     (Action::CharSelect, &[KeyCode::Tab]),
+    (Action::Remove, &[KeyCode::Delete]),
 ];
 
 impl InputPoller {
@@ -113,6 +116,8 @@ pub enum PlayKey {
     Pause,
     /// Esc ou Backspace: sai da música.
     Back,
+    /// Tecla que pode ser a da esquiva ou a do ataque.
+    Tap(ActionKey),
 }
 
 #[cfg(feature = "wgpu-backend")]
@@ -128,6 +133,21 @@ pub fn winit_play_key(key: winit::keyboard::KeyCode) -> Option<PlayKey> {
         K::F1 => PlayKey::Debug,
         K::Enter => PlayKey::Pause,
         K::Escape | K::Backspace => PlayKey::Back,
+        K::Space => PlayKey::Tap(ActionKey::Space),
+        K::ShiftLeft => PlayKey::Tap(ActionKey::LeftShift),
+        K::ShiftRight => PlayKey::Tap(ActionKey::RightShift),
+        K::ControlLeft => PlayKey::Tap(ActionKey::LeftControl),
+        K::ControlRight => PlayKey::Tap(ActionKey::RightControl),
+        K::KeyQ => PlayKey::Tap(ActionKey::Q),
+        K::KeyE => PlayKey::Tap(ActionKey::E),
+        K::KeyF => PlayKey::Tap(ActionKey::F),
+        K::KeyZ => PlayKey::Tap(ActionKey::Z),
+        K::KeyX => PlayKey::Tap(ActionKey::X),
+        K::KeyC => PlayKey::Tap(ActionKey::C),
+        K::KeyV => PlayKey::Tap(ActionKey::V),
+        K::KeyJ => PlayKey::Tap(ActionKey::J),
+        K::KeyK => PlayKey::Tap(ActionKey::K),
+        K::KeyL => PlayKey::Tap(ActionKey::L),
         _ => return None,
     })
 }
@@ -144,6 +164,10 @@ struct PlayKeys {
     debug: bool,
     pause: bool,
     back: bool,
+    taps: Taps,
+    typed: crate::gimmicks::Typed,
+    /// As que os scripts dos mods podem perguntar.
+    script: crate::script_keys::Taps,
 }
 
 #[cfg(feature = "wgpu-backend")]
@@ -169,6 +193,8 @@ impl PlayKeys {
             PlayKey::Debug => self.debug |= fresh,
             PlayKey::Pause => self.pause |= fresh,
             PlayKey::Back => self.back |= fresh,
+            PlayKey::Tap(k) if fresh => self.taps.add(k),
+            PlayKey::Tap(_) => {}
         }
     }
 
@@ -178,8 +204,9 @@ impl PlayKeys {
             lanes.held[i] = *n > 0;
         }
         lanes.pressed = self.pressed;
-        let k = crate::play::KeyFrame { lanes, restart: self.restart, toggle_debug: self.debug, pause: self.pause, back: self.back };
-        *self = Self { counts: self.counts, ..Self::default() };
+        let k = crate::play::KeyFrame { lanes, restart: self.restart, toggle_debug: self.debug, pause: self.pause, back: self.back, taps: self.taps, typed: self.typed, script: self.script };
+        let script = crate::script_keys::Taps { down: self.script.down, ..Default::default() };
+        *self = Self { counts: self.counts, script, ..Self::default() };
         k
     }
 }
@@ -205,6 +232,7 @@ pub fn winit_action(key: winit::keyboard::KeyCode) -> Option<Action> {
         K::KeyE => Action::FilterNext,
         K::KeyF => Action::Favorite,
         K::Tab => Action::CharSelect,
+        K::Delete => Action::Remove,
         _ => return None,
     })
 }
@@ -272,7 +300,17 @@ impl WinitInput {
                 if let Some(k) = winit_play_key(code) {
                     self.play.key(k, down, event.repeat);
                 }
+                let own = crate::script_keys::of_winit(code);
+                let s = &mut self.play.script;
+                if down && !event.repeat {
+                    (s.down, s.hit) = (s.down.and(own), s.hit.and(own));
+                } else if !down {
+                    (s.down, s.up) = (s.down.without(own), s.up.and(own));
+                }
                 if down {
+                    if !event.repeat {
+                        event.text.iter().flat_map(|t| t.chars()).for_each(|c| self.play.typed.push(c));
+                    }
                     self.type_text(code, event.text.as_deref().unwrap_or_default());
                 }
             }
@@ -501,7 +539,7 @@ mod winit_tests {
         assert_eq!(winit_play_key(K::Backspace), Some(PlayKey::Back));
         // Enter do teclado numérico e espaço aceitam nos menus, mas não pausam (como no macroquad).
         assert_eq!(winit_play_key(K::NumpadEnter), None);
-        assert_eq!(winit_play_key(K::Space), None);
+        assert_eq!(winit_play_key(K::Space), Some(PlayKey::Tap(ActionKey::Space)));
     }
 
     #[test]
@@ -527,6 +565,11 @@ mod winit_tests {
         assert!(k.restart && k.back && !k.pause && !k.toggle_debug);
         assert!(!inp.poll_play().restart);
         // Perder o foco solta tudo e descarta o aperto pendente.
+        inp.play.key(PlayKey::Tap(ActionKey::Q), true, true);
+        inp.play.key(PlayKey::Tap(ActionKey::Space), true, false);
+        let taps = inp.poll_play().taps;
+        assert!(taps.has(ActionKey::Space) && !taps.has(ActionKey::Q), "o auto-repeat não esquiva");
+        assert_eq!(inp.poll_play().taps, Taps::default());
         inp.play.key(PlayKey::Pause, true, false);
         inp.on_event(&winit::event::WindowEvent::Focused(false));
         let z = inp.poll_play();

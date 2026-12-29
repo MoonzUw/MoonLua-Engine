@@ -26,6 +26,8 @@ pub enum PipeKind {
     Silhouette,
     /// Lê uma cópia do que já foi desenhado: um lote por quad.
     Backdrop(BlendFn),
+    /// Efeito de um sprite só, com os valores dele.
+    Shaded(u32),
 }
 
 impl PipeKind {
@@ -37,6 +39,7 @@ impl PipeKind {
             Blend::Masked => Self::Masked,
             Blend::Silhouette => Self::Silhouette,
             Blend::Backdrop(f) => Self::Backdrop(f),
+            Blend::Shaded(p) => Self::Shaded(p),
         }
     }
 }
@@ -49,6 +52,8 @@ pub enum TexKey {
     FontUi,
     /// Atlas da fonte [`FontId::Vcr`] (só se o backend tiver o `vcr.ttf`).
     FontVcr,
+    /// Atlas de uma fonte do mod ([`FontId::Mod`]).
+    FontMod(u8),
     /// Textura do [`super::TextureStore`].
     Tex(u32),
 }
@@ -103,13 +108,19 @@ impl GlyphTable {
 pub struct Fonts<'a> {
     pub ui: &'a GlyphTable,
     pub vcr: Option<&'a GlyphTable>,
+    pub mods: [Option<&'a GlyphTable>; super::MOD_FONTS],
 }
 
 impl<'a> Fonts<'a> {
     /// Tabela e textura para `font` (sem `vcr`: cai na Ui).
     pub fn pick(&self, font: FontId) -> (&'a GlyphTable, TexKey) {
+        if let FontId::Mod(i) = font
+            && let Some(Some(t)) = self.mods.get(i as usize)
+        {
+            return (t, TexKey::FontMod(i));
+        }
         match (font, self.vcr) {
-            (FontId::Vcr, Some(v)) => (v, TexKey::FontVcr),
+            (FontId::Vcr | FontId::Mod(_), Some(v)) => (v, TexKey::FontVcr),
             _ => (self.ui, TexKey::FontUi),
         }
     }
@@ -121,6 +132,8 @@ pub trait QuadSink {
     fn quad(&mut self, pipe: PipeKind, tex: TexKey, pos: [[f32; 2]; 4], uv: [[f32; 2]; 4], color: [u32; 4]);
     /// Cor de limpeza do frame (`0xRRGGBBAA`).
     fn clear(&mut self, color: u32);
+    /// Recorta os quads seguintes em `[x0, y0, x1, y1]` (coordenadas lógicas). `None` = tudo.
+    fn clip(&mut self, _rect: Option<[f32; 4]>) {}
 }
 
 /// Contagem de um [`run`].
@@ -166,7 +179,7 @@ pub fn run(list: &RenderList, fonts: Fonts<'_>, sink: &mut dyn QuadSink) -> Batc
                 sink.quad(PipeKind::of(blend), TexKey::White, [a, b, c, c], zero, [color; 4]);
                 st.quads += 1;
             }
-            RenderCmd::Text { font, size, x, y, color, align, start, len } => {
+            RenderCmd::Text { font, size, x, y, color, align, angle, start, len } => {
                 let s = list.text_of(start, len);
                 let (table, key) = fonts.pick(font);
                 let scale = size / table.base_px.max(1e-3);
@@ -177,6 +190,8 @@ pub fn run(list: &RenderList, fonts: Fonts<'_>, sink: &mut dyn QuadSink) -> Batc
                     Align::Right => x - w,
                 };
                 let mut pen = left;
+                let (sin, cos) = angle.sin_cos();
+                let turn = |[px, py]: [f32; 2]| if angle == 0.0 { [px, py] } else { [x + (px - x) * cos - (py - y) * sin, y + (px - x) * sin + (py - y) * cos] };
                 for c in s.chars() {
                     let g = table.glyph(c);
                     if g.dw > 0.0 && g.dh > 0.0 {
@@ -185,7 +200,7 @@ pub fn run(list: &RenderList, fonts: Fonts<'_>, sink: &mut dyn QuadSink) -> Batc
                         let (gw, gh) = (g.dw * scale, g.dh * scale);
                         let p = [[gx, gy], [gx + gw, gy], [gx + gw, gy + gh], [gx, gy + gh]];
                         let uv = [[g.u, g.v], [g.u + g.w, g.v], [g.u + g.w, g.v + g.h], [g.u, g.v + g.h]];
-                        sink.quad(PipeKind::Text, key, p.map(|q| apply_view(view, logical, q)), uv, [color; 4]);
+                        sink.quad(PipeKind::Text, key, p.map(|q| apply_view(view, logical, turn(q))), uv, [color; 4]);
                         st.quads += 1;
                     }
                     pen += g.adv * scale;
@@ -196,6 +211,7 @@ pub fn run(list: &RenderList, fonts: Fonts<'_>, sink: &mut dyn QuadSink) -> Batc
                 sink.quad(PipeKind::Alpha, TexKey::White, full, zero, [color; 4]);
                 st.quads += 1;
             }
+            RenderCmd::Clip(r) => sink.clip(r),
             RenderCmd::Legacy { .. } => st.legacy += 1,
         }
     }
@@ -239,7 +255,7 @@ mod tests {
         l.rect(0.0, 0.0, 10.0, 10.0, 0xFFFF_FFFF);
         l.clear(0x0000_00FF);
         let mut r = Rec::default();
-        let st = run(&l, Fonts { ui: &t, vcr: None }, &mut r);
+        let st = run(&l, Fonts { ui: &t, vcr: None, mods: Default::default() }, &mut r);
         assert_eq!(r.clear, Some(0x1122_33FF));
         assert_eq!(st.quads, 2);
         assert_eq!(r.quads[1].2[2], LOGICAL_HD);
@@ -254,7 +270,7 @@ mod tests {
         l.legacy(1, [0.0; 3]);
         l.fade(0x0000_0080);
         let mut r = Rec::default();
-        let st = run(&l, Fonts { ui: &t, vcr: None }, &mut r);
+        let st = run(&l, Fonts { ui: &t, vcr: None, mods: Default::default() }, &mut r);
         assert_eq!(r.quads[0].2[0], [640.0, 360.0]);
         assert_eq!(r.quads[0].2[2], [660.0, 380.0], "zoom 2 em torno do centro");
         assert_eq!(r.quads[1].2[2], LOGICAL_HD, "fade ignora a câmera");
@@ -268,7 +284,7 @@ mod tests {
         let mut l = RenderList::default();
         l.text(FontId::Ui, "A B", 100.0, 50.0, 20.0, 0xFFFF_FFFF, Align::Center);
         let mut r = Rec::default();
-        let st = run(&l, Fonts { ui: &t, vcr: None }, &mut r);
+        let st = run(&l, Fonts { ui: &t, vcr: None, mods: Default::default() }, &mut r);
         assert_eq!((st.texts, st.quads), (1, 2), "espaço não gera quad");
         // Largura 3 × 20 = 60, centrado em 100 -> começa em 70; topo = base − 20.
         assert_eq!(r.quads[0].2[0], [70.0, 30.0]);
@@ -278,7 +294,7 @@ mod tests {
         let mut l2 = RenderList::default();
         l2.text(FontId::Vcr, "A", 0.0, 0.0, 10.0, 0xFFFF_FFFF, Align::Left);
         let mut r2 = Rec::default();
-        run(&l2, Fonts { ui: &t, vcr: None }, &mut r2);
+        run(&l2, Fonts { ui: &t, vcr: None, mods: Default::default() }, &mut r2);
         assert_eq!(r2.quads[0].1, TexKey::FontUi);
         assert!((t.measure_px("AB", 20.0) - 40.0).abs() < 1e-4);
     }
@@ -292,7 +308,7 @@ mod tests {
         l.sprite(tex, 0.0, 0.0, 0xFFFF_FFFF, &SpriteParams::default(), Blend::Silhouette);
         l.tri([0.0, 0.0], [10.0, 0.0], [0.0, 10.0], 0xFF00_00FF);
         let mut r = Rec::default();
-        run(&l, Fonts { ui: &t, vcr: None }, &mut r);
+        run(&l, Fonts { ui: &t, vcr: None, mods: Default::default() }, &mut r);
         assert_eq!((r.quads[0].0, r.quads[0].1), (PipeKind::Masked, TexKey::Tex(7)));
         assert_eq!(r.quads[1].0, PipeKind::Silhouette);
         assert_eq!(r.quads[2].1, TexKey::White);

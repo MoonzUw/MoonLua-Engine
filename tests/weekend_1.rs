@@ -415,7 +415,7 @@ impl TextMetrics for Mono {
     }
 }
 
-/// A ordem de sempre do HUD: receptoras e notas, depois a barra de vida, os ícones e os textos. E o sustain segurado
+/// A ordem do HUD, como no V-Slice: barra de vida, ícones e placar, depois receptoras e notas. E o sustain segurado
 /// não passa da receptora.
 fn notes_and_health_bar() {
     const XML: &str = r#"<TextureAtlas><SubTexture name="noteLeft0001" x="0" y="0" width="154" height="157"/>
@@ -450,7 +450,7 @@ fn notes_and_health_bar() {
             out.cmds().iter().enumerate().filter_map(hit).collect()
         };
 
-        // Nota passando na altura da barra: desenhada antes, então fica por baixo dela e do resto do HUD.
+        // Nota passando na altura da barra: desenhada depois, a barra, os ícones e o placar não a escondem.
         let bar_y = VIRTUAL_H * if downscroll { 0.11 } else { 0.89 };
         let strum_y = if downscroll { VIRTUAL_H - STRUM_Y } else { STRUM_Y };
         let mut frame = PlayFrame { speed: 1.0, ..Default::default() };
@@ -467,7 +467,7 @@ fn notes_and_health_bar() {
         let notes = quads(&out, head.id);
         let bar = quads(&out, TexId::WHITE).into_iter().find(|q| (q.3 - q.2 - 26.0).abs() < 0.01 && (q.1 - VIRTUAL_W / 2.0).abs() < 0.01).expect("barra").0;
         assert!(notes.iter().any(|n| n.2 < bar_y && bar_y < n.3), "{tag}: {notes:?}");
-        assert!(notes.iter().chain(&quads(&out, hold.id)).all(|n| n.0 < bar), "{tag}: nota por cima da barra");
+        assert!(notes.iter().chain(&quads(&out, hold.id)).all(|n| n.0 > bar), "{tag}: a barra esconde a nota");
         let last_world = out.cmds().iter().rposition(|c| matches!(c, RenderCmd::Quad { tex, .. } if tex.0 < 9000 && *tex != TexId::WHITE && store.stem(*tex) == "frente"));
         assert!(last_world.is_some_and(|w| w < notes[0].0), "{tag}: cenário por cima das notas");
         assert!(out.cmds()[bar..].iter().any(|c| matches!(c, RenderCmd::Text { .. })), "{tag}: placar antes da barra");

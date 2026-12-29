@@ -46,6 +46,8 @@ pub enum FlowAction {
     OpenSelect,
     /// Semana do Story: roda no processo filho (macroquad), começando pela 1ª música.
     StartWeek { week_id: String, songs: Vec<PathBuf>, difficulty: Difficulty },
+    /// Música aberta pelos menus de um mod ([`crate::mod_hub`]).
+    StartSong { dir: PathBuf, difficulty: Difficulty, pick: crate::play::SongPick },
     /// Partida Rival do Online.
     StartRival { dir: PathBuf, difficulty: Difficulty },
     /// Saiu do menu de mods com outro conjunto ativo: recarregar as telas ([`MenuFlow::reload_with`]).
@@ -198,8 +200,9 @@ impl MenuFlow {
                 self.enter(HostScreen::Story, ctx);
                 FlowAction::Stay
             }
-            // Freeplay é o Select; uma música avulsa vinda de um menu (não acontece hoje) também passa por ele.
-            Transition::Freeplay | Transition::StartSong { .. } => FlowAction::OpenSelect,
+            // Freeplay é o Select.
+            Transition::Freeplay => FlowAction::OpenSelect,
+            Transition::StartSong { dir, difficulty, pick } => FlowAction::StartSong { dir, difficulty, pick },
             Transition::StartRival { dir, difficulty } => FlowAction::StartRival { dir, difficulty },
             Transition::StartWeek { week_id, songs, difficulty } => FlowAction::StartWeek { week_id, songs, difficulty },
         }
@@ -211,6 +214,7 @@ impl MenuFlow {
         self.mods.sync_thumbs(store, self.screen == HostScreen::Mods);
         self.online.sync_avatars(store, self.screen == HostScreen::Online);
         self.options.sync_medals(store);
+        self.title.sync_video(store);
     }
 
     /// Volta do jogo (semana do Story): relê recordes/config e reabre o Story.
@@ -302,7 +306,9 @@ mod tests {
         // Options muda a config em memória (sem gravar nos testes).
         let before = f.settings.downscroll;
         f.enter(HostScreen::Options, &mut ctx);
+        f.step(&press(|i| i.down = true), 0.016, &mut ctx, false); // Jogo
         f.step(&press(|i| i.accept = true), 0.016, &mut ctx, false);
+        f.step(&press(|i| i.accept = true), 0.016, &mut ctx, false); // Downscroll
         assert_ne!(f.settings.downscroll, before);
     }
 

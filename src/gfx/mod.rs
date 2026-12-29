@@ -26,6 +26,8 @@
 pub mod batch;
 pub mod mq;
 pub mod pacing;
+pub mod stream;
+pub mod vram;
 
 use std::path::Path;
 
@@ -64,6 +66,9 @@ pub enum Blend {
     /// Modos que leem o que já está na tela (`overlay`, `hue`...): `mix(dst, f(dst, src), src.a)`.
     /// Cada quad é um lote próprio (o fundo é copiado antes dele): use só em camadas grandes, não em partículas.
     Backdrop(BlendFn),
+    /// O sprite passa por um efeito que relê a própria textura (shader de um sprite só). O número traz o efeito e os valores
+    /// dele ([`crate::screen_fx::SpriteFx::pack`]); a mistura é a comum.
+    Shaded(u32),
 }
 
 /// Função `f(dst, src)` de [`Blend::Backdrop`] (as mesmas do `customBlend.frag` do FNF v0.8 / W3C).
@@ -90,6 +95,19 @@ pub enum BlendFn {
     /// Filtro de cor da câmera: a cor do quad traz os valores ([`crate::color_adjust::ColorAdjust::pack`]). Não é um blend
     /// do OpenFL, então [`Blend::from_name`] não o conhece.
     Adjust = 16,
+    /// Aberração cromática: a cor do quad traz a distância em 16 bits ([`crate::color_adjust::draw_split`]).
+    Split = 17,
+    /// Efeitos dos shaders de tela dos mods ([`crate::screen_fx`]). A cor do quad traz os números de cada um, e o `uv` vai de 0 a 1
+    /// de canto a canto.
+    Blur = 18,
+    /// Ar quente: a imagem inteira ondula em anéis.
+    Heat = 19,
+    /// As linhas da imagem balançam para os lados.
+    Wave = 20,
+    /// Blocos fora do lugar.
+    Blocks = 21,
+    Snow = 22,
+    Fireflies = 23,
 }
 
 impl Blend {
@@ -136,7 +154,12 @@ pub enum FontId {
     Ui,
     /// `fonts/vcr.ttf` (Select / V-Slice). Sem ela o backend usa [`FontId::Ui`].
     Vcr,
+    /// Fonte do mod da música, por vaga ([`TextureStore::load_font`]). Vaga vazia = [`FontId::Vcr`].
+    Mod(u8),
 }
+
+/// Vagas para as fontes de um mod.
+pub const MOD_FONTS: usize = 4;
 
 /// Filtro de amostragem da textura.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -203,9 +226,12 @@ pub enum RenderCmd {
     /// Triângulo sólido.
     Tri { pos: [[f32; 2]; 3], color: u32, blend: Blend },
     /// Texto da arena (`start..start+len`). `y` = **linha de base** (como `draw_text` do macroquad).
-    Text { font: FontId, size: f32, x: f32, y: f32, color: u32, align: Align, start: u32, len: u32 },
+    /// `angle`: radianos, em torno de `(x, y)`.
+    Text { font: FontId, size: f32, x: f32, y: f32, color: u32, align: Align, angle: f32, start: u32, len: u32 },
     /// Retângulo na área lógica inteira, ignorando a câmera (transições, fade para os resultados).
     Fade { color: u32 },
+    /// Daqui em diante só aparece o que cai em `[x0, y0, x1, y1]` da área lógica (a câmera não o move). `None` = tudo.
+    Clip(Option<[f32; 4]>),
     /// Marcador de fallback: o elemento `slot` (definido pela tela) ainda não tem paridade no contrato.
     /// `args` = parâmetros livres da tela (posição, escala...). O macroquad desenha com o código antigo neste
     /// ponto; backends sem macroquad não desenham nada (e contam).
@@ -306,9 +332,43 @@ impl RenderList {
         }
     }
 
+    /// Recorta os comandos seguintes em `[x, y, w, h]` da tela, até o próximo `clip`.
+    pub fn clip(&mut self, rect: Option<[f32; 4]>) {
+        self.cmds.push(RenderCmd::Clip(rect.map(|[x, y, w, h]| [x, y, x + w.max(0.0), y + h.max(0.0)])));
+    }
+
     pub fn fade(&mut self, color: u32) {
         if color & 0xFF != 0 {
             self.cmds.push(RenderCmd::Fade { color });
+        }
+    }
+
+    /// Multiplica a opacidade de tudo o que foi desenhado desde o comando `start` ([`len`](Self::len)).
+    pub fn dim_since(&mut self, start: usize, alpha: f32) {
+        let alpha = if alpha.is_finite() { alpha.clamp(0.0, 1.0) } else { 1.0 };
+        if alpha >= 1.0 {
+            return;
+        }
+        let dim = |c: &mut u32| *c = (*c & !0xFF) | ((*c & 0xFF) as f32 * alpha).round() as u32;
+        for cmd in self.cmds.iter_mut().skip(start) {
+            match cmd {
+                RenderCmd::Quad { color, .. } => color.iter_mut().for_each(dim),
+                RenderCmd::Tri { color, .. } | RenderCmd::Text { color, .. } | RenderCmd::Fade { color } => dim(color),
+                _ => {}
+            }
+        }
+    }
+
+    /// Passa por um efeito de sprite ([`Blend::Shaded`]) as imagens desenhadas desde o comando `start`. Texto, retângulos e o que
+    /// tem mistura própria ficam como estão.
+    pub fn shade_since(&mut self, start: usize, effect: u32) {
+        for cmd in self.cmds.iter_mut().skip(start) {
+            if let RenderCmd::Quad { tex, blend, .. } = cmd
+                && *blend == Blend::Alpha
+                && *tex != TexId::WHITE
+            {
+                *blend = Blend::Shaded(effect);
+            }
         }
     }
 
@@ -360,7 +420,7 @@ impl RenderList {
             return;
         };
         self.arena.push_str(s);
-        self.cmds.push(RenderCmd::Text { font, size, x, y, color, align, start, len });
+        self.cmds.push(RenderCmd::Text { font, size, x, y, color, align, angle: 0.0, start, len });
     }
 
     // ---------------------------------------------------------------- ajudantes (geometria na CPU)
@@ -441,6 +501,26 @@ impl RenderList {
             match cmd {
                 RenderCmd::Quad { pos, .. } => pos.iter_mut().for_each(rot),
                 RenderCmd::Tri { pos, .. } => pos.iter_mut().for_each(rot),
+                RenderCmd::Text { x, y, angle, .. } => {
+                    let mut p = [*x, *y];
+                    rot(&mut p);
+                    ([*x, *y], *angle) = (p, *angle + radians);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Encolhe ou aumenta, em torno de `pivot`, os quads e triângulos empilhados desde `start`.
+    pub fn scale_since(&mut self, start: usize, pivot: [f32; 2], by: [f32; 2]) {
+        if by == [1.0; 2] || !finite2(by) || !finite2(pivot) {
+            return;
+        }
+        let scale = |p: &mut [f32; 2]| *p = [pivot[0] + (p[0] - pivot[0]) * by[0], pivot[1] + (p[1] - pivot[1]) * by[1]];
+        for cmd in self.cmds.iter_mut().skip(start) {
+            match cmd {
+                RenderCmd::Quad { pos, .. } => pos.iter_mut().for_each(scale),
+                RenderCmd::Tri { pos, .. } => pos.iter_mut().for_each(scale),
                 _ => {}
             }
         }
@@ -499,6 +579,8 @@ pub enum GfxError {
     Decode { path: String, reason: String },
     #[error("textura {w}×{h} inválida ({reason})")]
     Size { w: u32, h: u32, reason: &'static str },
+    #[error("textura {w}×{h} recusada pela placa ({reason})")]
+    OutOfMemory { w: u32, h: u32, reason: String },
 }
 
 /// Carga/descarga de texturas. Só na carga das telas (pode alocar).
@@ -511,19 +593,91 @@ pub trait TextureStore {
     }
     /// Libera a textura (substitui o `drop` do `Texture2D`). Ids inválidos ou repetidos são ignorados.
     fn release(&mut self, id: TexId);
+    /// Uma textura sem memória na placa, desenhada transparente até ser preenchida ([`stream`]). `None` = o backend não sabe.
+    fn reserve(&mut self, _w: u32, _h: u32, _filter: Filter) -> Option<Tex> {
+        None
+    }
+    /// Sobe linhas inteiras de uma textura reservada, de cima para baixo. A primeira linha pede a memória e a última a põe em
+    /// cena. `false` = a placa recusou (ou o id não é de uma reservada), e ela volta a ficar sem memória.
+    fn fill(&mut self, _id: TexId, _row: u32, _rgba: &[u8]) -> bool {
+        false
+    }
+    /// Põe o `.ttf`/`.otf` de `path` na vaga `slot` de [`FontId::Mod`]; `None` a esvazia. `false` = vale a fonte da engine.
+    fn load_font(&mut self, _slot: u8, _path: Option<&Path>) -> bool {
+        false
+    }
+    /// Devolve a memória de uma textura reservada; o id continua valendo.
+    fn evict(&mut self, _id: TexId) {}
+    /// Espera a placa largar o que já foi devolvido: antes de carregar outra cena.
+    fn flush(&mut self) {}
+    /// Memória das texturas deste backend.
+    fn ledger(&mut self) -> Option<&mut stream::Ledger> {
+        None
+    }
+    /// As próximas imagens só aparecem nestes trechos da música. `None` = sempre. Só o [`stream::LazyStore`] usa.
+    fn shown_in(&mut self, _spans: Option<&[stream::Span]>) {}
+    /// Mais alguém usa `id`, nos trechos de [`shown_in`](Self::shown_in).
+    fn shared(&mut self, _id: TexId) {}
 }
 
-/// Anota as texturas carregadas por [`track`](Self::track) para devolver todas de uma vez (recarga dos menus quando
-/// os mods mudam). Só para o que vive até [`release_all`](Self::release_all) no mesmo store.
+/// De que arquivo, com que filtro, e em que versão dele (tamanho e data) uma textura saiu.
+#[derive(Debug, Clone, PartialEq)]
+struct Origin {
+    path: std::path::PathBuf,
+    filter: Filter,
+    len: u64,
+    changed: Option<std::time::SystemTime>,
+}
+
+impl Origin {
+    fn of(path: &Path, filter: Filter) -> Option<Self> {
+        let m = std::fs::metadata(path).ok()?;
+        Some(Self { path: path.to_path_buf(), filter, len: m.len(), changed: m.modified().ok() })
+    }
+}
+
+#[derive(Debug)]
+struct Held {
+    tex: Tex,
+    /// `None` = veio de bytes na memória: não há como saber se é a mesma.
+    origin: Option<Origin>,
+}
+
+/// Quantas texturas uma recarga aproveitou, carregou e devolveu.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Reloaded {
+    pub kept: usize,
+    pub loaded: usize,
+    pub dropped: usize,
+}
+
+/// Anota as texturas carregadas por [`track`](Self::track) para devolver todas de uma vez, ou para as aproveitar quando os
+/// mods mudam ([`retrack`](Self::retrack)). Só para o que vive até [`release_all`](Self::release_all) no mesmo store.
 #[derive(Debug, Default)]
 pub struct TexTracker {
-    live: Vec<TexId>,
+    live: Vec<Held>,
 }
 
 impl TexTracker {
     /// Roda `f` com o `store`, anotando o que ela carregar (o que ela mesma devolver sai da lista).
     pub fn track<R>(&mut self, store: &mut dyn TextureStore, f: impl FnOnce(&mut dyn TextureStore) -> R) -> R {
-        f(&mut Tracked { store, live: &mut self.live })
+        f(&mut Tracked { store, live: &mut self.live, spare: Vec::new(), done: Reloaded::default() })
+    }
+
+    /// Carrega tudo de novo com `f`, mas o arquivo que é o mesmo de antes (caminho, tamanho e data) fica com a textura que já está
+    /// na placa. O que ninguém pediu é devolvido no fim. Se a placa recusar uma imagem nova, o que sobra sai antes, e tenta-se
+    /// outra vez.
+    pub fn retrack<R>(&mut self, store: &mut dyn TextureStore, f: impl FnOnce(&mut dyn TextureStore) -> R) -> (R, Reloaded) {
+        let mut t = Tracked { store, spare: std::mem::take(&mut self.live), live: &mut self.live, done: Reloaded::default() };
+        let r = f(&mut t);
+        t.drop_spare();
+        let done = t.done;
+        (r, done)
+    }
+
+    /// Os arquivos de onde as texturas anotadas vieram.
+    pub fn files(&self) -> impl Iterator<Item = &Path> {
+        self.live.iter().filter_map(|h| Some(h.origin.as_ref()?.path.as_path()))
     }
 
     pub fn len(&self) -> usize {
@@ -536,32 +690,60 @@ impl TexTracker {
 
     /// Devolve ao `store` tudo que foi anotado. Quem ainda guardar um desses `Tex` precisa ser recarregado.
     pub fn release_all(&mut self, store: &mut dyn TextureStore) {
-        for id in self.live.drain(..) {
-            store.release(id);
+        for h in self.live.drain(..) {
+            store.release(h.tex.id);
         }
     }
 }
 
 struct Tracked<'a> {
     store: &'a mut dyn TextureStore,
-    live: &'a mut Vec<TexId>,
+    live: &'a mut Vec<Held>,
+    /// Texturas da carga anterior que ainda ninguém pediu.
+    spare: Vec<Held>,
+    done: Reloaded,
+}
+
+impl Tracked<'_> {
+    fn drop_spare(&mut self) {
+        self.done.dropped += self.spare.len();
+        for h in self.spare.drain(..) {
+            self.store.release(h.tex.id);
+        }
+    }
 }
 
 impl TextureStore for Tracked<'_> {
     fn load_image(&mut self, path: &Path, filter: Filter) -> Result<Tex, GfxError> {
-        let t = self.store.load_image(path, filter)?;
-        self.live.push(t.id);
-        Ok(t)
+        let origin = Origin::of(path, filter);
+        if let Some(i) = origin.as_ref().and_then(|o| self.spare.iter().position(|h| h.origin.as_ref() == Some(o))) {
+            let held = self.spare.swap_remove(i);
+            let tex = held.tex;
+            self.live.push(held);
+            self.done.kept += 1;
+            return Ok(tex);
+        }
+        let mut found = self.store.load_image(path, filter);
+        if found.is_err() && !self.spare.is_empty() {
+            self.drop_spare();
+            self.store.flush();
+            found = self.store.load_image(path, filter);
+        }
+        let tex = found?;
+        self.done.loaded += 1;
+        self.live.push(Held { tex, origin });
+        Ok(tex)
     }
 
     fn upload_rgba(&mut self, w: u32, h: u32, rgba: &[u8], filter: Filter) -> Result<Tex, GfxError> {
-        let t = self.store.upload_rgba(w, h, rgba, filter)?;
-        self.live.push(t.id);
-        Ok(t)
+        let tex = self.store.upload_rgba(w, h, rgba, filter)?;
+        self.done.loaded += 1;
+        self.live.push(Held { tex, origin: None });
+        Ok(tex)
     }
 
     fn release(&mut self, id: TexId) {
-        self.live.retain(|t| *t != id);
+        self.live.retain(|t| t.tex.id != id);
         self.store.release(id);
     }
 }
@@ -581,6 +763,51 @@ pub trait Painter2D: TextureStore + TextMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Trocar os mods só recarrega o que mudou.
+    #[test]
+    fn a_reload_keeps_the_textures_whose_file_is_the_same() {
+        struct Card(u32, Vec<u32>, usize);
+        impl TextureStore for Card {
+            fn load_image(&mut self, _: &Path, _: Filter) -> Result<Tex, GfxError> {
+                if self.1.len() >= self.2 {
+                    return Err(GfxError::Size { w: 1, h: 1, reason: "cheia" });
+                }
+                self.0 += 1;
+                self.1.push(self.0);
+                Ok(Tex { id: TexId(self.0), w: 1.0, h: 1.0 })
+            }
+            fn upload_rgba(&mut self, w: u32, h: u32, _: &[u8], _: Filter) -> Result<Tex, GfxError> {
+                Err(GfxError::Size { w, h, reason: "não usado" })
+            }
+            fn release(&mut self, id: TexId) {
+                self.1.retain(|t| *t != id.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("moonlua-retrack-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("pasta");
+        let file = |n: &str, body: &str| {
+            let p = dir.join(n);
+            std::fs::write(&p, body).expect("arquivo");
+            p
+        };
+        let (a, b, c) = (file("a.png", "a"), file("b.png", "b"), file("c.png", "c"));
+        let load = |s: &mut dyn TextureStore, list: &[(&std::path::PathBuf, Filter)]| list.iter().map(|(p, f)| s.load_image(p, *f).ok().map(|t| t.id.0)).collect::<Vec<_>>();
+        let (mut card, mut t, soft) = (Card(0, Vec::new(), 3), TexTracker::default(), Filter::Linear);
+        assert_eq!(t.track(&mut card, |s| load(s, &[(&a, soft), (&a, soft), (&b, soft)])), [Some(1), Some(2), Some(3)]);
+        // `b` saiu e `c` entrou; a placa está cheia, e por isso o que sobra sai antes.
+        let (ids, done) = t.retrack(&mut card, |s| load(s, &[(&a, soft), (&c, soft), (&a, Filter::Nearest)]));
+        assert_eq!(ids, [Some(1), Some(4), Some(5)]);
+        assert_eq!(done, Reloaded { kept: 1, loaded: 2, dropped: 2 });
+        assert_eq!((t.len(), card.1.len(), t.files().count()), (3, 3, 3));
+        // O mesmo caminho com outro conteúdo é outra imagem.
+        file("c.png", "outro");
+        let (ids, done) = t.retrack(&mut card, |s| load(s, &[(&a, soft), (&c, soft)]));
+        assert_eq!((ids, done), (vec![Some(1), Some(6)], Reloaded { kept: 1, loaded: 1, dropped: 2 }));
+        t.release_all(&mut card);
+        assert!(card.1.is_empty() && t.is_empty());
+        std::fs::remove_dir_all(&dir).expect("limpa");
+    }
 
     const T: Tex = Tex { id: TexId(7), w: 100.0, h: 50.0 };
 
@@ -628,6 +855,15 @@ mod tests {
         l.sprite(T, 0.0, 0.0, 0xFFFF_FFFF, &p, Blend::Alpha);
         let (pos, _) = only_quad(&l);
         assert!(close(pos, [[0.0, 0.0], [0.0, 100.0], [-50.0, 100.0], [-50.0, 0.0]]));
+    }
+
+    #[test]
+    fn a_text_turns_with_everything_else() {
+        let mut l = RenderList::default();
+        l.text(FontId::Mod(1), "HA!", 10.0, 0.0, 20.0, 0xFFFF_FFFF, Align::Left);
+        l.rotate_since(0, [0.0, 0.0], std::f32::consts::FRAC_PI_2);
+        let RenderCmd::Text { x, y, angle, .. } = l.cmds()[0] else { panic!("texto") };
+        assert!(x.abs() < 1e-4 && (y - 10.0).abs() < 1e-4 && (angle - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
     }
 
     #[test]

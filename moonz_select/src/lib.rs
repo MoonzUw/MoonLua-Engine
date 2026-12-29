@@ -11,6 +11,7 @@
 pub mod assets;
 pub mod engine;
 pub mod ids;
+pub mod lang;
 pub mod module;
 pub mod state;
 pub mod tuning;

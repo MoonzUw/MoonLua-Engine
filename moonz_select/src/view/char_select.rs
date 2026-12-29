@@ -345,7 +345,7 @@ impl CharSelectView {
         if !ui.cs_title.missing {
             out.frame(&ui.cs_title.frame, co + L::CHOOSE_TITLE.0, title_y, 1.0, 1.0, 0.0, colors::WHITE, Blend::Alpha);
         } else {
-            out.text(ui.font_bold, 34.0, co + L::CHOOSE_TITLE.0 + 20.0, title_y + 40.0, colors::WHITE, 0.0, Align::Left, "CHOOSE YOUR PLAYER");
+            out.text(ui.font_bold, 34.0, co + L::CHOOSE_TITLE.0 + 20.0, title_y + 40.0, colors::WHITE, 0.0, Align::Left, crate::lang::tr("ESCOLHA O JOGADOR", "CHOOSE YOUR PLAYER"));
         }
 
         // Nametag -------------------------------------------------------

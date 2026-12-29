@@ -5,20 +5,26 @@
 //! - O jogador fica à direita do ponto de divisão da barra, espelhado; o
 //!   oponente à esquerda. Os dois encostam nele sem se cobrir (no FNF cada um
 //!   passa 26 px do ponto, e ícones largos ficam empilhados).
+//! - Um quadro que não é quadrado (300x200, 312x132 dos mods da Psych) fica com 150 de largura e a altura na proporção dele.
 //! - "Perdendo": jogador com vida < 20%, oponente com a vida do jogador > 80%.
 //! - "Bump" de escala 1.2 a cada beat, voltando a 1.
 //!
-//! Sem imagem nenhuma, desenha um círculo na cor do personagem.
+//! O script de um personagem do V-Slice pode trocar o ícone por quadros de uma folha (`iconP2.frames = getSparrowAtlas(...)`):
+//! ele vem antes do `icon-<id>.png`. Ordem completa em [`HealthIcon2D::load_for`]. Sem imagem nenhuma, desenha um círculo na
+//! cor do personagem.
 
 use crate::assets;
 use crate::gfx::{Blend, RenderList, SpriteParams, Tex, TextureStore};
 use crate::noteskin::SkinTexture;
-use crate::sparrow::{load_tex_filter, pixel_filter};
+use crate::sparrow::{frame_draw, load_tex_filter, pixel_filter, SparrowAtlas, SparrowFrame};
+use crate::stage_setup::IconArt;
 use macroquad::prelude::*;
 use std::path::PathBuf;
 
 /// Lado de um quadro de ícone.
 pub const ICON_SIZE: f32 = 150.0;
+/// Altura máxima, em larguras.
+const ICON_TALLEST: f32 = 1.5;
 
 /// Quantos quadros quadrados cabem na imagem (1..=3).
 pub fn icon_frames(width: f32, height: f32) -> u32 {
@@ -28,6 +34,16 @@ pub fn icon_frames(width: f32, height: f32) -> u32 {
 /// Quadro a desenhar: 1 (perdendo) só se a imagem tiver esse quadro.
 pub fn icon_frame(frames: u32, losing: bool) -> u32 {
     if losing && frames >= 2 { 1 } else { 0 }
+}
+
+/// Tamanho na tela de um quadro de `w` por `h`: a largura de sempre, sem achatar. Um quadro muito alto encolhe inteiro.
+pub fn icon_size(w: f32, h: f32) -> [f32; 2] {
+    if !(w > 0.0 && h > 0.0) {
+        return [ICON_SIZE; 2];
+    }
+    let tall = h / w;
+    let k = (ICON_TALLEST / tall).min(1.0);
+    [ICON_SIZE * k, ICON_SIZE * tall * k]
 }
 
 /// Fração de vida do jogador (0..1) -> (jogador perdendo, oponente perdendo).
@@ -40,6 +56,8 @@ pub struct HealthIconOf<T> {
     pub id: String,
     texture: Option<T>,
     frames: u32,
+    /// Quadros normal e perdendo de uma folha. `None` = quadros de 150 px lado a lado.
+    sheet: Option<Box<[SparrowFrame; 2]>>,
     /// Cor do círculo de fallback.
     pub color: Color,
     pub scale: f32,
@@ -48,18 +66,30 @@ pub struct HealthIconOf<T> {
 /// Ícone do contrato [`crate::gfx`] (os dois backends).
 pub type HealthIcon2D = HealthIconOf<Tex>;
 
-/// `icon-<id>.png`, senão `icon-face.png` (com log).
-fn icon_path(id: &str) -> Option<PathBuf> {
-    assets::find_image(&format!("icons/icon-{id}")).or_else(|| {
+/// O primeiro `icon-<id>.png` que `find` acha: o do id, os das versões mais genéricas dele (`bf-car` -> `bf`) e o `icon-face`.
+fn icon_path(id: &str, find: &dyn Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
+    // Os XML da Codename dão o nome do arquivo inteiro (`icon-hypno`, `Hypno2`) ou o de uma pasta com o ícone dentro.
+    let exact = if id.starts_with("icon-") { find(&format!("icons/{id}")) } else { None };
+    let own = exact.or_else(|| crate::character::variant_chain(id).find_map(|n| find(&format!("icons/icon-{n}"))));
+    let own = own.or_else(|| find(&format!("icons/{id}"))).or_else(|| find(&format!("icons/{id}/icon")));
+    own.or_else(|| {
         eprintln!("[icon] sem images/icons/icon-{id}.png: usando icon-face");
-        assets::find_image("icons/icon-face")
+        find("icons/icon-face")
     })
+}
+
+/// Os quadros normal e perdendo de `art` numa folha. Falta um: vale o outro.
+fn sheet_frames(atlas: &SparrowAtlas, art: &IconArt) -> Option<[SparrowFrame; 2]> {
+    let frame = |p: &Option<String>| atlas.frames.get(*atlas.frames_with_prefix(p.as_deref()?).first()?).cloned();
+    let (idle, losing) = (frame(&art.idle), frame(&art.losing));
+    let normal = idle.clone().or_else(|| losing.clone())?;
+    Some([normal, losing.or(idle)?])
 }
 
 impl<T: SkinTexture> HealthIconOf<T> {
     /// Sem textura (testes / fallback).
     pub fn placeholder(id: &str, color: Color) -> Self {
-        Self { id: id.into(), texture: None, frames: 1, color, scale: 1.0 }
+        Self { id: id.into(), texture: None, frames: 1, sheet: None, color, scale: 1.0 }
     }
 
     fn with_texture(id: &str, color: Color, tex: Option<T>) -> Self {
@@ -88,13 +118,20 @@ impl<T: SkinTexture> HealthIconOf<T> {
     /// Canto + parâmetros do quadro centrado em `center` (`None` = sem textura: círculo).
     fn quad(&self, center: Vec2, losing: bool, flip_x: bool) -> Option<(&T, Vec2, SpriteParams)> {
         let tex = self.texture.as_ref()?;
-        let size = ICON_SIZE * self.scale;
+        if let Some(sheet) = &self.sheet {
+            // No tamanho da folha, sem passar da célula do ícone.
+            let (f, cell) = (&sheet[usize::from(losing)], sheet[0].logical_size());
+            let scale = self.scale * (ICON_SIZE / cell.x.max(cell.y).max(1.0)).min(1.0);
+            let (p, params) = frame_draw(f, center - f.logical_size() * scale / 2.0, scale, flip_x);
+            return Some((tex, p, params));
+        }
         let (tw, th) = tex.size();
         let fw = tw / self.frames as f32;
+        let size = icon_size(fw, th).map(|s| s * self.scale);
         let frame = icon_frame(self.frames, losing) as f32;
         let params =
-            SpriteParams { src: Some([frame * fw, 0.0, fw, th]), dest_size: Some([size, size]), flip_x, ..Default::default() };
-        Some((tex, vec2(center.x - size / 2.0, center.y - size / 2.0), params))
+            SpriteParams { src: Some([frame * fw, 0.0, fw, th]), dest_size: Some(size), flip_x, ..Default::default() };
+        Some((tex, vec2(center.x - size[0] / 2.0, center.y - size[1] / 2.0), params))
     }
 
     /// Círculos do fallback: (raio da borda preta, raio, cor).
@@ -113,12 +150,54 @@ impl HealthIcon2D {
 
     /// [`load_with`](Self::load_with), sem suavização para ícones em pixel art (`healthIcon.isPixel`).
     pub fn load_pixel_with(store: &mut dyn TextureStore, id: &str, color: Color, pixel: bool) -> Self {
-        let tex = icon_path(id).and_then(|p| load_tex_filter(store, &p, pixel_filter(pixel)).map_err(|e| eprintln!("[icon] {e}")).ok());
+        let tex = icon_path(id, &assets::find_image).and_then(|p| load_tex_filter(store, &p, pixel_filter(pixel)).map_err(|e| eprintln!("[icon] {e}")).ok());
         Self::with_texture(id, color, tex)
+    }
+
+    /// Ícone do personagem `character`: o que o script dele monta, senão [`load_pixel_with`](Self::load_pixel_with). Folha,
+    /// animação ou imagem que falte passa para o próximo, com um aviso.
+    pub fn load_for(store: &mut dyn TextureStore, character: &str, player: bool, id: &str, color: Color, pixel: bool) -> Self {
+        if crate::chart::is_nobody(id) {
+            return Self::placeholder(id, color);
+        }
+        // Pasta da Codename com uma folha e os nomes das animações.
+        if let Some(icon) = crate::codename_xml::icon(id).and_then(|a| Self::load_art(store, id, &a, color, pixel)) {
+            return icon;
+        }
+        if let Some(art) = crate::stage_setup::icon_of(character, player) {
+            match Self::load_art(store, id, &art, color, pixel) {
+                Some(icon) => return icon,
+                None => eprintln!("[icon] {character}: `{}` não tem o ícone que o script pede: usando icon-{id}", art.image),
+            }
+        }
+        Self::load_pixel_with(store, id, color, pixel)
+    }
+
+    fn load_art(store: &mut dyn TextureStore, id: &str, art: &IconArt, color: Color, pixel: bool) -> Option<Self> {
+        let png = crate::stage::find_layer_image(&art.image, None)?;
+        // Os quadros antes da textura: uma folha sem eles não chega a ser carregada.
+        let whole = art.idle.is_none() && art.losing.is_none();
+        let frames = if whole { None } else { Some(sheet_frames(&SparrowAtlas::from_file(png.with_extension("xml")).ok()?, art)?) };
+        let tex = load_tex_filter(store, &png, pixel_filter(pixel)).map_err(|e| eprintln!("[icon] {e}")).ok()?;
+        // Quadro que sai da imagem apareceria cortado ou vazio.
+        let inside = |f: &SparrowFrame| f.width >= 1.0 && f.height >= 1.0 && f.x >= 0.0 && f.y >= 0.0 && f.x + f.width <= tex.w + 1.0 && f.y + f.height <= tex.h + 1.0;
+        if frames.as_ref().is_some_and(|f| !f.iter().all(inside)) {
+            store.release(tex.id);
+            return None;
+        }
+        let mut icon = Self::with_texture(id, color, Some(tex));
+        icon.sheet = Some(Box::new(frames.unwrap_or_else(|| {
+            let f = SparrowFrame { name: String::new(), x: 0.0, y: 0.0, width: tex.w, height: tex.h, frame_x: 0.0, frame_y: 0.0, frame_width: tex.w, frame_height: tex.h, rotated: false };
+            [f.clone(), f]
+        })));
+        Some(icon)
     }
 
     /// Desenha centrado em `center`.
     pub fn draw_2d(&self, out: &mut RenderList, center: Vec2, losing: bool, flip_x: bool) {
+        if crate::chart::is_nobody(&self.id) {
+            return;
+        }
         match self.quad(center, losing, flip_x) {
             Some((tex, p, params)) => out.sprite(*tex, p.x, p.y, 0xFFFF_FFFF, &params, Blend::Alpha),
             None => {
@@ -134,6 +213,7 @@ impl HealthIcon2D {
         if let Some(t) = self.texture.take() {
             store.release(t.id);
         }
+        self.sheet = None;
         self.frames = 1;
     }
 }
@@ -176,6 +256,19 @@ impl HealthIcons2D {
         self.player.draw_2d(out, pc, p_losing, true);
     }
 
+    /// [`draw_2d`](Self::draw_2d) com o que os scripts pediram: opacidade, altura e lados trocados. `turn`: o sentido da vertical.
+    pub fn draw_with(&self, out: &mut RenderList, split: f32, center_y: f32, health_percent: f32, look: &crate::hud_look::HudLook, turn: f32) {
+        use crate::stage_setup::HudPart;
+        let (p_losing, o_losing) = losing_state(health_percent);
+        let (left, right) = icon_centers(self, split, center_y);
+        let (pc, oc) = if look.flip { (vec2(split - (right.x - split), center_y), vec2(split + (split - left.x), center_y)) } else { (right, left) };
+        for (icon, at, losing, part, faces) in [(&self.opponent, oc, o_losing, HudPart::Opponent, false), (&self.player, pc, p_losing, HudPart::Player, true)] {
+            let (p, start) = (look.part(part), out.len());
+            icon.draw_2d(out, at + vec2(0.0, p.shift[1] * turn), losing, faces != look.flip);
+            out.dim_since(start, p.alpha);
+        }
+    }
+
     /// Devolve as texturas ao `store` (os dois viram círculos).
     pub fn release(&mut self, store: &mut dyn TextureStore) {
         self.player.release(store);
@@ -198,6 +291,24 @@ mod tests {
         assert_eq!(losing_state(0.1), (true, false));
         assert_eq!(losing_state(0.5), (false, false));
         assert_eq!(losing_state(0.9), (false, true));
+    }
+
+    /// Os ícones 300x200 e 312x132 do Mario's Madness saíam achatados num quadrado.
+    #[test]
+    fn icons_keep_their_proportion() {
+        let drawn = |w: f32, h: f32| {
+            let icon = HealthIcon2D::with_texture("x", WHITE, Some(Tex { id: crate::gfx::TexId(1), w, h }));
+            let (_, p, params) = icon.quad(vec2(500.0, 640.0), false, false).unwrap();
+            (params.dest_size.unwrap(), params.src.unwrap(), p)
+        };
+        assert_eq!(drawn(300.0, 150.0), ([150.0, 150.0], [0.0, 0.0, 150.0, 150.0], vec2(425.0, 565.0)));
+        assert_eq!(drawn(300.0, 200.0), ([150.0, 200.0], [0.0, 0.0, 150.0, 200.0], vec2(425.0, 540.0)));
+        let (size, src, _) = drawn(312.0, 132.0);
+        assert!((size[1] / size[0] - 132.0 / 156.0).abs() < 1e-3 && src[2] == 156.0, "{size:?}");
+        // Um ícone pequeno cresce como antes; um muito alto não passa por cima da tela.
+        assert_eq!(drawn(64.0, 32.0).0, [150.0, 150.0]);
+        assert!(icon_size(150.0, 900.0)[1] <= ICON_SIZE * ICON_TALLEST);
+        assert_eq!((icon_size(0.0, 10.0), icon_size(f32::NAN, 1.0)), ([150.0; 2], [150.0; 2]));
     }
 
     /// O ícone do jogador cobria parte do ícone do oponente (Skid e Pump).
@@ -229,6 +340,41 @@ mod tests {
             }
             icons.update(1.0 / 60.0);
         }
+    }
+
+    /// O ícone do Bendy vem de uma folha citada no script; sem `icon-bendy.png`, aparecia o rosto cinza.
+    #[test]
+    fn a_script_icon_uses_the_frames_of_its_sheet() {
+        let xml = r#"<TextureAtlas><SubTexture name="Bendo instance 10000" x="10" y="20" width="126" height="115"/>
+            <SubTexture name="Bravo0000" x="200" y="0" width="300" height="200"/></TextureAtlas>"#;
+        let atlas = SparrowAtlas::parse(xml).unwrap();
+        let art = |idle: Option<&str>, losing: Option<&str>| IconArt { image: "f".into(), idle: idle.map(Into::into), losing: losing.map(Into::into) };
+        let names = |a: IconArt| sheet_frames(&atlas, &a).map(|f| f.map(|f| f.name));
+        assert_eq!(names(art(Some("Bendo instance 1"), Some("Bravo"))).unwrap(), ["Bendo instance 10000", "Bravo0000"]);
+        assert_eq!(names(art(Some("Bendo instance 1"), Some("não tem"))).unwrap(), ["Bendo instance 10000"; 2]);
+        assert_eq!(names(art(Some("não tem"), None)), None, "passa para o icon-<id>.png");
+
+        let mut icon = HealthIcon2D::with_texture("bendy", WHITE, Some(Tex { id: crate::gfx::TexId(1), w: 1024.0, h: 512.0 }));
+        icon.sheet = sheet_frames(&atlas, &art(Some("Bendo instance 1"), Some("Bravo"))).map(Box::new);
+        let (_, p, params) = icon.quad(vec2(500.0, 600.0), false, false).unwrap();
+        assert_eq!((params.src, params.dest_size, p), (Some([10.0, 20.0, 126.0, 115.0]), Some([126.0, 115.0]), vec2(437.0, 542.5)));
+        assert_eq!(icon.quad(Vec2::ZERO, true, false).unwrap().2.src, Some([200.0, 0.0, 300.0, 200.0]));
+    }
+
+    #[test]
+    fn missing_variants_fall_back_step_by_step() {
+        let with = |have: &'static [&'static str]| move |rel: &str| have.contains(&rel).then(|| PathBuf::from(rel));
+        let pick = |id: &str, have| icon_path(id, &with(have)).map(|p| p.display().to_string());
+        const ALL: &[&str] = &["icons/icon-bf-car", "icons/icon-bf", "icons/icon-face"];
+        assert_eq!(pick("bf-car", ALL).as_deref(), Some("icons/icon-bf-car"));
+        assert_eq!(pick("bf-car-noite", ALL).as_deref(), Some("icons/icon-bf-car"));
+        assert_eq!(pick("bf-dark", ALL).as_deref(), Some("icons/icon-bf"));
+        assert_eq!(pick("bendy", ALL).as_deref(), Some("icons/icon-face"));
+        assert_eq!(pick("bendy", &[]), None);
+        // Nada em disco: o círculo, e o HUD continua desenhando.
+        let mut out = RenderList::default();
+        HealthIcon2D::placeholder("bendy", WHITE).draw_2d(&mut out, vec2(10.0, 10.0), false, false);
+        assert!(!out.is_empty());
     }
 
     #[test]

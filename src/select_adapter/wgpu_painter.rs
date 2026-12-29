@@ -200,11 +200,168 @@ fn adjust(d: vec3<f32>, p: vec4<f32>) -> vec3<f32> {
     return clamp(mix(vec3<f32>(dot(h, vec3<f32>(0.2126, 0.7152, 0.0722))), h, t), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+// ---- Efeitos de tela dos mods (18 a 23): mantenha igual ao GLSL de `gfx/mq.rs`. ----
+fn fetch(p: vec2<f32>) -> vec3<f32> {
+    let size = vec2<i32>(textureDimensions(back));
+    let q = p - 0.5;
+    let f = fract(q);
+    let a = vec2<i32>(floor(q));
+    let top = size - 1;
+    let c00 = textureLoad(back, clamp(a, vec2<i32>(0), top), 0).rgb;
+    let c10 = textureLoad(back, clamp(a + vec2<i32>(1, 0), vec2<i32>(0), top), 0).rgb;
+    let c01 = textureLoad(back, clamp(a + vec2<i32>(0, 1), vec2<i32>(0), top), 0).rgb;
+    let c11 = textureLoad(back, clamp(a + vec2<i32>(1, 1), vec2<i32>(0), top), 0).rgb;
+    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
+fn hash1(v: f32) -> f32 { return fract(sin(v) * 43768.5453); }
+fn hash2(v: vec2<f32>) -> f32 { return fract(sin(dot(v, vec2<f32>(12.9898, 78.233))) * 43768.5453); }
+fn hash22(v: vec2<f32>) -> vec2<f32> { return vec2<f32>(hash2(v + 77.77), hash2(v + 999.999)); }
+fn effect(mode: u32, at: vec2<f32>, uv: vec2<f32>, d: vec3<f32>, c: vec4<f32>) -> vec3<f32> {
+    let size = vec2<f32>(textureDimensions(back));
+    let b = floor(c * 255.0 + 0.5);
+    let wide = b.r * 256.0 + b.g;
+    if (mode == 18u) {
+        // Oito direções e quatro anéis; a soma do shader dos mods escurece um pouco, e aqui também.
+        let r = b.r / 255.0 * 64.0 * size.y / 720.0;
+        if (r < 0.3) { return d * 33.0 / 42.0; }
+        var sum = d;
+        for (var k = 0; k < 8; k = k + 1) {
+            let a = f32(k) * 0.78539816;
+            let dir = vec2<f32>(cos(a), sin(a)) * r;
+            for (var i = 1; i <= 4; i = i + 1) { sum = sum + fetch(at + dir * f32(i) * 0.25); }
+        }
+        return sum / 42.0;
+    }
+    let phase = wide / 65536.0 * 6.2831853;
+    if (mode == 19u) {
+        let o = 0.01 * sin(phase + length(uv) * 10.0 * b.b / 255.0 * 16.0);
+        return fetch(at + vec2<f32>(o) * size);
+    }
+    if (mode == 20u) {
+        let o = 0.05 * b.b / 255.0 * sin(phase + uv.y * b.a);
+        return fetch(at + vec2<f32>(o, 0.0) * size);
+    }
+    if (mode == 21u) {
+        let seed = wide / 15.0;
+        let thr = b.b / 255.0 * 0.25;
+        var p = uv;
+        var g = -1.0;
+        for (var i = 1; i <= 5; i = i + 1) {
+            let fi = f32(i);
+            let h2 = hash22(vec2<f32>(fi + seed));
+            let iq = floor((p * 10.0 * fi + h2) * (h2 * 2.0 - 1.0));
+            if (hash2(iq) < thr) {
+                p = p + hash22(iq) * 2.0 - 1.0;
+                g = hash1(fi + seed);
+            }
+        }
+        if (g < 0.0) { return d; }
+        if (b.a < 1.5) { return d * g; }
+        if (b.a < 2.5) { return fetch(at + vec2<f32>(0.1 * (g * 2.0 - 1.0), 0.0) * size); }
+        if (b.a < 3.5) { return 1.0 - d; }
+        if (b.a < 4.5) { return fetch(at + (fract(p) - uv) * size); }
+        return vec3<f32>(fetch(at + vec2<f32>(0.16 * g, 0.0) * size).r, fetch(at + vec2<f32>(0.04 * g, 0.0) * size).g, fetch(at + vec2<f32>(-0.8 * g, 0.0) * size).b);
+    }
+    if (mode == 22u) {
+        // Camadas de flocos em paralaxe, as de longe menores.
+        let t = wide / 100.0;
+        let width = b.a / 50.0;
+        var light = 0.0;
+        for (var i = 0; i < i32(b.b); i = i + 1) {
+            let fi = f32(i);
+            var q = vec2<f32>(uv.x, uv.y * 0.5625) * (1.0 + fi * 0.6) + 7.0;
+            q = q + vec2<f32>(q.y * (width * fract(fi * 7.238917) - width * 0.5), -t / (1.0 + fi * 0.018));
+            let cell = floor(q);
+            let r = hash22(cell + fi * 3.17);
+            let k = (fract(q) - 0.5 + 0.9 * r - 0.45) * vec2<f32>(1.0, 1.0);
+            let s = abs(k);
+            let far = 0.6 * max(s.x - s.y, s.x + s.y) + max(s.x, s.y) - 0.01;
+            let edge = 0.005 + 0.05 * min(0.5 * abs(fi - 5.0), 1.0);
+            light = light + (1.0 - smoothstep(-edge, edge, far)) * r.x / (1.0 + 0.02 * fi * 0.6);
+        }
+        return min(d + light, vec3<f32>(1.0));
+    }
+    // Vaga-lumes: seis pequenos (1), três maiores (2) ou os dois (3).
+    let t = wide / 100.0;
+    let q = (uv * 2.0 - 1.0) * vec2<f32>(1.7777778, 1.0);
+    var glow = 0.0;
+    for (var i = 0; i < 6; i = i + 1) {
+        let fi = f32(i);
+        let r = hash22(vec2<f32>(fi, fi * 2.0));
+        let to = distance(q, vec2<f32>(cos(t * r.x + fi) * 2.0, sin(t * r.y + fi)));
+        var size_of = 0.0;
+        if (b.a != 2.0) { size_of = 0.003; }
+        if (b.a >= 2.0 && i < 3) { size_of = size_of + 0.01; }
+        glow = glow + size_of / max(to, 0.001) * (sin(t + fi) / 2.5 + 0.7);
+    }
+    return min(d + glow * b.b / 255.0 * vec3<f32>(0.5, 0.6, 0.2), vec3<f32>(1.0));
+}
+
+// ---- Blend::Shaded: o shader de um sprite só. Mantenha igual ao `FRAG_SPRITE` de `gfx/mq.rs`. ----
+// O efeito e os valores vêm no índice de instância (`SpriteFx::pack`).
+fn pre(p: vec2<f32>) -> vec4<f32> {
+    let c = textureSampleLevel(t, s, clamp(p, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+    return vec4<f32>(c.rgb * c.a, c.a);
+}
+@fragment
+fn fs_sprite(i: BOut) -> @location(0) vec4<f32> {
+    let uv = i.uv / vec2<f32>(textureDimensions(t));
+    let own = pre(uv);
+    var c = own.rgb;
+    let kind = i.mode >> 30u;
+    if (kind == 0u) {
+        c = mix(c, vec3<f32>(dot(c, vec3<f32>(0.2126, 0.7152, 0.0722))), f32(i.mode & 1023u) / 1023.0);
+    } else if (kind == 1u) {
+        let phase = f32((i.mode >> 18u) & 4095u) / 4096.0 * 6.2831853;
+        let force = f32((i.mode >> 8u) & 1023u) / 1023.0 * 4.0;
+        c = pre(uv + vec2<f32>(0.05 * force * sin(phase + uv.y * f32(i.mode & 255u)), 0.0)).rgb;
+    } else if (kind == 2u) {
+        let off = vec2<f32>(f32(i.mode & 65535u) / 65535.0 * 0.05, 0.0);
+        c = vec3<f32>(pre(uv - off).r, c.g, pre(uv + off).b);
+    } else {
+        let seed = f32((i.mode >> 19u) & 2047u) / 15.0;
+        let root = f32((i.mode >> 9u) & 1023u) / 1023.0;
+        let thr = root * root * 0.25;
+        let look = (i.mode >> 6u) & 7u;
+        let cells = f32(i.mode & 63u);
+        var p = uv;
+        var g = -1.0;
+        for (var k = 1; k <= 5; k = k + 1) {
+            let fi = f32(k);
+            let h2 = hash22(vec2<f32>(fi + seed));
+            let iq = floor((p * cells * fi + h2) * (h2 * 2.0 - 1.0));
+            if (hash2(iq) < thr) {
+                p = p + hash22(iq) * 2.0 - 1.0;
+                g = hash1(fi + seed);
+            }
+        }
+        if (g >= 0.0) {
+            if (look <= 1u) { c = c * g; }
+            else if (look == 2u) { c = pre(uv + vec2<f32>(0.1 * (g * 2.0 - 1.0), 0.0)).rgb; }
+            else if (look == 3u) { c = vec3<f32>(own.a) - c; }
+            else if (look == 4u) { c = pre(fract(p)).rgb; }
+            else { c = vec3<f32>(pre(uv + vec2<f32>(0.16 * g, 0.0)).r, pre(uv + vec2<f32>(0.04 * g, 0.0)).g, pre(uv - vec2<f32>(0.8 * g, 0.0)).b); }
+        }
+    }
+    return vec4<f32>(c * i.color.rgb * i.color.a, own.a * i.color.a);
+}
+
 @fragment
 fn fs_back(i: BOut) -> @location(0) vec4<f32> {
     let c = i.color * texel(i.uv);
     let d = textureLoad(back, vec2<i32>(i.pos.xy), 0).rgb;
+    if (i.mode == 17u) {
+        // Mantenha igual ao GLSL de `gfx/mq.rs`.
+        let away = floor(c.r * 255.0 + 0.5) * 256.0 + floor(c.g * 255.0 + 0.5);
+        let width = i32(textureDimensions(back).x);
+        let off = i32(round(away / 65535.0 * 0.05 * f32(width)));
+        let at = vec2<i32>(i.pos.xy);
+        let r = textureLoad(back, vec2<i32>(max(at.x - off, 0), at.y), 0).r;
+        let b = textureLoad(back, vec2<i32>(min(at.x + off, width - 1), at.y), 0).b;
+        return vec4<f32>(r, d.g, b, 1.0);
+    }
     if (i.mode == 16u) { return vec4<f32>(adjust(d, c), 1.0); }
+    if (i.mode > 17u) { return vec4<f32>(effect(i.mode, i.pos.xy, i.uv, d, i.color), 1.0); }
     return vec4<f32>(mix(d, blend_fn(i.mode, d, c.rgb), c.a), 1.0);
 }
 
@@ -309,6 +466,8 @@ enum Pipe {
     Silhouette,
     /// Precisa da cópia do quadro (`back`): fecha o render pass e copia antes de desenhar.
     Backdrop(BlendFn),
+    /// Efeito de um sprite só, com os valores dele.
+    Shaded(u32),
 }
 
 impl Pipe {
@@ -322,13 +481,16 @@ impl Pipe {
             Self::Masked => 4,
             Self::Silhouette => 5,
             Self::Backdrop(_) => 6,
+            Self::Shaded(_) => 7,
         }
     }
 
-    /// Índice de instância do desenho (= modo do `fs_back`; os outros shaders ignoram).
+    /// Índice de instância do desenho (= modo do `fs_back`, valores do `fs_sprite`; os outros shaders ignoram).
     fn instance(self) -> u32 {
         match self {
             Self::Backdrop(f) => u32::from(f as u8),
+            // Nunca o último número: o desenho vai de `i` a `i + 1`.
+            Self::Shaded(p) => p.min(u32::MAX - 1),
             _ => 0,
         }
     }
@@ -342,6 +504,7 @@ impl Pipe {
             PipeKind::Masked => Self::Masked,
             PipeKind::Silhouette => Self::Silhouette,
             PipeKind::Backdrop(f) => Self::Backdrop(f),
+            PipeKind::Shaded(p) => Self::Shaded(p),
         }
     }
 }
@@ -355,6 +518,8 @@ enum TexRef {
     UiFont,
     /// Fontes extras do Select ([`CpuGfx::fonts`]).
     ExtraFont(u32),
+    /// Fonte do mod da música ([`TextureStore::load_font`]).
+    ModFont(u8),
     Slot(u32),
     /// Textura do contrato (`TextureStore`).
     G2d(u32),
@@ -364,6 +529,8 @@ enum TexRef {
 struct Batch {
     pipe: Pipe,
     tex: TexRef,
+    /// Recorte em coordenadas lógicas `[x0, y0, x1, y1]`.
+    clip: Option<[f32; 4]>,
     first_index: u32,
     index_count: u32,
 }
@@ -434,10 +601,60 @@ impl Offscreen {
     }
 }
 
-/// Textura do contrato na GPU.
+/// Textura do contrato. Sem memória na placa (ainda não veio, saiu de cena ou foi recusada), é desenhada transparente.
 struct Tex2d {
-    bind: wgpu::BindGroup,
-    _tex: wgpu::Texture,
+    w: u32,
+    h: u32,
+    filter: crate::gfx::Filter,
+    gpu: Option<(wgpu::Texture, wgpu::BindGroup)>,
+    /// Todas as linhas já subiram.
+    ready: bool,
+}
+
+impl Tex2d {
+    fn bytes(&self) -> u64 {
+        u64::from(self.w) * u64::from(self.h) * 4
+    }
+}
+
+/// Erros do wgpu que ninguém esperava: um quadro errado se repete 60 vezes por segundo, então o mesmo erro sai uma vez e depois só
+/// a conta (10, 100, 1000...).
+#[derive(Default)]
+struct ErrorLog {
+    last: String,
+    times: u64,
+}
+
+impl ErrorLog {
+    /// A linha do registro, se houver o que dizer.
+    fn note(&mut self, e: &str) -> Option<String> {
+        if self.last == e {
+            self.times += 1;
+            return (self.times >= 10 && self.times.to_string().trim_end_matches('0') == "1").then(|| format!("[wgpu] WARN o mesmo erro, {} vezes", self.times));
+        }
+        (self.last, self.times) = (e.to_owned(), 1);
+        Some(format!("[wgpu] erro: {e}"))
+    }
+}
+
+/// Roda `f` com os erros do wgpu presos aqui: falta de memória, validação e erro interno viram `Err`, e nada vaza para o registro
+/// nem para os quadros seguintes.
+fn checked<T>(device: &wgpu::Device, f: impl FnOnce() -> T) -> Result<T, String> {
+    let scopes = [wgpu::ErrorFilter::Validation, wgpu::ErrorFilter::Internal, wgpu::ErrorFilter::OutOfMemory].map(|k| device.push_error_scope(k));
+    let made = f();
+    let mut failed = None;
+    for s in scopes.into_iter().rev() {
+        if let Some(e) = pollster::block_on(s.pop()) {
+            failed = Some(match e {
+                wgpu::Error::OutOfMemory { .. } => "sem memória de vídeo".to_owned(),
+                e => e.to_string().lines().map(str::trim).collect::<Vec<_>>().join(" "),
+            });
+        }
+    }
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(made),
+    }
 }
 
 pub struct WgpuPainter {
@@ -450,6 +667,8 @@ pub struct WgpuPainter {
     font: GlyphTable,
     /// Uma por entrada de [`CpuGfx::fonts`]; `None` = arquivo ruim (vale a do Select).
     extra_fonts: Vec<Option<(GlyphTable, wgpu::BindGroup, wgpu::Texture)>>,
+    /// Fontes do mod da música.
+    mod_fonts: [Option<(GlyphTable, wgpu::BindGroup, wgpu::Texture)>; crate::gfx::MOD_FONTS],
     /// Fonte `Ui` do contrato (ProggyClean embutida).
     ui_font: GlyphTable,
     /// Cor de limpeza do frame (o `submit` do contrato pode trocar; o do Select volta ao fundo do Select).
@@ -466,7 +685,7 @@ pub struct WgpuPainter {
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
-    pipes: [wgpu::RenderPipeline; 7],
+    pipes: [wgpu::RenderPipeline; 8],
     blit: wgpu::RenderPipeline,
     back_layout: wgpu::BindGroupLayout,
     offscreen: Option<Offscreen>,
@@ -484,12 +703,22 @@ pub struct WgpuPainter {
     _white: wgpu::Texture,
     font_bind: wgpu::BindGroup,
     _font: wgpu::Texture,
+    /// 1x1 transparente, no lugar de uma textura do contrato que não está na placa.
+    clear_bind: wgpu::BindGroup,
+    _clear: wgpu::Texture,
     ui_font_bind: wgpu::BindGroup,
     _ui_font: wgpu::Texture,
     slots: Vec<Option<GpuTex>>,
+    /// De que [`CpuGfx`] são os `slots` e as `extra_fonts`.
+    owner: u64,
+    /// Recorte do comando que está sendo montado.
+    clip: Option<[f32; 4]>,
     /// Texturas do contrato; `g2d[0]` sempre `None` (= `TexId::WHITE`).
     g2d: Vec<Option<Tex2d>>,
     g2d_free: Vec<u32>,
+    ledger: crate::gfx::stream::Ledger,
+    /// Bytes escritos desde a última vez que a fila andou.
+    staged: usize,
 
     pub adapter_info: String,
     /// Backend que venceu o [`backend_plan`].
@@ -587,6 +816,14 @@ pub fn find_select_font(roots: &super::vfs::Roots) -> Option<std::path::PathBuf>
         hits.sort(); // determinístico: `vcr.ttf` antes de `vcr osd mono.ttf`
         hits.into_iter().next()
     })
+}
+
+/// Recorte lógico `[x0, y0, x1, y1]` em pixels do alvo `[x, y, largura, altura]`, sem sair dele (o wgpu recusa).
+fn scissor_of(c: [f32; 4], k: f32, origin: [f32; 2], size: (u32, u32)) -> [u32; 4] {
+    let at = |v: f32, o: f32, max: u32| (v * k + o).round().clamp(0.0, max as f32) as u32;
+    let (x0, x1) = (at(c[0], origin[0], size.0), at(c[2], origin[0], size.0));
+    let (y0, y1) = (at(c[1], origin[1], size.1), at(c[3], origin[1], size.1));
+    [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)]
 }
 
 fn pipe_of(blend: Blend) -> Pipe {
@@ -898,7 +1135,12 @@ impl WgpuPainter {
         let backend_note = gpu.note;
         eprintln!("[wgpu] backend escolhido: {} | {} | {}", backend_label(backend), adapter_info, backend_note);
         // Erros de validação viram log em vez de panic.
-        device.on_uncaptured_error(Arc::new(|e: wgpu::Error| eprintln!("[wgpu] erro: {e}")));
+        let log = std::sync::Mutex::new(ErrorLog::default());
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            if let Some(l) = log.lock().unwrap_or_else(std::sync::PoisonError::into_inner).note(&e.to_string()) {
+                eprintln!("{l}");
+            }
+        }));
 
         let caps = surface.get_capabilities(&adapter);
         // Sem sRGB: as cores do DrawList já são "de tela", igual ao macroquad/GL.
@@ -1046,6 +1288,7 @@ impl WgpuPainter {
             make("masked", "fs_main", masked),
             make("silhouette", "fs_sil", alpha),
             pipeline("backdrop", &layout_back, "vs_back", "fs_back", &quads, Some(replace)),
+            pipeline("sprite", &layout, "vs_back", "fs_sprite", &quads, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING)),
         ];
         let blit = pipeline("blit", &layout_back, "vs_blit", "fs_blit", &[], None);
 
@@ -1071,12 +1314,13 @@ impl WgpuPainter {
         let me_tex = |label: &str, w: u32, h: u32, fmt: wgpu::TextureFormat, bpp: u32, data: &[u8]| {
             upload_texture(&device, &queue, &tex_layout, &sampler, label, w, h, fmt, bpp, data)
         };
-        let (white, white_bind) = me_tex("white", 1, 1, wgpu::TextureFormat::Rgba8Unorm, 4, &[255; 4]);
+        let (white, white_bind) = me_tex("white", 1, 1, wgpu::TextureFormat::Rgba8Unorm, 4, &[255; 4])?;
+        let (clear, clear_bind) = me_tex("clear", 1, 1, wgpu::TextureFormat::Rgba8Unorm, 4, &[0; 4])?;
         let (atlas, atlas_h, glyphs, font_line, font_origin) = build_font_atlas(font);
-        let (font_tex, font_bind) = me_tex("font", ATLAS_W, atlas_h, wgpu::TextureFormat::R8Unorm, 1, &atlas);
+        let (font_tex, font_bind) = me_tex("font", ATLAS_W, atlas_h, wgpu::TextureFormat::R8Unorm, 1, &atlas)?;
         // Fonte `Ui` do contrato: sempre a ProggyClean embutida (a mesma do `draw_text(.., None, ..)` do macroquad).
         let (ui_atlas, ui_h, ui_glyphs, ui_line, _) = build_font_atlas(None);
-        let (ui_font_tex, ui_font_bind) = me_tex("ui-font", ATLAS_W, ui_h, wgpu::TextureFormat::R8Unorm, 1, &ui_atlas);
+        let (ui_font_tex, ui_font_bind) = me_tex("ui-font", ATLAS_W, ui_h, wgpu::TextureFormat::R8Unorm, 1, &ui_atlas)?;
 
         let vbuf_verts = 4096;
         let ibuf_quads = 1024;
@@ -1089,6 +1333,7 @@ impl WgpuPainter {
             used: Vec::with_capacity(64),
             font: GlyphTable { glyphs, base_px: font_line },
             extra_fonts: Vec::new(),
+            mod_fonts: Default::default(),
             ui_font: GlyphTable { glyphs: ui_glyphs, base_px: ui_line },
             clear: CLEAR,
             reconfigure: false,
@@ -1120,9 +1365,19 @@ impl WgpuPainter {
             _font: font_tex,
             ui_font_bind,
             _ui_font: ui_font_tex,
+            clear_bind,
+            _clear: clear,
             slots: Vec::new(),
+            owner: 0,
+            clip: None,
             g2d: vec![None],
             g2d_free: Vec::new(),
+            ledger: {
+                // A resposta sobre a placa chega antes da primeira música.
+                let _ = crate::gfx::stream::card();
+                crate::gfx::stream::Ledger::from_env()
+            },
+            staged: 0,
             adapter_info,
             backend,
             backend_note,
@@ -1212,12 +1467,19 @@ impl WgpuPainter {
     /// Depois do aquecimento: só compara gerações (sem alocar).
     pub fn sync_cpu_textures(&mut self, gfx: &mut CpuGfx) -> u32 {
         let mut sent = 0;
+        if self.owner != gfx.id {
+            // Outra sessão do Select (reaberto, ou com outros mods): nada da anterior vale, e a GPU a esquece.
+            self.owner = gfx.id;
+            let old: u64 = self.slots.drain(..).flatten().map(|g| tex_bytes(&g._tex)).sum();
+            self.ledger.sub(old);
+            self.extra_fonts.clear();
+        }
         while let Some(path) = gfx.fonts.get(self.extra_fonts.len()) {
-            let loaded = std::fs::read(path).ok().and_then(|b| parse_font(b, &path.display().to_string())).map(|f| {
+            let loaded = std::fs::read(path).ok().and_then(|b| parse_font(b, &path.display().to_string())).and_then(|f| {
                 let (px, h, glyphs) = raster_atlas(&f, EXTRA_BASE_PX);
                 let (tex, bind) =
-                    upload_texture(&self.device, &self.queue, &self.tex_layout, &self.sampler, "font-extra", ATLAS_W, h, wgpu::TextureFormat::R8Unorm, 1, &px);
-                (GlyphTable { glyphs, base_px: EXTRA_BASE_PX }, bind, tex)
+                    upload_texture(&self.device, &self.queue, &self.tex_layout, &self.sampler, "font-extra", ATLAS_W, h, wgpu::TextureFormat::R8Unorm, 1, &px).map_err(|e| eprintln!("[wgpu] WARN fonte extra: {e}")).ok()?;
+                Some((GlyphTable { glyphs, base_px: EXTRA_BASE_PX }, bind, tex))
             });
             self.extra_fonts.push(loaded);
         }
@@ -1251,12 +1513,26 @@ impl WgpuPainter {
             eprintln!("[wgpu] textura {id} ({w}×{h}) maior que o limite da GPU ({max}): fica branca");
             return;
         }
-        let (tex, bind) = upload_texture(&self.device, &self.queue, &self.tex_layout, sampler, "vfs", w, h, wgpu::TextureFormat::Rgba8Unorm, 4, rgba);
+        let made = if self.ledger.fits(u64::from(w) * u64::from(h) * 4) {
+            upload_texture(&self.device, &self.queue, &self.tex_layout, sampler, "vfs", w, h, wgpu::TextureFormat::Rgba8Unorm, 4, rgba)
+        } else {
+            Err("teto de MOONLUA_VRAM_MB".to_owned())
+        };
+        let (tex, bind, held) = match made {
+            Ok((t, b)) => (t, b, u64::from(w) * u64::from(h) * 4),
+            // Fica transparente, e não é pedida outra vez a cada quadro.
+            Err(e) => {
+                crate::song::warn_once(format!("[wgpu] WARN textura {id} do Select ({w}×{h}) recusada: {e}; fica transparente"));
+                (self._clear.clone(), self.clear_bind.clone(), 0)
+            }
+        };
         if self.slots.len() <= id as usize {
             self.slots.resize_with(id as usize + 1, || None);
         }
         if let Some(slot) = self.slots.get_mut(id as usize) {
-            *slot = Some(GpuTex { ident, bind, _tex: tex });
+            let old = slot.replace(GpuTex { ident, bind, _tex: tex });
+            self.ledger.sub(old.map_or(0, |g| tex_bytes(&g._tex)));
+            self.ledger.add(held);
         }
         self.uploads += 1;
     }
@@ -1325,7 +1601,11 @@ impl WgpuPainter {
         let size = (self.config.width, self.config.height);
         let offscreen = if self.batches.iter().any(|b| matches!(b.pipe, Pipe::Backdrop(_))) {
             if self.offscreen.as_ref().is_none_or(|o| o.size != size) {
-                self.offscreen = Some(Offscreen::new(&self.device, &self.back_layout, self.config.format, size));
+                // O quadro antigo sai antes de o novo entrar.
+                self.offscreen = None;
+                self.offscreen = checked(&self.device, || Offscreen::new(&self.device, &self.back_layout, self.config.format, size))
+                    .map_err(|e| crate::song::warn_once(format!("[wgpu] WARN quadro fora da tela recusado: {e}; os modos de mistura que leem o fundo ficam de fora")))
+                    .ok();
             }
             self.offscreen.as_ref()
         } else {
@@ -1365,7 +1645,20 @@ impl WgpuPainter {
                 pass.set_index_buffer(self.ibuf.slice(..), wgpu::IndexFormat::Uint32);
             }
             let mut cur_pipe = None;
+            let mut cur_clip = None;
             for b in segment {
+                if offscreen.is_none() && matches!(b.pipe, Pipe::Backdrop(_)) {
+                    continue;
+                }
+                if cur_clip != b.clip {
+                    let [x, y, w, h] = b.clip.map_or([0, 0, size.0, size.1], |c| scissor_of(c, k, [(fw - vw) * 0.5, (fh - vh) * 0.5], size));
+                    // Nada dele aparece.
+                    if w == 0 || h == 0 {
+                        continue;
+                    }
+                    pass.set_scissor_rect(x, y, w, h);
+                    cur_clip = b.clip;
+                }
                 if cur_pipe != Some(b.pipe) {
                     pass.set_pipeline(&self.pipes[b.pipe.index()]);
                     cur_pipe = Some(b.pipe);
@@ -1381,12 +1674,17 @@ impl WgpuPainter {
                         Some(Some((_, bind, _))) => bind,
                         _ => &self.white_bind,
                     },
+                    TexRef::ModFont(i) => match self.mod_fonts.get(i as usize) {
+                        Some(Some((_, bind, _))) => bind,
+                        _ => &self.white_bind,
+                    },
                     TexRef::Slot(id) => match self.slots.get(id as usize) {
                         Some(Some(g)) => &g.bind,
                         _ => &self.white_bind,
                     },
                     TexRef::G2d(id) => match self.g2d.get(id as usize) {
-                        Some(Some(g)) => &g.bind,
+                        Some(Some(Tex2d { gpu: Some((_, bind)), ready: true, .. })) => bind,
+                        Some(Some(_)) => &self.clear_bind,
                         _ => &self.white_bind,
                     },
                 };
@@ -1434,7 +1732,7 @@ impl WgpuPainter {
     /// Quad com cantos TL, TR, BR, BL (posição lógica e UV em pixels).
     #[inline]
     fn quad(&mut self, pipe: Pipe, tex: TexRef, p: [[f32; 2]; 4], uv: [[f32; 2]; 4], color: u32) {
-        let mut sink = Sink { verts: &mut self.verts, batches: &mut self.batches, pending: &mut self.pending, clear: &mut self.clear };
+        let mut sink = Sink { verts: &mut self.verts, batches: &mut self.batches, pending: &mut self.pending, clear: &mut self.clear, clip: self.clip };
         sink.push(pipe, tex, p, uv, [color; 4]);
     }
 
@@ -1527,6 +1825,7 @@ impl Painter for WgpuPainter {
         self.batches.clear();
         self.used.clear();
         self.clear = CLEAR;
+        self.clip = None;
         let screen = list.screen();
         self.logical = (screen.width, screen.height);
         for cmd in list.cmds() {
@@ -1581,6 +1880,7 @@ impl Painter for WgpuPainter {
                     }
                     self.text(cmd, list);
                 }
+                DrawCmd::Clip(r) => self.clip = r.map(|r| [r.x, r.y, r.x + r.w, r.y + r.h]),
             }
         }
     }
@@ -1596,6 +1896,7 @@ struct Sink<'a> {
     batches: &'a mut Vec<Batch>,
     pending: &'a mut WgpuFrameStats,
     clear: &'a mut wgpu::Color,
+    clip: Option<[f32; 4]>,
 }
 
 impl Sink<'_> {
@@ -1603,9 +1904,9 @@ impl Sink<'_> {
     fn push(&mut self, pipe: Pipe, tex: TexRef, p: [[f32; 2]; 4], uv: [[f32; 2]; 4], color: [u32; 4]) {
         let first = (self.verts.len() / 4 * 6) as u32;
         match self.batches.last() {
-            Some(b) if b.pipe == pipe && b.tex == tex && !matches!(pipe, Pipe::Backdrop(_)) => {}
+            Some(b) if b.pipe == pipe && b.tex == tex && b.clip == self.clip && !matches!(pipe, Pipe::Backdrop(_)) => {}
             _ => {
-                self.batches.push(Batch { pipe, tex, first_index: first, index_count: 0 });
+                self.batches.push(Batch { pipe, tex, clip: self.clip, first_index: first, index_count: 0 });
                 self.pending.batches += 1;
             }
         }
@@ -1625,9 +1926,14 @@ impl QuadSink for Sink<'_> {
             TexKey::White => TexRef::White,
             TexKey::FontUi => TexRef::UiFont,
             TexKey::FontVcr => TexRef::Font,
+            TexKey::FontMod(i) => TexRef::ModFont(i),
             TexKey::Tex(id) => TexRef::G2d(id),
         };
         self.push(Pipe::of(pipe), tex, pos, uv, color);
+    }
+
+    fn clip(&mut self, r: Option<[f32; 4]>) {
+        self.clip = r;
     }
 
     fn clear(&mut self, c: u32) {
@@ -1649,12 +1955,16 @@ impl WgpuPainter {
             return Err(GfxError::Size { w, h, reason: "maior que o limite da GPU" });
         }
         let t0 = Instant::now();
-        let sampler = match filter {
-            crate::gfx::Filter::Linear => &self.sampler,
-            crate::gfx::Filter::Nearest => &self.sampler_nearest,
-        };
-        let (tex, bind) = upload_texture(&self.device, &self.queue, &self.tex_layout, sampler, "gfx", w, h, wgpu::TextureFormat::Rgba8Unorm, 4, rgba);
-        let slot = Some(Tex2d { bind, _tex: tex });
+        let tex = self.new_slot(w, h, filter);
+        self.fill(tex.id, 0, rgba);
+        self.uploads += 1;
+        self.upload_time += t0.elapsed();
+        Ok(tex)
+    }
+
+    /// Um lugar para uma textura `w`x`h`, ainda sem memória na placa.
+    fn new_slot(&mut self, w: u32, h: u32, filter: crate::gfx::Filter) -> Tex {
+        let slot = Some(Tex2d { w, h, filter, gpu: None, ready: false });
         let id = match self.g2d_free.pop() {
             Some(id) => {
                 if let Some(s) = self.g2d.get_mut(id as usize) {
@@ -1667,9 +1977,38 @@ impl WgpuPainter {
                 (self.g2d.len() - 1) as u32
             }
         };
-        self.uploads += 1;
-        self.upload_time += t0.elapsed();
-        Ok(Tex { id: TexId(id), w: w as f32, h: h as f32 })
+        Tex { id: TexId(id), w: w as f32, h: h as f32 }
+    }
+
+    /// Memória para `id`. Recusada, espera a placa largar o que já foi devolvido e tenta mais uma vez.
+    fn allocate(&mut self, id: TexId) -> Result<(), String> {
+        let Some(Some(t)) = self.g2d.get(id.0 as usize) else { return Err("textura desconhecida".into()) };
+        let (w, h, filter, bytes) = (t.w, t.h, t.filter, t.bytes());
+        let mut last = String::new();
+        for again in [false, true] {
+            if again {
+                self.flush();
+            }
+            if !self.ledger.fits(bytes) {
+                last = "teto de MOONLUA_VRAM_MB".into();
+                continue;
+            }
+            let sampler = match filter {
+                crate::gfx::Filter::Linear => &self.sampler,
+                crate::gfx::Filter::Nearest => &self.sampler_nearest,
+            };
+            match new_texture(&self.device, &self.tex_layout, sampler, "gfx", w, h, wgpu::TextureFormat::Rgba8Unorm) {
+                Ok(gpu) => {
+                    if let Some(Some(t)) = self.g2d.get_mut(id.0 as usize) {
+                        (t.gpu, t.ready) = (Some(gpu), false);
+                    }
+                    self.ledger.add(bytes);
+                    return Ok(());
+                }
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
     }
 
     /// Texturas do contrato vivas (para testes/diagnóstico).
@@ -1691,23 +2030,94 @@ impl TextureStore for WgpuPainter {
 
     fn update_rgba(&mut self, id: TexId, w: u32, h: u32, rgba: &[u8]) -> bool {
         let Some(Some(t)) = self.g2d.get(id.0 as usize) else { return false };
-        let size = t._tex.size();
-        let same = (size.width, size.height) == (w, h) && rgba.len() == (w as usize) * (h as usize) * 4;
-        if same {
-            self.queue.write_texture(
-                t._tex.as_image_copy(),
-                rgba,
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
-                size,
-            );
+        let same = (t.w, t.h) == (w, h) && rgba.len() == (w as usize) * (h as usize) * 4;
+        if same && let Some((tex, _)) = &t.gpu {
+            write_rows(&self.queue, tex, w, 4, 0, rgba);
         }
         same
+    }
+
+    fn reserve(&mut self, w: u32, h: u32, filter: crate::gfx::Filter) -> Option<Tex> {
+        let max = self.device.limits().max_texture_dimension_2d;
+        (w > 0 && h > 0 && w <= max && h <= max).then(|| self.new_slot(w, h, filter))
+    }
+
+    fn fill(&mut self, id: TexId, row: u32, rgba: &[u8]) -> bool {
+        let Some(Some(t)) = self.g2d.get(id.0 as usize) else { return false };
+        let (w, h, stride) = (t.w, t.h, t.w as usize * 4);
+        if t.gpu.is_none() {
+            if row > 0 {
+                return false;
+            }
+            if let Err(e) = self.allocate(id) {
+                crate::song::warn_once(format!("[wgpu] WARN textura {w}×{h} recusada: {e}; fica transparente ({:.0} MB em uso)", crate::gfx::stream::mb(self.ledger.used)));
+                return false;
+            }
+        }
+        // Em faixas: uma folha de 256 MB de uma vez pediria outros 256 MB só para a cópia.
+        const STRIP: usize = 16 << 20;
+        let rows = (STRIP / stride).max(1);
+        let mut y = row;
+        for part in rgba[..rgba.len().min((h.saturating_sub(row)) as usize * stride)].chunks(rows * stride) {
+            let Some(Some(Tex2d { gpu: Some((tex, _)), .. })) = self.g2d.get(id.0 as usize) else { return false };
+            if let Err(e) = checked(&self.device, || write_rows(&self.queue, tex, w, 4, y, part)) {
+                crate::song::warn_once(format!("[wgpu] WARN cópia para a textura {w}×{h} recusada: {e}; fica transparente"));
+                self.evict(id);
+                return false;
+            }
+            y += (part.len() / stride) as u32;
+            self.staged += part.len();
+            if self.staged >= 2 * STRIP {
+                self.staged = 0;
+                self.queue.submit(None);
+                let _ = self.device.poll(wgpu::PollType::Poll);
+            }
+        }
+        if let Some(Some(t)) = self.g2d.get_mut(id.0 as usize) {
+            t.ready |= y >= h;
+        }
+        true
+    }
+
+    fn load_font(&mut self, slot: u8, path: Option<&Path>) -> bool {
+        let Some(place) = self.mod_fonts.get_mut(slot as usize) else { return false };
+        *place = path.and_then(|p| {
+            let bytes = std::fs::read(p).map_err(|e| eprintln!("[wgpu] WARN fonte {}: {e}", p.display())).ok()?;
+            let (px, h, glyphs) = raster_atlas(&parse_font(bytes, &p.display().to_string())?, EXTRA_BASE_PX);
+            let (tex, bind) = upload_texture(&self.device, &self.queue, &self.tex_layout, &self.sampler, "font-mod", ATLAS_W, h, wgpu::TextureFormat::R8Unorm, 1, &px)
+                .map_err(|e| eprintln!("[wgpu] WARN fonte {}: {e}", p.display()))
+                .ok()?;
+            Some((GlyphTable { glyphs, base_px: EXTRA_BASE_PX }, bind, tex))
+        });
+        place.is_some()
+    }
+
+    fn evict(&mut self, id: TexId) {
+        if let Some(Some(t)) = self.g2d.get_mut(id.0 as usize)
+            && t.gpu.take().is_some()
+        {
+            t.ready = false;
+            self.ledger.sub(t.bytes());
+        }
+    }
+
+    fn flush(&mut self) {
+        self.staged = 0;
+        self.queue.submit(None);
+        if let Err(e) = self.device.poll(wgpu::PollType::wait_indefinitely()) {
+            eprintln!("[wgpu] WARN espera da placa: {e}");
+        }
+    }
+
+    fn ledger(&mut self) -> Option<&mut crate::gfx::stream::Ledger> {
+        Some(&mut self.ledger)
     }
 
     fn release(&mut self, id: TexId) {
         if id == TexId::WHITE {
             return;
         }
+        self.evict(id);
         if let Some(slot) = self.g2d.get_mut(id.0 as usize)
             && slot.take().is_some()
         {
@@ -1726,7 +2136,7 @@ impl TextMetrics for WgpuPainter {
 impl WgpuPainter {
     /// Fontes do contrato: `Ui` = ProggyClean; `Vcr` só se o atlas do Select veio do arquivo.
     fn fonts(&self) -> batch::Fonts<'_> {
-        batch::Fonts { ui: &self.ui_font, vcr: (self.font_origin == FontOrigin::File).then_some(&self.font) }
+        batch::Fonts { ui: &self.ui_font, vcr: (self.font_origin == FontOrigin::File).then_some(&self.font), mods: self.mod_fonts.each_ref().map(|f| f.as_ref().map(|f| &f.0)) }
     }
 }
 
@@ -1740,8 +2150,8 @@ impl Painter2D for WgpuPainter {
         self.logical = (l[0], l[1]);
         self.pending.skipped += list.skipped();
         let vcr = (self.font_origin == FontOrigin::File).then_some(&self.font);
-        let fonts = batch::Fonts { ui: &self.ui_font, vcr };
-        let mut sink = Sink { verts: &mut self.verts, batches: &mut self.batches, pending: &mut self.pending, clear: &mut self.clear };
+        let fonts = batch::Fonts { ui: &self.ui_font, vcr, mods: self.mod_fonts.each_ref().map(|f| f.as_ref().map(|f| &f.0)) };
+        let mut sink = Sink { verts: &mut self.verts, batches: &mut self.batches, pending: &mut self.pending, clear: &mut self.clear, clip: None };
         let st = batch::run(list, fonts, &mut sink);
         self.pending.texts += st.texts;
         self.pending.legacy += st.legacy;
@@ -1789,6 +2199,61 @@ fn make_ibuf(device: &wgpu::Device, queue: &wgpu::Queue, quads: u64) -> wgpu::Bu
     buf
 }
 
+fn tex_bytes(t: &wgpu::Texture) -> u64 {
+    // A 1x1 transparente está no lugar de uma recusada.
+    let bytes = u64::from(t.width()) * u64::from(t.height()) * 4;
+    if bytes > 4 { bytes } else { 0 }
+}
+
+/// Uma textura e o grupo dela, ou o motivo da recusa. A vista e o grupo só nascem de uma textura que a placa aceitou: feitos
+/// sobre uma recusada, cada quadro que os usasse seria outro erro de validação.
+fn new_texture(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    label: &str,
+    w: u32,
+    h: u32,
+    format: wgpu::TextureFormat,
+) -> Result<(wgpu::Texture, wgpu::BindGroup), String> {
+    let tex = checked(device, || {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        })
+    })?;
+    let bind = checked(device, || {
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+            ],
+        })
+    })?;
+    Ok((tex, bind))
+}
+
+/// Linhas inteiras de `tex` a partir de `y`.
+fn write_rows(queue: &wgpu::Queue, tex: &wgpu::Texture, w: u32, bpp: u32, y: u32, data: &[u8]) {
+    let rows = (data.len() / (w as usize * bpp as usize)) as u32;
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d { x: 0, y, z: 0 }, aspect: wgpu::TextureAspect::All },
+        data,
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * bpp), rows_per_image: Some(rows) },
+        wgpu::Extent3d { width: w, height: rows, depth_or_array_layers: 1 },
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn upload_texture(
     device: &wgpu::Device,
@@ -1801,40 +2266,63 @@ fn upload_texture(
     format: wgpu::TextureFormat,
     bpp: u32,
     data: &[u8],
-) -> (wgpu::Texture, wgpu::BindGroup) {
-    let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some(label),
-        size,
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-        texture_binding_view_dimension: None,
-    });
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-        data,
-        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * bpp), rows_per_image: Some(h) },
-        size,
-    );
-    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-    let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some(label),
-        layout,
-        entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
-        ],
-    });
-    (tex, bind)
+) -> Result<(wgpu::Texture, wgpu::BindGroup), String> {
+    let (tex, bind) = new_texture(device, layout, sampler, label, w, h, format)?;
+    let full = w as usize * h as usize * bpp as usize;
+    checked(device, || write_rows(queue, &tex, w, bpp, 0, &data[..data.len().min(full)]))?;
+    Ok((tex, bind))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_same_error_is_not_a_cascade() {
+        let mut l = ErrorLog::default();
+        let lines: Vec<_> = (0..1000).filter_map(|_| l.note("Validation Error: x")).collect();
+        assert_eq!(lines, ["[wgpu] erro: Validation Error: x", "[wgpu] WARN o mesmo erro, 10 vezes", "[wgpu] WARN o mesmo erro, 100 vezes", "[wgpu] WARN o mesmo erro, 1000 vezes"]);
+        assert!(l.note("outro").is_some_and(|m| m.contains("outro")));
+    }
+
+    /// Com a placa que houver (a do Mesa em software serve). Sem nenhuma, não há o que provar.
+    #[test]
+    fn a_refused_texture_never_becomes_a_view_or_a_bind_group() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+            return eprintln!("sem adaptador: teste pulado");
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).expect("dispositivo");
+        let leaked = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let count = leaked.clone();
+        device.on_uncaptured_error(Arc::new(move |_| {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }));
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+            ],
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
+        let make = |w, h| new_texture(&device, &layout, &sampler, "t", w, h, wgpu::TextureFormat::Rgba8Unorm);
+        let huge = device.limits().max_texture_dimension_2d + 1;
+        let why = make(huge, 4).expect_err("maior que o limite");
+        assert!(!why.is_empty() && !why.contains('\n'), "{why}");
+        // A recusa não estraga o que vem depois.
+        let (tex, _) = make(8, 4).expect("cabe");
+        checked(&device, || write_rows(&queue, &tex, 8, 4, 2, &[7; 64])).expect("duas linhas");
+        assert!(checked(&device, || write_rows(&queue, &tex, 8, 4, 3, &[7; 64])).is_err(), "passa do fim");
+        queue.submit(None);
+        device.poll(wgpu::PollType::wait_indefinitely()).expect("espera");
+        assert_eq!(leaked.load(std::sync::atomic::Ordering::Relaxed), 0, "nenhum erro escapou");
+    }
 
     #[test]
     fn rgba_bits_is_memory_order_rgba() {
@@ -1965,5 +2453,13 @@ mod tests {
         let forced = BackendPlan { attempts: vec![B::GL], forced: Some("gl".to_owned()) };
         assert_eq!(describe(&forced, &[]), "forçado por WGPU_BACKEND=gl");
         assert_eq!(backend_label(wgpu::Backend::Vulkan), "Vulkan");
+    }
+
+    #[test]
+    fn the_clip_becomes_a_scissor_inside_the_target() {
+        assert_eq!(scissor_of([10.0, 20.0, 110.0, 70.0], 1.5, [0.0, 0.0], (1920, 1080)), [15, 30, 150, 75]);
+        // Fora da janela: cortado na borda, e nunca negativo.
+        assert_eq!(scissor_of([-50.0, 700.0, 5000.0, 9000.0], 1.0, [0.0, 0.0], (1280, 720)), [0, 700, 1280, 20]);
+        assert_eq!(scissor_of([50.0, 50.0, 10.0, 10.0], 1.0, [0.0, 0.0], (1280, 720))[2..], [0, 0]);
     }
 }

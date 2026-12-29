@@ -1,17 +1,22 @@
-//! Tela Options: lista de preferências no estilo do `OptionsState` do FNF.
+//! Tela Options, em categorias (no estilo da Codename Engine).
 //!
-//! Cima/Baixo escolhe, Esquerda/Direita (ou Enter) muda o valor, Esc volta ao
-//! MainMenu. As mudanças valem na hora; o laço principal salva o
-//! [`Settings`] ao sair da tela.
+//! A primeira tela lista as [`Category`]; Enter abre uma. Dentro dela, Cima/Baixo escolhe, Esquerda/Direita (ou Enter) muda o
+//! valor e Esc volta às categorias; mais um Esc volta ao MainMenu. O mouse escolhe com um clique e abre com outro. As mudanças
+//! valem na hora; o laço principal salva o [`Settings`] ao sair.
+//!
+//! O canto superior esquerdo ([`crate::debug_overlay::AREA`]) é do contador de FPS: o cabeçalho e a lista começam abaixo dele, e a
+//! lista é recortada na faixa dela.
 
+use crate::audio::MenuSfx;
+use crate::debug_overlay::{self, DebugOverlay};
 use crate::gfx::{Blend, RenderList, SpriteParams, Tex, TextMetrics, TextureStore};
 use crate::medals_menu::{MedalArt, MedalsScreen};
 use crate::menu::{c32, menu_backdrop, text_outlined, wrap_index, MenuContext, MenuInput, Transition};
+use crate::modifiers::ModifierSet;
 use crate::mods_menu::fit;
 use crate::newgrounds::{self, Account, AccountView};
 use crate::render::{VIRTUAL_H, VIRTUAL_W};
-use crate::settings::{Settings, OFFSET_RANGE, SPEED_RANGE};
-use crate::audio::MenuSfx;
+use crate::settings::{Language, Settings, OFFSET_RANGE, SPEED_RANGE};
 use macroquad::prelude::*;
 use std::fmt::Write as _;
 
@@ -26,7 +31,20 @@ pub enum OptionItem {
     CameraZoom,
     Volume,
     ShowFps,
+    ShowMemory,
+    ShowBuild,
     Fullscreen,
+    Language,
+    /// Teclas da esquiva e do ataque que alguns mods têm.
+    DodgeKey,
+    AttackKey,
+    /// Regras da partida ([`crate::modifiers`]).
+    Mechanics,
+    SpecialNotes,
+    HealthGain,
+    HealthLoss,
+    NoFail,
+    SuddenDeath,
     /// Entrar e sair da conta do Newgrounds.
     Login,
     /// Abre a lista de medalhas do Newgrounds.
@@ -34,64 +52,118 @@ pub enum OptionItem {
     Reset,
 }
 
-impl OptionItem {
-    pub const ALL: [OptionItem; 13] = [
-        Self::Downscroll,
-        Self::Middlescroll,
-        Self::GhostTapping,
-        Self::Offset,
-        Self::ScrollSpeed,
-        Self::FlashingLights,
-        Self::CameraZoom,
-        Self::Volume,
-        Self::ShowFps,
-        Self::Fullscreen,
-        Self::Login,
-        Self::Medals,
-        Self::Reset,
-    ];
+/// Uma entrada da primeira tela.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Category {
+    Controls,
+    Game,
+    Look,
+    Language,
+    Other,
+    Debug,
+}
 
-    pub fn label(self) -> &'static str {
+impl Category {
+    pub const ALL: [Self; 6] = [Self::Controls, Self::Game, Self::Look, Self::Language, Self::Other, Self::Debug];
+
+    pub fn items(self) -> &'static [OptionItem] {
+        use OptionItem as O;
         match self {
-            Self::Downscroll => "DOWNSCROLL",
-            Self::Middlescroll => "MIDDLESCROLL",
-            Self::GhostTapping => "GHOST TAPPING",
-            Self::Offset => "OFFSET",
-            Self::ScrollSpeed => "SCROLL SPEED",
-            Self::FlashingLights => "FLASHING LIGHTS",
-            Self::CameraZoom => "CAMERA ZOOM",
-            Self::Volume => "VOLUME",
-            Self::ShowFps => "FPS COUNTER",
-            Self::Fullscreen => "FULLSCREEN",
-            Self::Login => "LOGIN IN NG",
-            Self::Medals => "MEDALHAS",
-            Self::Reset => "RESTAURAR PADRAO",
+            Self::Controls => &[O::DodgeKey, O::AttackKey, O::GhostTapping],
+            Self::Game => {
+                &[O::Downscroll, O::Middlescroll, O::ScrollSpeed, O::Offset, O::Mechanics, O::SpecialNotes, O::HealthGain, O::HealthLoss, O::NoFail, O::SuddenDeath]
+            }
+            Self::Look => &[O::FlashingLights, O::CameraZoom, O::Fullscreen],
+            Self::Language => &[O::Language],
+            Self::Other => &[O::Volume, O::Login, O::Medals, O::Reset],
+            Self::Debug => &[O::ShowFps, O::ShowMemory, O::ShowBuild],
         }
     }
 
-    pub fn description(self) -> &'static str {
-        match self {
-            Self::Downscroll => "Receptoras embaixo, notas subindo.",
-            Self::Middlescroll => "Suas setas no centro; as do oponente ficam escondidas.",
-            Self::GhostTapping => "Apertar sem nota nao conta como miss.",
-            Self::Offset => "Atraso das notas em ms (positivo = notas chegam depois). Esq/Dir: 5 ms.",
-            Self::ScrollSpeed => "Velocidade fixa das notas. CHART usa a velocidade da musica.",
-            Self::FlashingLights => "Flash vermelho no miss e piscadas dos menus.",
-            Self::CameraZoom => "Zoom da camera e da HUD a cada compasso.",
-            Self::Volume => "Volume geral da musica e dos efeitos.",
-            Self::ShowFps => "Mostra o FPS no canto da tela.",
-            Self::Fullscreen => "Tela cheia. F11 alterna em qualquer tela do jogo.",
-            Self::Login => "Newgrounds desligado no newgrounds.json | Enter: ligar ate fechar o jogo e entrar",
-            Self::Medals => "Enter: medalhas do Newgrounds.",
-            Self::Reset => "Enter: volta todas as opcoes ao padrao.",
-        }
+    pub fn label(self, lang: Language) -> &'static str {
+        lang.pick(match self {
+            Self::Controls => ["CONTROLOS", "CONTROLS"],
+            Self::Game => ["JOGO", "GAMEPLAY"],
+            Self::Look => ["APARÊNCIA", "APPEARANCE"],
+            Self::Language => ["IDIOMA", "LANGUAGE"],
+            Self::Other => ["OUTRAS", "MISCELLANEOUS"],
+            Self::Debug => ["OPÇÕES DE DEPURAÇÃO", "DEBUG OPTIONS"],
+        })
+    }
+
+    pub fn description(self, lang: Language) -> &'static str {
+        lang.pick(match self {
+            Self::Controls => ["Teclas de esquiva e ataque, e o que acontece ao apertar sem nota.", "Dodge and attack keys, and what happens on a stray press."],
+            Self::Game => ["Setas, velocidade, atraso do áudio e regras da partida.", "Strumline, scroll speed, audio offset and match rules."],
+            Self::Look => ["Luzes piscantes, zoom da câmera e tela cheia.", "Flashing lights, camera zoom and fullscreen."],
+            Self::Language => ["O idioma das telas.", "The language of the screens."],
+            Self::Other => ["Volume, conta do Newgrounds, medalhas e restaurar o padrão.", "Volume, Newgrounds account, medals and reset."],
+            Self::Debug => ["FPS, memória e versão, no canto da tela.", "FPS, memory and build, in the corner of the screen."],
+        })
+    }
+}
+
+impl OptionItem {
+    pub fn label(self, lang: Language) -> &'static str {
+        lang.pick(match self {
+            Self::Downscroll => ["DOWNSCROLL"; 2],
+            Self::Middlescroll => ["MIDDLESCROLL"; 2],
+            Self::GhostTapping => ["GHOST TAPPING"; 2],
+            Self::Offset => ["ATRASO DAS NOTAS", "NOTE OFFSET"],
+            Self::ScrollSpeed => ["VELOCIDADE", "SCROLL SPEED"],
+            Self::FlashingLights => ["LUZES PISCANTES", "FLASHING LIGHTS"],
+            Self::CameraZoom => ["ZOOM DA CÂMERA", "CAMERA ZOOM"],
+            Self::Volume => ["VOLUME"; 2],
+            Self::ShowFps => ["CONTADOR DE FPS", "FPS COUNTER"],
+            Self::ShowMemory => ["MEMÓRIA", "MEMORY"],
+            Self::ShowBuild => ["VERSÃO", "BUILD"],
+            Self::Fullscreen => ["TELA CHEIA", "FULLSCREEN"],
+            Self::Language => ["IDIOMA", "LANGUAGE"],
+            Self::DodgeKey => ["TECLA ESQUIVA", "DODGE KEY"],
+            Self::AttackKey => ["TECLA ATAQUE", "ATTACK KEY"],
+            Self::Mechanics => ["MECÂNICAS", "MECHANICS"],
+            Self::SpecialNotes => ["NOTAS ESPECIAIS", "SPECIAL NOTES"],
+            Self::HealthGain => ["GANHO DE VIDA", "HEALTH GAIN"],
+            Self::HealthLoss => ["PERDA DE VIDA", "HEALTH LOSS"],
+            Self::NoFail => ["SEM DERROTA", "NO FAIL"],
+            Self::SuddenDeath => ["MORTE SÚBITA", "SUDDEN DEATH"],
+            Self::Login => ["LOGIN IN NG"; 2],
+            Self::Medals => ["MEDALHAS", "MEDALS"],
+            Self::Reset => ["RESTAURAR PADRÃO", "RESET TO DEFAULT"],
+        })
+    }
+
+    pub fn description(self, lang: Language) -> &'static str {
+        lang.pick(match self {
+            Self::Downscroll => ["Receptoras embaixo, notas descendo.", "Receptors at the bottom, notes falling."],
+            Self::Middlescroll => ["Suas setas no centro; as do oponente ficam escondidas.", "Your arrows in the middle; the opponent's are hidden."],
+            Self::GhostTapping => ["Apertar sem nota não conta como erro.", "Pressing with no note around is not a miss."],
+            Self::Offset => ["Compensa a latência do áudio. Positivo = notas chegam depois. Esq/Dir: 5 ms.", "Makes up for audio latency. Positive = notes come later. Left/Right: 5 ms."],
+            Self::ScrollSpeed => ["Velocidade fixa das notas. CHART usa a da música.", "Fixed note speed. CHART uses the song's own."],
+            Self::FlashingLights => ["Clarões, piscadas e efeitos de cor. Desligue se for sensível à luz.", "Flashes and color effects. Turn off if you are photosensitive."],
+            Self::CameraZoom => ["Zoom da câmera e da HUD a cada compasso.", "Camera and HUD bump on every bar."],
+            Self::Volume => ["Volume geral da música e dos efeitos.", "Overall volume of music and sounds."],
+            Self::ShowFps => ["Quadros por segundo, no canto superior esquerdo.", "Frames per second, in the top left corner."],
+            Self::ShowMemory => ["Memória que o jogo está usando. Só no Linux.", "Memory the game is using. Linux only."],
+            Self::ShowBuild => ["Versão da engine.", "Engine version."],
+            Self::Fullscreen => ["F11 alterna em qualquer tela do jogo.", "F11 toggles it on any screen."],
+            Self::Language => ["Português ou inglês, em todas as telas. O modo online continua em português.", "Portuguese or English, on every screen. Online mode is still in Portuguese."],
+            Self::DodgeKey => ["Tecla para esquivar nas músicas de mods que têm esquiva.", "Key to dodge in mod songs that have dodging."],
+            Self::AttackKey => ["Tecla para atacar nas músicas de mods que têm ataque.", "Key to attack in mod songs that have attacks."],
+            Self::Mechanics => ["Esquivas, ataques e inimigos dos mods. Desligadas não vale recorde.", "Dodges, attacks and enemies from mods. Off does not save scores."],
+            Self::SpecialNotes => ["Notas de armadilha (tinta, osso azul...). OFF não vale recorde.", "Trap notes (ink, blue bone...). OFF does not save scores."],
+            Self::HealthGain => ["Quanto cada acerto cura. Acima de 1x não vale recorde.", "How much each hit heals. Above 1x does not save scores."],
+            Self::HealthLoss => ["Quanto cada erro ou golpe tira. Abaixo de 1x não vale recorde.", "How much each miss or blow takes. Below 1x does not save scores."],
+            Self::NoFail => ["A vida nunca zera. Não vale recorde.", "Health never reaches zero. Does not save scores."],
+            Self::SuddenDeath => ["O primeiro erro mata.", "The first miss kills."],
+            Self::Login => ["Newgrounds desligado no newgrounds.json | Enter: ligar até fechar o jogo e entrar", "Newgrounds is off in newgrounds.json | Enter: turn on until the game closes and sign in"],
+            Self::Medals => ["Enter: medalhas do Newgrounds.", "Enter: Newgrounds medals."],
+            Self::Reset => ["Enter: volta todas as opções ao padrão, menos o idioma.", "Enter: every option back to default, except the language."],
+        })
     }
 
     fn is_toggle(self) -> bool {
-        matches!(
-            self,
-            Self::Downscroll | Self::Middlescroll | Self::GhostTapping | Self::FlashingLights | Self::CameraZoom | Self::ShowFps | Self::Fullscreen
-        )
+        self.toggle_mut(&mut Settings::default()).is_some()
     }
 
     fn toggle_mut(self, s: &mut Settings) -> Option<&mut bool> {
@@ -102,7 +174,12 @@ impl OptionItem {
             Self::FlashingLights => &mut s.flashing_lights,
             Self::CameraZoom => &mut s.camera_zoom,
             Self::ShowFps => &mut s.show_fps,
+            Self::ShowMemory => &mut s.show_memory,
+            Self::ShowBuild => &mut s.show_build,
             Self::Fullscreen => &mut s.fullscreen,
+            Self::SpecialNotes => &mut s.modifiers.special_notes,
+            Self::NoFail => &mut s.modifiers.no_fail,
+            Self::SuddenDeath => &mut s.modifiers.sudden_death,
             _ => return None,
         })
     }
@@ -112,6 +189,12 @@ impl OptionItem {
         let before = s.clone();
         if let Some(b) = self.toggle_mut(s) {
             *b = !*b;
+            // Uma desliga a outra: vale a que acabou de ser ligada.
+            match self {
+                Self::NoFail if s.modifiers.no_fail => s.modifiers.sudden_death = false,
+                Self::SuddenDeath if s.modifiers.sudden_death => s.modifiers.no_fail = false,
+                _ => {}
+            }
             return true;
         }
         match self {
@@ -122,9 +205,15 @@ impl OptionItem {
                 let next = ((v + delta as f32 * 0.1) * 10.0).round() / 10.0;
                 s.scroll_speed = if next < SPEED_RANGE.0 { 0.0 } else { next.min(SPEED_RANGE.1) };
             }
+            Self::DodgeKey => s.dodge_key = s.dodge_key.next(delta, s.attack_key),
+            Self::AttackKey => s.attack_key = s.attack_key.next(delta, s.dodge_key),
+            Self::Mechanics => s.modifiers.mechanics = s.modifiers.mechanics.shift(delta),
+            Self::HealthGain => s.modifiers.health_gain = ModifierSet::step(s.modifiers.health_gain, delta),
+            Self::HealthLoss => s.modifiers.health_loss = ModifierSet::step(s.modifiers.health_loss, delta),
+            Self::Language => s.language = s.language.next(delta),
             Self::Volume => s.volume = (s.volume as i32 + delta * 10).clamp(0, 100) as u8,
             // O servidor e a identidade do Online não são preferências desta tela.
-            Self::Reset => *s = Settings { online: std::mem::take(&mut s.online), ..Settings::default() },
+            Self::Reset => *s = Settings { online: std::mem::take(&mut s.online), language: s.language, ..Settings::default() },
             _ => {}
         }
         *s != before
@@ -137,6 +226,12 @@ impl OptionItem {
             Self::Offset => write!(out, "{} ms", s.offset_ms),
             Self::ScrollSpeed if s.scroll_speed <= 0.0 => write!(out, "CHART"),
             Self::ScrollSpeed => write!(out, "{:.1}x", s.scroll_speed),
+            Self::DodgeKey => write!(out, "{}", crate::i18n::t(s.dodge_key.label())),
+            Self::AttackKey => write!(out, "{}", crate::i18n::t(s.attack_key.label())),
+            Self::Mechanics => write!(out, "{}", s.modifiers.mechanics.label()),
+            Self::HealthGain => write!(out, "{}x", s.modifiers.health_gain),
+            Self::HealthLoss => write!(out, "{}x", s.modifiers.health_loss),
+            Self::Language => write!(out, "{}", s.language.name()),
             Self::Volume => write!(out, "{}%", s.volume),
             Self::Reset | Self::Medals | Self::Login => Ok(()),
             item => {
@@ -219,15 +314,24 @@ impl NgLine {
     }
 }
 
+/// Faixa da lista: abaixo do cabeçalho, acima da ajuda.
+const LIST: [f32; 4] = [0.0, 196.0, VIRTUAL_W, VIRTUAL_H - 196.0 - 56.0];
+const HEADER_Y: f32 = debug_overlay::AREA[1] + debug_overlay::AREA[3] + 12.0;
+
 pub struct OptionsState {
+    /// Categoria escolhida na primeira tela.
     pub selected: usize,
+    /// Dentro de uma categoria: a linha escolhida.
+    open: Option<usize>,
     bg: Option<Tex>,
-    lerp_selected: f32,
-    /// Valores já formatados (refeitos só quando algo muda).
+    /// Quanto a lista está rolada, em pixels.
+    scroll: f32,
+    /// Valores da categoria aberta já formatados (refeitos só quando algo muda).
     values: Vec<String>,
     /// Mesmos valores com setas (`"< 35 ms >"`), usados na linha ativa.
     values_arrows: Vec<String>,
     dirty: bool,
+    language: Language,
     /// Tela cheia mostrada na lista: o F11 muda a opção por fora desta tela.
     fullscreen: bool,
     /// Algo mudou desde que a tela abriu (o laço principal salva).
@@ -235,6 +339,7 @@ pub struct OptionsState {
     medals: Option<MedalsScreen>,
     medal_art: MedalArt,
     ng: NgLine,
+    overlay: DebugOverlay,
 }
 
 impl Default for OptionsState {
@@ -247,16 +352,19 @@ impl OptionsState {
     pub fn new() -> Self {
         Self {
             selected: 0,
+            open: None,
             bg: None,
-            lerp_selected: 0.0,
-            values: vec![String::new(); OptionItem::ALL.len()],
-            values_arrows: vec![String::new(); OptionItem::ALL.len()],
+            scroll: 0.0,
+            values: Vec::new(),
+            values_arrows: Vec::new(),
             dirty: true,
+            language: Language::default(),
             fullscreen: false,
             changed: false,
             medals: None,
             medal_art: MedalArt::default(),
             ng: NgLine::default(),
+            overlay: DebugOverlay::default(),
         }
     }
 
@@ -273,20 +381,57 @@ impl OptionsState {
         s
     }
 
-    pub fn current(&self) -> OptionItem {
-        OptionItem::ALL[self.selected]
+    pub fn category(&self) -> Category {
+        Category::ALL[self.selected.min(Category::ALL.len() - 1)]
+    }
+
+    /// A opção escolhida. `None` = na lista de categorias.
+    pub fn current(&self) -> Option<OptionItem> {
+        self.category().items().get(self.open?).copied()
     }
 
     pub fn on_enter(&mut self, ctx: &mut MenuContext) {
         self.changed = false;
         self.dirty = true;
         self.medals = None;
+        self.open = None;
+        self.scroll = 0.0;
         self.ng.set_confirm(false);
         ctx.audio.start_music();
     }
 
+    /// `(linhas, linha escolhida, altura de cada uma)`.
+    fn rows(&self) -> (usize, usize, f32) {
+        match self.open {
+            None => (Category::ALL.len(), self.selected, 77.0),
+            Some(i) => (self.category().items().len(), i, 72.0),
+        }
+    }
+
+    /// Rolagem que deixa a linha escolhida perto do meio, sem passar das pontas: a última nunca fica cortada.
+    fn scroll_goal(&self) -> f32 {
+        let (n, i, row) = self.rows();
+        let hidden = (n as f32 * row - LIST[3]).max(0.0);
+        (i as f32 * row - (LIST[3] - row) / 2.0).clamp(0.0, hidden)
+    }
+
+    /// Linha embaixo do ponteiro.
+    fn row_at(&self, y: f32) -> Option<usize> {
+        let (n, _, row) = self.rows();
+        let inside = (LIST[1]..LIST[1] + LIST[3]).contains(&y);
+        inside.then(|| ((y - LIST[1] + self.scroll) / row) as usize).filter(|i| *i < n)
+    }
+
+    fn choose(&mut self, i: usize) {
+        match &mut self.open {
+            Some(row) => *row = i,
+            None => self.selected = i,
+        }
+        self.ng.set_confirm(false);
+    }
+
     pub fn update(&mut self, input: &MenuInput, dt: f32, ctx: &mut MenuContext, settings: &mut Settings) -> Transition {
-        self.lerp_selected += (self.selected as f32 - self.lerp_selected) * (dt * 9.6).min(1.0);
+        self.overlay.update(dt, settings);
         self.ng.poll();
         if let Some(s) = &mut self.medals {
             if !s.update(input, dt, ctx) {
@@ -294,54 +439,86 @@ impl OptionsState {
             }
             return Transition::Stay;
         }
-        if input.back {
-            ctx.audio.play(MenuSfx::Cancel);
-            return Transition::MainMenu;
-        }
-        let v = input.vertical();
-        if v != 0 {
-            self.selected = wrap_index(self.selected, v, OptionItem::ALL.len());
-            self.ng.set_confirm(false);
-            ctx.audio.play(MenuSfx::Scroll);
-        }
-        let item = self.current();
-        if item == OptionItem::Medals && input.accept {
-            self.medals = Some(MedalsScreen::open());
-            ctx.audio.play(MenuSfx::Confirm);
-            return Transition::Stay;
-        }
-        let h = input.horizontal();
-        if item == OptionItem::Login && (input.accept || h != 0) {
-            if let Some(sfx) = self.ng.press(input.accept) {
-                ctx.audio.play(sfx);
-            }
-            return Transition::Stay;
-        }
-        let delta = if h != 0 && item != OptionItem::Reset {
-            h
-        } else if input.accept && (item.is_toggle() || item == OptionItem::Reset) {
-            1
-        } else {
-            0
-        };
-        if delta != 0 && item.adjust(settings, delta) {
-            self.changed = true;
-            self.dirty = true;
-            ctx.audio.play(if item == OptionItem::Reset { MenuSfx::Confirm } else { MenuSfx::Scroll });
-        }
-        if self.fullscreen != settings.fullscreen {
-            self.fullscreen = settings.fullscreen;
+        let t = self.navigate(input, ctx, settings);
+        self.scroll += (self.scroll_goal() - self.scroll) * (dt * 12.0).min(1.0);
+        if self.fullscreen != settings.fullscreen || self.language != settings.language {
+            (self.fullscreen, self.language) = (settings.fullscreen, settings.language);
+            self.language.apply();
             self.dirty = true;
         }
-        if self.dirty {
-            for ((out, arrows), item) in self.values.iter_mut().zip(&mut self.values_arrows).zip(OptionItem::ALL) {
+        if std::mem::take(&mut self.dirty) {
+            let items = if self.open.is_some() { self.category().items() } else { &[] };
+            self.values.resize_with(items.len(), String::new);
+            self.values_arrows.resize_with(items.len(), String::new);
+            for ((out, arrows), item) in self.values.iter_mut().zip(&mut self.values_arrows).zip(items) {
                 item.write_value(settings, out);
                 arrows.clear();
                 if !out.is_empty() {
                     let _ = write!(arrows, "< {out} >");
                 }
             }
-            self.dirty = false;
+        }
+        t
+    }
+
+    fn navigate(&mut self, input: &MenuInput, ctx: &mut MenuContext, settings: &mut Settings) -> Transition {
+        if input.back {
+            ctx.audio.play(MenuSfx::Cancel);
+            if self.open.take().is_none() {
+                return Transition::MainMenu;
+            }
+            self.ng.set_confirm(false);
+            self.dirty = true;
+            self.scroll = self.scroll_goal();
+            return Transition::Stay;
+        }
+        let (n, now, _) = self.rows();
+        let mut accept = input.accept;
+        if input.pointer.click
+            && let Some(i) = self.row_at(f32::from(input.pointer.y))
+        {
+            // O primeiro clique escolhe; o segundo é um Enter.
+            if i == now {
+                accept = true;
+            } else {
+                self.choose(i);
+                ctx.audio.play(MenuSfx::Scroll);
+                return Transition::Stay;
+            }
+        }
+        let v = input.vertical() + i32::from(input.pointer.wheel);
+        if v != 0 {
+            self.choose(wrap_index(now, v.signum(), n));
+            ctx.audio.play(MenuSfx::Scroll);
+        }
+        let Some(item) = self.current() else {
+            if accept {
+                self.open = Some(0);
+                self.scroll = 0.0;
+                self.dirty = true;
+                ctx.audio.play(MenuSfx::Confirm);
+            }
+            return Transition::Stay;
+        };
+        if item == OptionItem::Medals && accept {
+            self.medals = Some(MedalsScreen::open());
+            ctx.audio.play(MenuSfx::Confirm);
+            return Transition::Stay;
+        }
+        let h = input.horizontal();
+        if item == OptionItem::Login {
+            if (accept || h != 0)
+                && let Some(sfx) = self.ng.press(accept)
+            {
+                ctx.audio.play(sfx);
+            }
+            return Transition::Stay;
+        }
+        let delta = if h != 0 && item != OptionItem::Reset { h } else { i32::from(accept) };
+        if delta != 0 && item.adjust(settings, delta) {
+            self.changed = true;
+            self.dirty = true;
+            ctx.audio.play(if item == OptionItem::Reset { MenuSfx::Confirm } else { MenuSfx::Scroll });
         }
         Transition::Stay
     }
@@ -362,7 +539,7 @@ impl OptionsState {
 
     /// Monta o frame no contrato.
     pub fn render(&self, ctx: &MenuContext, out: &mut RenderList, m: &dyn TextMetrics) {
-        let tint = Color::from_rgba(234, 113, 253, 255);
+        let tint = Color::from_rgba(118, 92, 214, 255);
         match self.bg {
             Some(bg) => {
                 let s = (VIRTUAL_W / bg.w).max(VIRTUAL_H / bg.h) * 1.1;
@@ -372,57 +549,100 @@ impl OptionsState {
             }
             None => menu_backdrop(out, tint, ctx.time, 0.0),
         }
-
         if let Some(s) = &self.medals {
-            s.render(ctx, &self.medal_art, out, m);
-            return;
+            return s.render(ctx, &self.medal_art, out, m);
         }
+        // O desenho do fundo fica só como textura: o texto é que tem contraste.
+        out.rect(0.0, 0.0, VIRTUAL_W, VIRTUAL_H, 0x120A_2E88);
 
-        ctx.alphabet.draw(out, m, "OPTIONS", 60.0, 26.0, 60.0, WHITE, 0.0);
+        let lang = self.language;
+        let faded = Color::new(1.0, 1.0, 1.0, 0.6);
+        let title = lang.pick(["OPÇÕES >", "OPTIONS >"]);
+        ctx.alphabet.draw(out, m, title, 60.0, HEADER_Y, 50.0, WHITE, 0.0);
+        if self.open.is_some() {
+            let x = 60.0 + ctx.alphabet.width(m, title, 50.0) + 22.0;
+            let name = self.category().label(lang);
+            let room = VIRTUAL_W - 60.0 - x;
+            let h = (50.0 * room / ctx.alphabet.width(m, name, 50.0).max(1.0)).min(50.0);
+            ctx.alphabet.draw(out, m, name, x, HEADER_Y + 50.0 - h, h, WHITE, 0.0);
+        }
+        let info = match self.current() {
+            Some(OptionItem::Login) if self.ng.on => &self.ng.info,
+            Some(item) => item.description(lang),
+            None => self.category().description(lang),
+        };
+        text_outlined(out, info, 62.0, HEADER_Y + 82.0, fit(m, info, 28.0, VIRTUAL_W - 124.0), Color::new(0.86, 0.84, 1.0, 1.0), 0.0);
 
-        const ROW: f32 = 74.0;
-        let center = VIRTUAL_H * 0.5 - 30.0;
-        for (i, item) in OptionItem::ALL.iter().enumerate() {
-            let rel = i as f32 - self.lerp_selected;
-            let y = center + rel * ROW;
-            if !(100.0..VIRTUAL_H - 110.0).contains(&y) {
+        out.clip(Some(LIST));
+        let (n, now, row) = self.rows();
+        for i in 0..n {
+            let y = LIST[1] + i as f32 * row - self.scroll;
+            if y + row < LIST[1] || y > LIST[1] + LIST[3] {
                 continue;
             }
-            let active = i == self.selected;
-            let alpha = if active { 1.0 } else { 0.55 };
-            let color = Color::new(1.0, 1.0, 1.0, alpha);
-            let h = if active { 54.0 } else { 46.0 };
-            let x = 110.0 + if active { 20.0 } else { 0.0 };
+            let active = i == now;
             if active {
-                out.rect(60.0, y - 8.0, VIRTUAL_W - 120.0, h + 16.0, c32(Color::new(0.0, 0.0, 0.0, 0.35)));
+                out.rect(40.0, y + 3.0, VIRTUAL_W - 80.0, row - 6.0, 0xFFFF_FF24);
+                out.rect(40.0, y + 3.0, 7.0, row - 6.0, 0xFFFF_FFFF);
             }
-            let label = if *item == OptionItem::Login { self.ng.label() } else { item.label() };
-            ctx.alphabet.draw(out, m, label, x, y, h, color, 0.0);
-            if *item == OptionItem::Login && !self.ng.value.is_empty() {
-                let value = &self.ng.value;
-                let vcolor = match self.ng.view.account {
-                    Account::Online(_) => Color::new(0.55, 1.0, 0.55, alpha),
-                    _ => Color::new(1.0, 0.9, 0.45, alpha),
-                };
-                text_outlined(out, value, VIRTUAL_W - 110.0, y + h * 0.78, fit(m, value, 44.0, 560.0), vcolor, 1.0);
+            let color = if active { WHITE } else { faded };
+            let (h, x) = (if active { 48.0 } else { 44.0 }, if active { 92.0 } else { 72.0 });
+            let top = y + (row - h) / 2.0;
+            match self.open {
+                None => {
+                    let c = Category::ALL[i];
+                    let w = ctx.alphabet.width(m, c.label(lang), h);
+                    ctx.alphabet.draw(out, m, c.label(lang), x, top, h, color, 0.0);
+                    if c != Category::Controls {
+                        ctx.alphabet.draw(out, m, ">", x + w + h * 0.35, top, h, color, 0.0);
+                    }
+                }
+                Some(_) => self.render_option(ctx, out, m, i, active, [x, top, h], color),
             }
-            let value = &self.values[i];
-            if !value.is_empty() {
-                let shown = if active && !item.is_toggle() { &self.values_arrows[i] } else { value };
-                let vcolor = match value.as_str() {
-                    "ON" => Color::new(0.55, 1.0, 0.55, alpha),
-                    "OFF" => Color::new(1.0, 0.55, 0.55, alpha),
-                    _ => color,
-                };
-                text_outlined(out, shown, VIRTUAL_W - 110.0, y + h * 0.78, 44.0, vcolor, 1.0);
+        }
+        out.clip(None);
+        // Há mais para cima ou para baixo.
+        let hidden = (n as f32 * row - LIST[3]).max(0.0);
+        for (on, y, dir) in [(self.scroll > 4.0, LIST[1] + 8.0, -1.0), (self.scroll < hidden - 4.0, LIST[1] + LIST[3] - 8.0, 1.0)] {
+            if on {
+                out.tri([VIRTUAL_W - 32.0, y], [VIRTUAL_W - 12.0, y], [VIRTUAL_W - 22.0, y + 12.0 * dir], 0xFFFF_FFC0);
             }
         }
 
-        out.rect(0.0, VIRTUAL_H - 92.0, VIRTUAL_W, 92.0, c32(Color::new(0.0, 0.0, 0.0, 0.6)));
-        let info = if self.ng.on && self.current() == OptionItem::Login { &self.ng.info } else { self.current().description() };
-        text_outlined(out, info, VIRTUAL_W / 2.0, VIRTUAL_H - 52.0, fit(m, info, 28.0, VIRTUAL_W - 60.0), WHITE, 0.5);
-        text_outlined(out, "Cima/Baixo: escolher | Esq/Dir/Enter: mudar | Esc: salvar e voltar",
-            VIRTUAL_W / 2.0, VIRTUAL_H - 14.0, 22.0, LIGHTGRAY, 0.5);
+        out.rect(0.0, VIRTUAL_H - 46.0, VIRTUAL_W, 46.0, 0x0000_0099);
+        let help = lang.pick(match self.open {
+            None => ["Cima/Baixo: escolher | Enter: abrir | Esc: salvar e voltar", "Up/Down: choose | Enter: open | Esc: save and go back"],
+            Some(_) => ["Cima/Baixo: escolher | Esq/Dir/Enter: mudar | Esc: categorias", "Up/Down: choose | Left/Right/Enter: change | Esc: categories"],
+        });
+        text_outlined(out, help, VIRTUAL_W / 2.0, VIRTUAL_H - 15.0, 22.0, LIGHTGRAY, 0.5);
+        self.overlay.render(out);
+    }
+
+    /// Nome à esquerda e valor à direita, sem um passar por cima do outro.
+    #[allow(clippy::too_many_arguments)]
+    fn render_option(&self, ctx: &MenuContext, out: &mut RenderList, m: &dyn TextMetrics, i: usize, active: bool, [x, y, h]: [f32; 3], color: Color) {
+        let item = self.category().items()[i];
+        let login = item == OptionItem::Login;
+        let label = if login { self.ng.label() } else { item.label(self.language) };
+        let right = VIRTUAL_W - 72.0;
+        let value = if login { Some(&self.ng.value) } else { self.values.get(i) }.filter(|v| !v.is_empty());
+        let w = ctx.alphabet.width(m, label, h);
+        // O nome encolhe se o valor precisar do espaço.
+        let room = right - x - if value.is_some() { 300.0 } else { 0.0 };
+        let size = if w > room { h * room / w } else { h };
+        ctx.alphabet.draw(out, m, label, x, y + (h - size) / 2.0, size, color, 0.0);
+        let Some(value) = value else { return };
+        let shown = if active && !login && !item.is_toggle() { self.values_arrows.get(i).unwrap_or(value) } else { value };
+        let paint = |r, g, b| Color::new(r, g, b, color.a);
+        let color = match value.as_str() {
+            "ON" => paint(0.55, 1.0, 0.55),
+            "OFF" => paint(1.0, 0.55, 0.55),
+            _ if login && matches!(self.ng.view.account, Account::Online(_)) => paint(0.55, 1.0, 0.55),
+            _ if login => paint(1.0, 0.9, 0.45),
+            _ => color,
+        };
+        let free = right - x - w.min(room) - 24.0;
+        text_outlined(out, shown, right, y + h * 0.8, fit(m, shown, 42.0, free), color, 1.0);
     }
 }
 
@@ -430,11 +650,51 @@ impl OptionsState {
 mod tests {
     use super::*;
     use crate::audio::MenuAudio;
+    use crate::gfx::{FontId, RenderCmd, LOGICAL_HD};
+
+    struct Mono;
+    impl TextMetrics for Mono {
+        fn measure(&self, _: FontId, size: f32, s: &str) -> f32 {
+            s.chars().count() as f32 * size * 0.5
+        }
+    }
 
     fn press(f: impl FnOnce(&mut MenuInput)) -> MenuInput {
         let mut i = MenuInput::default();
         f(&mut i);
         i
+    }
+
+    struct Screen(OptionsState, MenuContext, Settings);
+    impl Screen {
+        fn new() -> Self {
+            let mut ctx = MenuContext::new(MenuAudio::silent());
+            let mut st = OptionsState::new();
+            st.on_enter(&mut ctx);
+            Self(st, ctx, Settings::default())
+        }
+        fn send(&mut self, f: impl FnOnce(&mut MenuInput)) -> Transition {
+            self.0.update(&press(f), 0.016, &mut self.1, &mut self.2)
+        }
+        /// Abre `c` e vai até `item`.
+        fn go(&mut self, item: OptionItem) {
+            self.0.open = None;
+            self.0.selected = Category::ALL.iter().position(|c| c.items().contains(&item)).expect("categoria");
+            self.send(|i| i.accept = true);
+            while self.0.current() != Some(item) {
+                self.send(|i| i.down = true);
+            }
+        }
+        fn value(&self) -> &str {
+            &self.0.values[self.0.open.expect("aberta")]
+        }
+        fn texts(&self) -> (RenderList, Vec<(String, f32, f32)>) {
+            let mut out = RenderList::default();
+            out.begin(LOGICAL_HD);
+            self.0.render(&self.1, &mut out, &Mono);
+            let t = out.cmds().iter().filter_map(|c| if let RenderCmd::Text { start, len, x, y, .. } = c { Some((out.text_of(*start, *len).to_owned(), *x, *y)) } else { None }).collect();
+            (out, t)
+        }
     }
 
     #[test]
@@ -463,40 +723,117 @@ mod tests {
         assert_eq!(out, "CHART");
         OptionItem::Downscroll.write_value(&s, &mut out);
         assert_eq!(out, "ON");
+        assert!(OptionItem::DodgeKey.adjust(&mut s, 1) && OptionItem::AttackKey.adjust(&mut s, -1));
+        assert_ne!(s.dodge_key, s.attack_key);
+        OptionItem::DodgeKey.write_value(&s, &mut out);
+        assert_eq!(out, s.dodge_key.label());
         assert!(OptionItem::Reset.adjust(&mut s, 1));
         assert_eq!(s, Settings::default());
     }
 
     #[test]
-    fn options_screen_navigation() {
-        let mut ctx = MenuContext::new(MenuAudio::silent());
-        let mut st = OptionsState::new();
-        let mut s = Settings::default();
-        st.on_enter(&mut ctx);
-        // Enter alterna o toggle selecionado.
-        st.update(&press(|i| i.accept = true), 0.016, &mut ctx, &mut s);
-        assert!(s.downscroll && st.changed);
-        assert_eq!(st.values[0], "ON");
+    fn every_option_is_in_exactly_one_category() {
+        let all: Vec<_> = Category::ALL.iter().flat_map(|c| c.items()).collect();
+        for (i, o) in all.iter().enumerate() {
+            assert!(!all[..i].contains(o), "{o:?} repetida");
+        }
+        assert_eq!(all.len(), 24);
+        assert!(Category::ALL.iter().all(|c| !c.items().is_empty()));
+        for lang in Language::ALL {
+            assert!(all.iter().all(|o| !o.label(lang).is_empty() && !o.description(lang).is_empty()));
+        }
+    }
+
+    #[test]
+    fn categories_open_and_close_and_the_choice_is_remembered() {
+        let mut s = Screen::new();
+        assert_eq!((s.0.category(), s.0.current()), (Category::Controls, None));
+        s.send(|i| i.down = true);
+        s.send(|i| i.accept = true);
+        assert_eq!((s.0.category(), s.0.current()), (Category::Game, Some(OptionItem::Downscroll)));
+        // Enter alterna, Esq/Dir também.
+        s.send(|i| i.accept = true);
+        assert!(s.2.downscroll && s.0.changed && s.value() == "ON");
+        s.send(|i| i.up = true);
+        assert_eq!(s.0.current(), Some(OptionItem::SuddenDeath), "a lista dá a volta");
+        assert_eq!(s.send(|i| i.back = true), Transition::Stay);
+        assert_eq!((s.0.category(), s.0.current()), (Category::Game, None));
+        // Nas categorias, Esq/Dir não mudam nada.
+        let before = s.2.clone();
+        s.send(|i| i.right = true);
+        assert_eq!(s.2, before);
+        assert_eq!(s.send(|i| i.back = true), Transition::MainMenu);
+    }
+
+    #[test]
+    fn values_reset_and_medals() {
+        let mut s = Screen::new();
+        s.go(OptionItem::Fullscreen);
+        assert_eq!(s.value(), "ON");
         // F11 (fora desta tela) atualiza o valor mostrado.
-        let row = OptionItem::ALL.iter().position(|i| *i == OptionItem::Fullscreen).expect("linha");
-        assert_eq!(st.values[row], "ON");
-        s.fullscreen = false;
-        st.update(&MenuInput::default(), 0.016, &mut ctx, &mut s);
-        assert_eq!(st.values[row], "OFF");
-        // Volta pelo topo para o último item (Reset) e restaura.
-        st.update(&press(|i| i.up = true), 0.016, &mut ctx, &mut s);
-        assert_eq!(st.current(), OptionItem::Reset);
-        st.update(&press(|i| i.right = true), 0.016, &mut ctx, &mut s); // Esq/Dir não resetam
-        assert!(s.downscroll);
-        st.update(&press(|i| i.accept = true), 0.016, &mut ctx, &mut s);
-        assert_eq!(s, Settings::default());
-        // Medalhas, logo acima: o Esc de dentro dela só volta para o Options.
-        st.update(&press(|i| i.up = true), 0.016, &mut ctx, &mut s);
-        st.update(&press(|i| i.accept = true), 0.016, &mut ctx, &mut s);
-        assert!(st.medals.is_some());
-        assert_eq!(st.update(&press(|i| i.back = true), 0.016, &mut ctx, &mut s), Transition::Stay);
-        assert!(st.medals.is_none());
-        assert_eq!(st.update(&press(|i| i.back = true), 0.016, &mut ctx, &mut s), Transition::MainMenu);
+        s.2.fullscreen = false;
+        s.send(|_| {});
+        assert_eq!(s.value(), "OFF");
+        s.go(OptionItem::Language);
+        s.send(|i| i.right = true);
+        assert_eq!((s.2.language, s.value()), (Language::English, "ENGLISH"));
+        s.go(OptionItem::Reset);
+        s.send(|i| i.right = true); // Esq/Dir não resetam
+        assert!(!s.2.fullscreen);
+        s.send(|i| i.accept = true);
+        assert_eq!(s.2, Settings { language: Language::English, ..Default::default() });
+        // O Esc de dentro das medalhas só volta para a categoria.
+        s.go(OptionItem::Medals);
+        s.send(|i| i.accept = true);
+        assert!(s.0.medals.is_some());
+        assert_eq!(s.send(|i| i.back = true), Transition::Stay);
+        assert!(s.0.medals.is_none() && s.0.current() == Some(OptionItem::Medals));
+    }
+
+    #[test]
+    fn the_mouse_chooses_and_then_opens() {
+        let mut s = Screen::new();
+        let click = |y: f32| move |i: &mut MenuInput| (i.pointer.click, i.pointer.y) = (true, y as i16);
+        let third = LIST[1] + 2.5 * 77.0;
+        s.send(click(third));
+        assert_eq!((s.0.category(), s.0.open), (Category::Look, None));
+        s.send(click(third));
+        assert_eq!(s.0.current(), Some(OptionItem::FlashingLights));
+        s.send(click(LIST[1] - 10.0));
+        s.send(click(VIRTUAL_H - 5.0));
+        assert_eq!(s.0.current(), Some(OptionItem::FlashingLights), "fora da lista não é linha");
+        s.send(|i| i.pointer.wheel = 1);
+        assert_eq!(s.0.current(), Some(OptionItem::CameraZoom));
+    }
+
+    /// Nada do cabeçalho nem da lista entra no canto do contador, e a linha escolhida está sempre inteira na faixa da lista.
+    #[test]
+    fn nothing_touches_the_debug_corner_and_the_chosen_row_is_whole() {
+        let mut s = Screen::new();
+        (s.2.show_fps, s.2.show_memory, s.2.show_build) = (true, true, true);
+        let [ax, ay, aw, ah] = debug_overlay::AREA;
+        for c in 0..Category::ALL.len() {
+            s.0.open = None;
+            s.0.selected = c;
+            s.send(|_| {});
+            for row in 0..=Category::ALL[c].items().len() {
+                if row > 0 {
+                    s.send(if row == 1 { |i: &mut MenuInput| i.accept = true } else { |i: &mut MenuInput| i.down = true });
+                }
+                (0..200).for_each(|_| drop(s.send(|_| {})));
+                let (n, i, h) = s.0.rows();
+                let top = i as f32 * h - s.0.scroll;
+                assert!(top > -0.5 && top + h < LIST[3] + 0.5 && i < n, "{c} {row}: {top}");
+                let (out, texts) = s.texts();
+                let corner: Vec<_> = texts.iter().filter(|t| t.1 < ax + aw && t.2 < ay + ah).collect();
+                assert!(corner.iter().all(|t| t.0.starts_with("FPS") || t.0.starts_with("MEM") || t.0.starts_with("MoonLua")), "{corner:?}");
+                let clips = out.cmds().iter().filter(|c| matches!(c, RenderCmd::Clip(_))).count();
+                assert_eq!(clips, 2, "a lista é recortada, e só ela");
+                if row > 0 && row == n && n as f32 * h > LIST[3] {
+                    break;
+                }
+            }
+        }
     }
 
     #[test]
