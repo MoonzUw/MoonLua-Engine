@@ -267,7 +267,9 @@ fn from_lua(src: &str) -> Option<NoteRule> {
     let mut r = NoteRule::default();
     let mut known = false;
     for line in src.lines().map(str::trim).filter(|l| !l.starts_with("--")) {
-        let Some((_, args)) = line.split_once("setPropertyFromGroup(") else { continue };
+        // `note.texture = "notes/x";` do NightmareVision vale o mesmo que `setPropertyFromGroup(..., 'texture', 'notes/x')`.
+        let field = line.strip_prefix("note.").filter(|l| !l.contains("==")).and_then(|l| l.split_once('=')).map(|(n, v)| format!("note, i, '{}', {}", n.trim(), v.trim()));
+        let Some(args) = field.as_deref().or_else(|| line.split_once("setPropertyFromGroup(").map(|l| l.1)) else { continue };
         let mut parts = args.trim_end_matches([')', ';']).splitn(4, ',').map(str::trim);
         let (Some(_), Some(_), Some(name), Some(value)) = (parts.next(), parts.next(), parts.next(), parts.next()) else { continue };
         let value = value.split("--").next().unwrap_or_default().trim().trim_end_matches([')', ';']);
@@ -311,7 +313,9 @@ fn scripts_of(kind: &str) -> (Option<String>, Option<String>) {
         let dirs = crate::assets::find_all("scripts/notekinds");
         dirs.iter().flat_map(|d| crate::compat::entries(d)).filter(|p| crate::compat::has_ext(p, "hxc")).filter_map(read).find(named)
     });
-    (hxc, crate::assets::find_asset(&format!("custom_notetypes/{kind}.lua")).and_then(read))
+    // `.hxs` do NightmareVision: `setupNote(note)` mexe nos campos da nota pelo nome, como as linhas de um `.lua` da Psych.
+    let own = ["lua", "hxs", "hx"].iter().find_map(|x| crate::assets::find_asset(&format!("custom_notetypes/{kind}.{x}")));
+    (hxc, own.and_then(read))
 }
 
 /// Regra de `kind`, juntando as fontes. `None` = nota comum.

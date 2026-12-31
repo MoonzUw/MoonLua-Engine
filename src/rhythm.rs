@@ -207,19 +207,19 @@ impl Stats {
             Judgement::Bad => -0.03,
             Judgement::Shit => -0.06,
         };
-        self.add_health(delta);
+        self.add_health(delta * self.handicap.stakes[usize::from(delta < 0.0)]);
     }
 
     pub fn register_miss(&mut self) {
         self.score += MISS_SCORE;
         self.combo = 0;
         self.misses += 1;
-        self.add_health(if self.handicap.sudden_death { -MAX_HEALTH } else { -MISS_HEALTH });
+        self.add_health(if self.handicap.sudden_death { -MAX_HEALTH } else { -MISS_HEALTH * self.handicap.stakes[1] });
     }
 
     /// Sustain sendo segurado: pequeno ganho por frame, como o FNF.
     pub fn register_hold(&mut self, dt_ms: f64) {
-        self.add_health(HIT_HEALTH * dt_ms / 100.0);
+        self.add_health(HIT_HEALTH * dt_ms / 100.0 * self.handicap.stakes[0]);
     }
 
     /// Soma na vida, com os multiplicadores do jogador. Vale também para o que as mecânicas e os scripts fazem com ela.
@@ -303,11 +303,13 @@ pub struct Handicap {
     pub loss: f64,
     pub no_fail: bool,
     pub sudden_death: bool,
+    /// Quanto cada acerto dá e cada erro tira nesta música, por ordem de um script (`healthGain`, `healthLoss`). Só vale para as notas.
+    pub stakes: [f64; 2],
 }
 
 impl Default for Handicap {
     fn default() -> Self {
-        Self { gain: 1.0, loss: 1.0, no_fail: false, sudden_death: false }
+        Self { gain: 1.0, loss: 1.0, no_fail: false, sudden_death: false, stakes: [1.0; 2] }
     }
 }
 

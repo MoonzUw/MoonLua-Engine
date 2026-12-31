@@ -12,6 +12,7 @@ use crate::chart::{Direction, Side};
 use crate::gfx::{Align, Blend, FontId, RenderList, SpriteParams, Tex, TextMetrics, View, LOGICAL_HD};
 use crate::healthicon::HealthIcons2D;
 use crate::hud_look::HudLook;
+use crate::note_fx::NoteFx;
 use crate::note_kinds::NoteBook;
 use crate::noteskin::{anim_frame, NoteSkin2D};
 use crate::stage_setup::HudPart;
@@ -125,6 +126,12 @@ pub struct PlayfieldFx {
     pub lanes: crate::modchart::Lanes,
     /// Lados em que quem toca não é quem se espera (`[oponente, jogador]`): ali as receptoras respondem às teclas, ou deixam de responder.
     pub swapped: [bool; 2],
+    /// Quanto dos efeitos de nota ([`crate::note_fx`]) aparece (das opções).
+    pub effects: crate::note_fx::Level,
+    /// O último acerto de cada coluna: `(segundos, força)`.
+    bursts: [[Option<(f32, f32)>; 4]; 2],
+    /// Cada coluna segura um sustain? Desde há quantos segundos segura, ou largou. `None` = ainda não segurou nenhum.
+    covers: [[Option<(bool, f32)>; 4]; 2],
 }
 
 /// Textos da HUD reaproveitados entre quadros: só são refeitos (sem nova
@@ -202,10 +209,13 @@ impl PlayfieldFx {
             GameEvent::PlayerHit { direction, judgement, .. } => {
                 self.confirm[side][direction.index()] = CONFIRM_TIME;
                 self.hit_while_held[direction.index()] = true;
+                let force = [1.0, 0.45, 0.0, 0.0][judge_index(judgement)];
+                self.bursts[side][direction.index()] = (force > 0.0).then_some((0.0, force));
                 self.popup = Some((judgement, 0.0));
             }
             GameEvent::OpponentHit { direction } => {
                 self.confirm[side][direction.index()] = CONFIRM_TIME;
+                self.bursts[side][direction.index()] = Some((0.0, 0.6));
             }
             GameEvent::PlayerMiss { .. }
             | GameEvent::SustainDropped { .. }
@@ -229,6 +239,12 @@ impl PlayfieldFx {
             }
         }
         self.miss_flash = (self.miss_flash - dt).max(0.0);
+        for (age, _) in self.bursts.iter_mut().flatten().flatten() {
+            *age += dt;
+        }
+        for (_, age) in self.covers.iter_mut().flatten().flatten() {
+            *age += dt;
+        }
         for age in &mut self.press_age {
             *age += dt;
         }
@@ -382,7 +398,12 @@ struct NoteDraw {
     /// Opacidade que o modchart dá à coluna.
     alpha: f32,
     depth: f32,
+    size: [f32; 2],
     shader: Option<u32>,
+    /// O sustain está sendo segurado.
+    held: bool,
+    /// O brilho dela ([`crate::note_fx`]).
+    glow: Option<crate::note_fx::Glow>,
 }
 
 /// Um elemento do playfield, na ordem de desenho: sustains sendo segurados, receptoras, os outros sustains e as cabeças.
@@ -390,8 +411,10 @@ struct NoteDraw {
 /// corte dele no meio dela não aparece.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum FieldItem {
-    Strum(Direction, StrumDraw),
+    Strum(Side, Direction, StrumDraw),
     Hold(NoteDraw),
+    /// O halo de uma cabeça: todos vêm antes delas.
+    Halo(NoteDraw),
     Head(NoteDraw),
 }
 
@@ -403,6 +426,7 @@ fn walk_playfield(
     input: &LaneInput,
     fx: &mut PlayfieldFx,
     book: &NoteBook,
+    look: Option<&crate::note_fx::Look<'_>>,
     mut emit: impl FnMut(FieldItem),
 ) {
     let layout = fx.layout;
@@ -413,7 +437,9 @@ fn walk_playfield(
     // Distâncias (a partir da receptora, no sentido do scroll) que ainda aparecem.
     let far = VIRTUAL_H - STRUM_Y + NOTE_SIZE;
     let near = STRUM_Y + NOTE_SIZE;
-    let ahead = |y: f32| (y - strum_y) * layout.scroll_sign();
+    // Uma coluna mais lenta que a música mostra notas de mais longe.
+    let slowest = lanes.iter().flatten().map(|l| l.speed.abs()).fold(1.0f32, f32::min).max(0.1);
+    let ahead = |y: f32| (y - strum_y) * layout.scroll_sign() * slowest;
 
     // Sustains sendo segurados acendem a receptora.
     let mut holding = [[false; 4]; 2];
@@ -421,6 +447,11 @@ fn walk_playfield(
         if live.state == NoteState::Holding {
             fx.keep_lit(live.note.side, live.note.direction);
             holding[side_index(live.note.side)][live.note.direction.index()] = true;
+        }
+    }
+    for (&on, cover) in holding.iter().flatten().zip(fx.covers.iter_mut().flatten()) {
+        if cover.is_some_and(|c| c.0) != on {
+            *cover = Some((on, 0.0));
         }
     }
     for d in 0..4 {
@@ -450,7 +481,10 @@ fn walk_playfield(
             let lane = lanes[side_index(n.side)][n.direction.index()];
             let place = |y: f32| lane.place(y, strum_y, VIRTUAL_H);
             let (x, head_y, hold) = (lane.place_x(x, VIRTUAL_W), place(head_y), hold.map(|(a, b)| (place(a), place(b))));
-            f(live.state, NoteDraw { alpha: lane.alpha, depth: lane.depth, dir: n.direction, x, head_y, hold, missed: live.state == NoteState::Missed, art: book.art_of(n.kind.as_deref(), layout.downscroll), trap: live.traits.avoid, shader: book.shader_of(n.kind.as_deref(), song_ms) });
+            let (art, shader) = (book.art_of(n.kind.as_deref(), layout.downscroll), book.shader_of(n.kind.as_deref(), song_ms));
+            let (missed, held, special) = (live.state == NoteState::Missed, live.state == NoteState::Holding, live.traits.avoid || art.is_some() || shader.is_some());
+            let glow = look.filter(|_| !missed).and_then(|l| l.glow_of(n.direction, n.kind.as_deref(), special));
+            f(live.state, NoteDraw { alpha: lane.alpha, depth: lane.depth, size: lane.size, dir: n.direction, x, head_y, hold, missed, art, trap: live.traits.avoid, shader, held, glow });
         }
     };
     visible(&mut |state, n| {
@@ -476,7 +510,7 @@ fn walk_playfield(
                 song_s,
             );
             if let Some(x) = layout.strum_x(side, dir) {
-                emit(FieldItem::Strum(dir, StrumDraw { x: lanes[si][d].place_x(x, VIRTUAL_W), lane: lanes[si][d], shift: fx.strums[si][d], state, held, confirm }));
+                emit(FieldItem::Strum(side, dir, StrumDraw { x: lanes[si][d].place_x(x, VIRTUAL_W), lane: lanes[si][d], shift: fx.strums[si][d], state, held, confirm }));
             }
         }
     }
@@ -486,6 +520,13 @@ fn walk_playfield(
             emit(FieldItem::Hold(n));
         }
     });
+    if look.is_some() {
+        visible(&mut |state, n| {
+            if state != NoteState::Holding && n.glow.is_some() {
+                emit(FieldItem::Halo(n));
+            }
+        });
+    }
     visible(&mut |state, n| {
         if state != NoteState::Holding {
             emit(FieldItem::Head(n));
@@ -520,21 +561,37 @@ pub fn render_playfield(
     fx: &mut PlayfieldFx,
     skin: &NoteSkin2D,
     book: &NoteBook,
+    effects: Option<&NoteFx>,
 ) {
     let strum_y = fx.layout.strum_y();
+    let song_s = (song_ms / 1000.0) as f32;
+    let look = effects.and_then(|e| crate::note_fx::Look::new(e, fx.effects, fx.reduce_flashing));
+    // Onde ficou cada receptora: o que estoura num acerto vem por cima das setas.
+    let mut spots = [[None; 4]; 2];
     let o = out;
-    walk_playfield(gameplay, song_ms, speed, input, fx, book, |item| match item {
-        FieldItem::Strum(dir, s) => {
+    walk_playfield(gameplay, song_ms, speed, input, fx, book, look.as_ref(), |item| match item {
+        FieldItem::Strum(side, dir, s) => {
             let (start, center) = (o.len(), vec2(s.x, s.lane.place(strum_y, strum_y, VIRTUAL_H) + s.shift.0));
+            if let Some(l) = &look {
+                spots[side_index(side)][dir.index()] = Some((center, s.lane));
+                l.receptor(o, center.into(), dir, s.confirm / CONFIRM_TIME, matches!(s.state, StrumState::ConfirmHold(_)), song_s);
+            }
             receptor_2d(o, skin, center, dir, &s);
-            o.scale_since(start, center.into(), [s.lane.depth; 2]);
+            o.scale_since(start, center.into(), s.lane.size.map(|k| k * s.lane.depth));
             o.rotate_since(start, center.into(), s.shift.1 + s.lane.angle);
-            o.dim_since(start, s.lane.alpha);
+            o.dim_since(start, s.lane.alpha * s.lane.strum_alpha);
         }
         FieldItem::Hold(n) => {
             let anchor = skin.strum_anchor(n.dir);
             let Some((start, tail_y)) = n.hold.map(|(a, b)| (a + anchor.y, b + anchor.y)) else { return };
-            let (x, (color, tint), from) = (n.x + anchor.x, note_colors(&n), o.len());
+            let (x, (color, tint)) = (n.x + anchor.x, note_colors(&n));
+            if let Some((l, g)) = look.as_ref().zip(n.glow) {
+                let from = o.len();
+                l.hold(o, x, start, tail_y, g, n.held, song_s);
+                o.scale_since(from, [x, start], [n.depth * n.size[0], 1.0]);
+                o.dim_since(from, n.alpha);
+            }
+            let from = o.len();
             if !(skin.has_hold(n.dir) && skin.hold_2d(o, n.dir, x, start, tail_y, c32(tint))) {
                 let w = NOTE_SIZE * 0.3;
                 o.rect(x - w / 2.0, start.min(tail_y), w, (tail_y - start).abs(), c32(color));
@@ -542,7 +599,14 @@ pub fn render_playfield(
             if let Some(p) = n.shader {
                 o.shade_since(from, p);
             }
-            o.scale_since(from, [x, start], [n.depth, 1.0]);
+            o.scale_since(from, [x, start], [n.depth * n.size[0], 1.0]);
+            o.dim_since(from, n.alpha);
+        }
+        FieldItem::Halo(n) => {
+            let Some((l, g)) = look.as_ref().zip(n.glow) else { return };
+            let (at, from) = (vec2(n.x, n.head_y) + skin.strum_anchor(n.dir), o.len());
+            l.halo(o, at.into(), g);
+            o.scale_since(from, at.into(), n.size.map(|k| k * n.depth));
             o.dim_since(from, n.alpha);
         }
         FieldItem::Head(n) => {
@@ -556,10 +620,25 @@ pub fn render_playfield(
             if let Some(p) = n.shader {
                 o.shade_since(from, p);
             }
-            o.scale_since(from, at.into(), [n.depth; 2]);
+            o.scale_since(from, at.into(), n.size.map(|k| k * n.depth));
             o.dim_since(from, n.alpha);
         }
     });
+    let Some(look) = &look else { return };
+    for (si, side) in spots.iter().enumerate() {
+        for (dir, spot) in Direction::ALL.into_iter().zip(side) {
+            let Some((center, lane)) = *spot else { continue };
+            let (from, d) = (o.len(), dir.index());
+            if let Some((held, age)) = fx.covers[si][d] {
+                look.cover(o, center.into(), dir, held, age);
+            }
+            if let Some((age, force)) = fx.bursts[si][d] {
+                look.burst(o, center.into(), dir, force, age);
+            }
+            o.scale_since(from, center.into(), lane.size.map(|k| k * lane.depth));
+            o.dim_since(from, lane.alpha);
+        }
+    }
 }
 
 const INFO_SIZE: f32 = 26.0;
@@ -763,6 +842,8 @@ pub struct HudFrame<'a> {
     pub skin: &'a NoteSkin2D,
     /// Regras e arte dos tipos de nota da música.
     pub notes: &'a NoteBook,
+    /// Os efeitos de nota da música; `None` = nenhum.
+    pub effects: Option<&'a NoteFx>,
     pub icons: Option<&'a HealthIcons2D>,
     /// Moldura da barra de vida do cenário (`PlayScene::bar_frame`).
     pub bar_frame: Option<(Tex, [f32; 4])>,
@@ -801,7 +882,7 @@ pub fn render_gameplay_hud(out: &mut RenderList, m: &dyn TextMetrics, f: &HudFra
     if f.over_notes.is_none() {
         health(out, fx);
     }
-    render_playfield(out, f.gameplay, f.song_ms, f.speed, f.input, fx, f.skin, f.notes);
+    render_playfield(out, f.gameplay, f.song_ms, f.speed, f.input, fx, f.skin, f.notes, f.effects);
     if let Some(over) = f.over_notes {
         over(out);
         health(out, fx);
@@ -896,13 +977,13 @@ mod tests {
         g.notes.clear();
         let mut out = RenderList::default();
         let mut fx = PlayfieldFx::default();
-        render_playfield(&mut out, &g, 0.0, 1.0, &LaneInput::default(), &mut fx, &NoteSkin2D::fallback(), &NoteBook::default());
+        render_playfield(&mut out, &g, 0.0, 1.0, &LaneInput::default(), &mut fx, &NoteSkin2D::fallback(), &NoteBook::default(), None);
         // 8 receptoras paradas = 2 setas (borda + miolo) de 3 triângulos.
         assert_eq!(tris(&out), 8 * 2 * 3);
 
         out.begin(LOGICAL_HD);
         fx.layout.middlescroll = true;
-        render_playfield(&mut out, &g, 0.0, 1.0, &LaneInput::default(), &mut fx, &NoteSkin2D::fallback(), &NoteBook::default());
+        render_playfield(&mut out, &g, 0.0, 1.0, &LaneInput::default(), &mut fx, &NoteSkin2D::fallback(), &NoteBook::default(), None);
         assert_eq!(tris(&out), 4 * 2 * 3, "middlescroll esconde o oponente");
     }
 
@@ -931,7 +1012,7 @@ mod tests {
         for (downscroll, middlescroll) in [(false, false), (true, false), (false, true), (true, true)] {
             let mut fx = PlayfieldFx { layout: Layout { downscroll, middlescroll }, ..Default::default() };
             let mut out = RenderList::default();
-            render_playfield(&mut out, &g, 1000.0, 1.0, &LaneInput::default(), &mut fx, &skin, &NoteBook::default());
+            render_playfield(&mut out, &g, 1000.0, 1.0, &LaneInput::default(), &mut fx, &skin, &NoteBook::default(), None);
             let (receptors, heads, holds) = (quads(&out, strum_tex.id), quads(&out, NOTES_TEX.id), quads(&out, GRID_TEX.id));
             let receptors = &receptors[receptors.len() - 4..];
             assert_eq!((heads.len(), holds.len()), (4, 8), "cabeça, corpo e ponta por faixa");
@@ -944,7 +1025,7 @@ mod tests {
             }
             // Nota depois da receptora, no sentido do scroll, e sempre no eixo da faixa.
             out.begin(LOGICAL_HD);
-            render_playfield(&mut out, &g, 500.0, 1.0, &LaneInput::default(), &mut fx, &skin, &NoteBook::default());
+            render_playfield(&mut out, &g, 500.0, 1.0, &LaneInput::default(), &mut fx, &skin, &NoteBook::default(), None);
             for (r, h) in receptors.iter().zip(quads(&out, NOTES_TEX.id)) {
                 let (r, h) = (mid(r), mid(&h));
                 let travel = 500.0 * SCROLL_PX_PER_MS * if downscroll { -1.0 } else { 1.0 };
@@ -974,7 +1055,7 @@ mod tests {
             let mut out = RenderList::default();
             let input = LaneInput::default();
             let hud = HudFrame {
-                gameplay: &g, song_ms: 400.0, speed: 1.0, input: &input, skin: &skin, notes: &NoteBook::default(), icons: None,
+                gameplay: &g, song_ms: 400.0, speed: 1.0, input: &input, skin: &skin, notes: &NoteBook::default(), effects: None, icons: None,
                 bar_frame: Some((frame_tex, [296.0, 554.0, 688.0, 150.0])), look: Default::default(), theme: None, crochet_ms: 0.0, hud_zoom: 1.0, hud_angle: 0.0, debug: None, over_notes: None,
             };
             render_gameplay_hud(&mut out, &Mono, &hud, &mut fx);
@@ -1000,7 +1081,7 @@ mod tests {
         let g = gameplay();
         let mut out = RenderList::default();
         let mut fx = PlayfieldFx::default();
-        render_playfield(&mut out, &g, 0.0, 1.1, &LaneInput::default(), &mut fx, &skin(), &NoteBook::default());
+        render_playfield(&mut out, &g, 0.0, 1.1, &LaneInput::default(), &mut fx, &skin(), &NoteBook::default(), None);
         let heads = quads(&out, NOTES_TEX.id);
         // Notas em 0, 600 e 1200 ms cabem na tela com speed 1.1 (a de 2400 ainda não).
         assert_eq!(heads.len(), 3);
@@ -1018,7 +1099,7 @@ mod tests {
         let (song_ms, speed) = (2000.0, 1.0);
         let mut out = RenderList::default();
         let mut fx = PlayfieldFx::default();
-        render_playfield(&mut out, &g, song_ms, speed, &LaneInput::default(), &mut fx, &skin(), &NoteBook::default());
+        render_playfield(&mut out, &g, song_ms, speed, &LaneInput::default(), &mut fx, &skin(), &NoteBook::default(), None);
         let parts = quads(&out, GRID_TEX.id);
         assert_eq!(parts.len(), 2, "corpo + ponta do sustain de 2400 ms");
         let px = SCROLL_PX_PER_MS * speed as f32;
@@ -1032,7 +1113,7 @@ mod tests {
 
         out.begin(LOGICAL_HD);
         fx.layout.downscroll = true;
-        render_playfield(&mut out, &g, song_ms, speed, &LaneInput::default(), &mut fx, &skin(), &NoteBook::default());
+        render_playfield(&mut out, &g, song_ms, speed, &LaneInput::default(), &mut fx, &skin(), &NoteBook::default(), None);
         let parts = quads(&out, GRID_TEX.id);
         assert_eq!(parts.len(), 2);
         // Downscroll: peça espelhada (flip_y), o canto do topo do recorte fica embaixo.
@@ -1054,6 +1135,7 @@ mod tests {
             input: &LaneInput::default(),
             skin: &NoteSkin2D::fallback(),
             notes: &NoteBook::default(),
+            effects: None,
             bar_frame: None, look: Default::default(), theme: None,
             icons: None,
             crochet_ms: 600.0,

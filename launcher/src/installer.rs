@@ -771,6 +771,9 @@ impl Cx {
 /// Saved adjustments of the mods, beside `mods/` (`src/overlay_store.rs` in the engine).
 pub const OVERLAYS: &str = "overlays";
 
+/// Dialogue translations that come with the engine (`src/dialogue_lang.rs`): `translations/<language>/<pack>.json`.
+pub const TRANSLATIONS: &str = "translations";
+
 /// Hidden files, logs, patches, backups and editor/system leftovers: never go into a release.
 pub fn is_junk(name: &str) -> bool {
     const EXT: [&str; 11] = ["patch", "diff", "log", "orig", "rej", "bak", "old", "tmp", "part", "partial", "swp"];
@@ -910,6 +913,10 @@ fn copy_prebuilt_extras(cx: &Cx) -> Result<(), String> {
     }
     for (src, dst) in new_overlays(&r.project.join(OVERLAYS), &r.install_dir.join(OVERLAYS)) {
         cx.copy_tree(&src, &dst, &mut 0)?;
+    }
+    let packs = r.project.join(TRANSLATIONS);
+    if packs.is_dir() {
+        cx.copy_tree(&packs, &r.install_dir.join(TRANSLATIONS), &mut 0)?;
     }
     Ok(())
 }

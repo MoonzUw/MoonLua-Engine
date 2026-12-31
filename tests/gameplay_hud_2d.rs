@@ -6,7 +6,7 @@ use std::cell::Cell;
 
 use macroquad::color::Color;
 use moonlua_engine::chart::{Chart, Direction};
-use moonlua_engine::gfx::{FontId, RenderList, Tex, TexId, TextMetrics, LOGICAL_HD};
+use moonlua_engine::gfx::{FontId, RenderList, Tex, TexId, TextMetrics, LOGICAL_HD, Filter, GfxError, TextureStore};
 use moonlua_engine::healthicon::{HealthIcon2D, HealthIcons2D};
 use moonlua_engine::noteskin::NoteSkin2D;
 use moonlua_engine::render::{render_banner, render_gameplay_hud, HudFrame, PlayfieldFx};
@@ -68,6 +68,20 @@ const STRUMS_XML: &str = r#"<TextureAtlas>
   <SubTexture name="staticRight0001" x="0" y="0" width="10" height="10"/>
 </TextureAtlas>"#;
 
+/// Aceita qualquer textura.
+struct Ids(u32);
+
+impl TextureStore for Ids {
+    fn load_image(&mut self, _: &std::path::Path, f: Filter) -> Result<Tex, GfxError> {
+        self.upload_rgba(1, 1, &[], f)
+    }
+    fn upload_rgba(&mut self, w: u32, h: u32, _: &[u8], _: Filter) -> Result<Tex, GfxError> {
+        self.0 += 1;
+        Ok(tex(self.0, w as f32, h as f32))
+    }
+    fn release(&mut self, _: TexId) {}
+}
+
 fn tex(id: u32, w: f32, h: f32) -> Tex {
     Tex { id: TexId(id), w, h }
 }
@@ -87,6 +101,7 @@ fn gameplay_hud_zero_alloc_per_frame_after_warmup() {
         opponent: HealthIcon2D::placeholder("dad", Color::new(0.7, 0.4, 0.8, 1.0)),
     };
     let notes = moonlua_engine::note_kinds::NoteBook::default();
+    let effects = moonlua_engine::note_fx::NoteFx::with(&mut Ids(9), &Default::default());
     let mut fx = PlayfieldFx::default();
     let mut out = RenderList::default();
     let mut input = LaneInput::default();
@@ -112,6 +127,7 @@ fn gameplay_hud_zero_alloc_per_frame_after_warmup() {
             input,
             skin: &skin,
             notes: &notes,
+            effects: Some(&effects),
             look: Default::default(), bar_frame: None, theme: None,
             icons: Some(&icons),
             crochet_ms: 600.0,
@@ -121,7 +137,7 @@ fn gameplay_hud_zero_alloc_per_frame_after_warmup() {
         };
         render_gameplay_hud(out, &Mono, &f, fx);
         if i % 100 == 50 {
-            render_banner(out, "Pausado", "Enter para continuar | Esc para voltar", true);
+            render_banner(out, "Game Over", "R para tentar de novo | Esc para voltar", true);
         }
     };
 

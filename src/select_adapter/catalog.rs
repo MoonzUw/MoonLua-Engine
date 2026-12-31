@@ -26,7 +26,7 @@ use serde_json::Value;
 use super::alias_vfs::AliasVfs;
 use super::vfs::Roots;
 use crate::play::PlayerChoice;
-use crate::song::{order_by_weeks, load_weeks_in, Difficulty, Mix, SongEntry};
+use crate::song::{canonical, difficulty_rank, load_weeks_in, order_by_weeks, Difficulty, Mix, SongEntry, STANDARD};
 
 /// Preview quando a metadata não traz `playData.previewStart/End` (ms). Não é um valor do
 /// V-Slice (lá a metadata sempre traz os dois); é só o trecho inicial da música.
@@ -243,7 +243,7 @@ struct MetaEntry {
 /// Erect e Nightmare que o chart traz e a metadata esqueceu, uma estrela cada. `taken` = já oferecida por outra variação.
 fn add_undeclared(entries: &mut Vec<MetaEntry>, found: &[String], taken: impl Fn(&str) -> bool) {
     for d in ["erect", "nightmare"] {
-        if found.iter().any(|f| f == d) && !entries.iter().any(|e| e.diff == d) && !taken(d) {
+        if found.iter().any(|f| canonical(f) == d) && !entries.iter().any(|e| e.diff == d) && !taken(d) {
             entries.push(MetaEntry { diff: d.into(), stars: 1 });
         }
     }
@@ -267,13 +267,14 @@ fn parse_meta(roots: &Roots, id: &str, variation: Option<&str>) -> Option<SongMe
     let v = read_data(roots, &rel)?;
     let play = &v["playData"];
     let ratings = &play["ratings"];
-    let entries: Vec<MetaEntry> = play["difficulties"]
-        .as_array()?
-        .iter()
-        .filter_map(|d| d.as_str())
-        .filter(|name| !name.trim().is_empty())
-        .map(|name| MetaEntry { diff: name.trim().to_lowercase(), stars: ratings[name].as_u64().unwrap_or(1).clamp(0, 15) as u8 })
-        .collect();
+    let mut entries: Vec<MetaEntry> = Vec::new();
+    for name in play["difficulties"].as_array()?.iter().filter_map(|d| d.as_str()).filter(|name| !name.trim().is_empty()) {
+        let diff = canonical(name);
+        // A mesma escrita duas vezes (`Hard`, `hard`) é uma só.
+        if !entries.iter().any(|e| e.diff == diff) {
+            entries.push(MetaEntry { diff, stars: ratings[name].as_u64().unwrap_or(1).clamp(0, 15) as u8 });
+        }
+    }
     let bpm = v["timeChanges"][0]["bpm"].as_f64().filter(|b| *b > 0.0).unwrap_or(100.0) as f32;
     let start = play["previewStart"].as_u64().map(|x| x as u32);
     let end = play["previewEnd"].as_u64().map(|x| x as u32);
@@ -373,19 +374,11 @@ fn spaced_id(id: &str) -> String {
     out
 }
 
-/// Ordem fixa do Freeplay, seja qual for a da metadata.
-const FIRST: [&str; 5] = ["easy", "normal", "hard", "erect", "nightmare"];
-
-/// Lugar de `diff` em [`FIRST`]; as outras empatam no fim (ordenação estável: ficam como vieram).
-fn diff_rank(diff: &str) -> usize {
-    FIRST.iter().position(|f| *f == diff).unwrap_or(FIRST.len())
-}
-
 /// Dificuldades na ordem do Freeplay: easy, normal, hard, erect, nightmare e as outras, na ordem em que aparecem. Só as
 /// que existem, até o limite do módulo.
 fn ordered_diffs(songs: &[SongRow]) -> Vec<String> {
     let used = || songs.iter().flat_map(|s| &s.rows).map(|r| r.diff.as_str());
-    let mut out: Vec<String> = FIRST.into_iter().filter(|f| used().any(|d| d == *f)).map(str::to_owned).collect();
+    let mut out: Vec<String> = STANDARD.into_iter().filter(|f| used().any(|d| d == *f)).map(str::to_owned).collect();
     for d in used() {
         if !out.iter().any(|o| o == d) {
             out.push(d.to_owned());
@@ -489,7 +482,7 @@ pub fn build(bank: &mut AssetBank, vfs: &mut dyn Vfs, roots: &Roots, songs_dir: 
     rep.characters = registered.len();
 
     // ---- músicas ----
-    let psych_dirs: Vec<PathBuf> = roots.all().map(|r| r.join("weeks")).filter(|d| d.is_dir()).collect();
+    let psych_dirs = crate::song::psych_week_dirs(&roots.all().cloned().collect::<Vec<_>>());
     let psych_weeks = crate::song::psych_weeks_in(&psych_dirs);
     let mut weeks = if crate::assets::is_default_songs_dir(songs_dir) {
         crate::song::active_weeks()
@@ -510,6 +503,9 @@ pub fn build(bank: &mut AssetBank, vfs: &mut dyn Vfs, roots: &Roots, songs_dir: 
         if !song.has_any_chart() {
             rep.songs_skipped.push(song.name.clone());
             continue;
+        }
+        if let Some(why) = crate::song::missing_inst(&song.dir) {
+            crate::song::warn_once(why);
         }
         // Mixes (variações do v0.8) de qualquer mod ativo ou do jogo. A música comum entra primeiro: no empate de
         // dificuldade é ela que o Freeplay mostra a quem pode jogar as duas.
@@ -543,7 +539,7 @@ pub fn build(bank: &mut AssetBank, vfs: &mut dyn Vfs, roots: &Roots, songs_dir: 
         let playable = |diff: &str, found: Option<&[String]>| {
             Difficulty::parse(diff).is_some()
                 || match found {
-                    Some(f) => f.iter().any(|d| d == diff),
+                    Some(f) => f.iter().any(|d| canonical(d) == diff),
                     None => crate::song::has_difficulty(&song.dir, diff, Some("default")),
                 }
         };
@@ -575,7 +571,7 @@ pub fn build(bank: &mut AssetBank, vfs: &mut dyn Vfs, roots: &Roots, songs_dir: 
                 }
                 ok
             });
-            diffs.sort_by_key(|(d, _)| diff_rank(d));
+            diffs.sort_by_key(|(d, _)| difficulty_rank(d));
             if diffs.is_empty() {
                 diffs.push((Difficulty::Normal.as_str().to_owned(), 1)); // o loader escolhe outro .json se faltar
             }
@@ -588,7 +584,7 @@ pub fn build(bank: &mut AssetBank, vfs: &mut dyn Vfs, roots: &Roots, songs_dir: 
                 players = keepers().collect();
             }
             let (start, end) = meta.as_ref().map_or(DEFAULT_PREVIEW, |m| m.preview);
-            let preview = [preview_logical(&song.name), format!("songs/{}/song/Inst", song.name)]
+            let preview = [preview_logical(&song.name), format!("songs/{}/song/Inst", song.name), format!("songs/{}/audio/Inst", song.name)]
                 .into_iter()
                 .find(|p| vfs.resolve_sound(p).is_some())
                 .map(|p| (p, start, end));
@@ -618,7 +614,7 @@ pub fn build(bank: &mut AssetBank, vfs: &mut dyn Vfs, roots: &Roots, songs_dir: 
             let preview = vfs.resolve_sound(&sound).is_some().then_some((sound, m.preview.0, m.preview.1));
             let (mut ok, bad): (Vec<_>, Vec<_>) = m.entries.iter().partition(|e| playable(&e.diff, Some(difficulties)));
             bad.iter().for_each(|e| missing(&e.diff, v));
-            ok.sort_by_key(|e| diff_rank(&e.diff));
+            ok.sort_by_key(|e| difficulty_rank(&e.diff));
             rows.extend(ok.into_iter().map(|e| EntryRow {
                 variation: v.clone(),
                 diff: e.diff.clone(),

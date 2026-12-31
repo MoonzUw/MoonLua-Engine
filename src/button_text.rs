@@ -8,6 +8,8 @@
 //! "ONLINE" ([`load_online`]) segue a mesma ideia com duas folhas: O, N e I de "OPTIONS", L e E de "FREEPLAY". Dali sai só
 //! o miolo das letras; o contorno é refeito em volta da palavra pronta, com a grossura do original.
 //!
+//! "SKINS" ([`load_skins`]) é igual, com S, I e N de "OPTIONS". Nenhum botão tem um K: ele é traçado aqui, com a altura e a grossura do N.
+//!
 //! Se os atlas não tiverem as letras soltas do desenho oficial, devolve `None` e o menu usa o alfabeto.
 
 use std::path::{Path, PathBuf};
@@ -380,6 +382,36 @@ impl Glyph {
         index(self.w, self.h, x, y).map_or(0.0, |i| self.cover[i])
     }
 
+    /// Grossura do traço vertical da esquerda, na meia altura.
+    fn stem(&self) -> f32 {
+        let y = self.h as i32 / 2;
+        (0..self.w as i32).map(|x| self.at(x, y)).skip_while(|c| *c < 0.5).take_while(|c| *c >= 0.5).sum()
+    }
+
+    /// Um K de `h` pixels de altura e traço de `t`, com as pontas arredondadas e um pouco torto, como o resto do desenho.
+    fn k(h: usize, t: f32) -> Self {
+        let hf = h as f32 - 2.0;
+        let r = t / 2.0;
+        let w = (hf * 0.78 + t).ceil() as usize + 2;
+        let (top, low, right) = (1.0 + r, 1.0 + hf - r, w as f32 - 1.0 - r);
+        let lines = [
+            [[1.0 + r + hf * 0.02, top], [1.0 + r, low]],
+            [[right - hf * 0.03, top + hf * 0.03], [1.0 + r + hf * 0.05, 1.0 + hf * 0.58]],
+            [[1.0 + r + hf * 0.24, 1.0 + hf * 0.46], [right, low]],
+        ];
+        let far = |p: [f32; 2], [a, b]: [[f32; 2]; 2]| {
+            let (d, q) = ([b[0] - a[0], b[1] - a[1]], [p[0] - a[0], p[1] - a[1]]);
+            let u = ((q[0] * d[0] + q[1] * d[1]) / (d[0] * d[0] + d[1] * d[1]).max(1e-3)).clamp(0.0, 1.0);
+            (q[0] - d[0] * u).hypot(q[1] - d[1] * u)
+        };
+        let dot = |i: usize| {
+            let p = [(i % w) as f32 + 0.5, (i / w) as f32 + 0.5];
+            let d = lines.iter().map(|l| far(p, *l)).fold(f32::MAX, f32::min);
+            (r + 0.5 - d).clamp(0.0, 1.0)
+        };
+        Self { w, h, cover: (0..w * h).map(dot).collect() }
+    }
+
     /// Reamostragem bilinear.
     fn scaled(&self, k: f32) -> Self {
         let (w, h) = ((self.w as f32 * k).round().max(1.0) as usize, (self.h as f32 * k).round().max(1.0) as usize);
@@ -459,7 +491,11 @@ fn online_anim(options: &Sheet, freeplay: &Sheet, selected: bool) -> Option<(Vec
         let outline = outline_width(&img, &nearest(img.w, img.h, &owner))?;
         frames.push(compose_word(&[&o, &n, &l, &i_, &n, &e], 3, outline, selected)?);
     }
-    // Mesmo tamanho em todos os quadros, para o tremido não virar deslize.
+    Some((same_size(&frames)?, order))
+}
+
+/// Mesmo tamanho em todos os quadros, para o tremido não virar deslize.
+fn same_size(frames: &[Rgba]) -> Option<Vec<Rgba>> {
     let (w, h) = (frames.iter().map(|f| f.w).max()?, frames.iter().map(|f| f.h).max()?);
     let same = frames.iter().map(|f| {
         let mut out = Rgba::new(w, h);
@@ -468,7 +504,36 @@ fn online_anim(options: &Sheet, freeplay: &Sheet, selected: bool) -> Option<(Vec
         }
         out
     });
-    Some((same.collect(), order))
+    Some(same.collect())
+}
+
+/// Quadros de uma animação do botão "SKINS".
+fn skins_anim(options: &Sheet, selected: bool) -> Option<(Vec<Rgba>, Vec<usize>)> {
+    let (opts, order) = distinct_frames(&options.1, if selected { "options selected" } else { "options idle" });
+    let mut frames = Vec::new();
+    for f in opts {
+        let img = logical_frame(&options.0, f)?;
+        let owner = label_letters(&img, selected, OPTIONS_BLOBS)?;
+        let cut = |l: &[u8]| Glyph::cut(&img, selected, &owner, l);
+        // O P T I(haste e pingo) O N S
+        let (i_, n, s) = (cut(&[3, 4])?, cut(&[6])?, cut(&[7])?);
+        let k = Glyph::k(n.h, n.stem().clamp(4.0, n.h as f32 * 0.4));
+        let outline = outline_width(&img, &nearest(img.w, img.h, &owner))?;
+        frames.push(compose_word(&[&s, &k, &i_, &n, &s], 3, outline, selected)?);
+    }
+    Some((same_size(&frames)?, order))
+}
+
+/// Folha + atlas do botão: animações `skins idle` e `skins selected`.
+fn build_skins(options: &Sheet) -> Option<(Rgba, SparrowAtlas)> {
+    let mut frames: Vec<Rgba> = Vec::new();
+    let mut entries: Vec<(String, usize)> = Vec::new();
+    for (name, selected) in [("skins idle", false), ("skins selected", true)] {
+        let (imgs, order) = skins_anim(options, selected)?;
+        entries.extend(order.iter().enumerate().map(|(n, at)| (format!("{name}{n:04}"), frames.len() + at)));
+        frames.extend(imgs);
+    }
+    pack(&frames, entries)
 }
 
 /// Folha + atlas do botão: animações `online idle` e `online selected`.
@@ -503,6 +568,12 @@ pub fn load(store: &mut dyn TextureStore, png: &Path, xml: &Path) -> Option<Spri
 pub fn load_online(store: &mut dyn TextureStore, options: &(PathBuf, PathBuf), freeplay: &(PathBuf, PathBuf)) -> Option<Sprite2D> {
     let read = |(png, xml): &(PathBuf, PathBuf)| Some((read_png(png)?, SparrowAtlas::from_file(xml).ok()?));
     upload(store, build_online(&read(options)?, &read(freeplay)?)?)
+}
+
+/// Monta e sobe o botão "SKINS" a partir do `png` + `xml` de `mainmenu/options`.
+pub fn load_skins(store: &mut dyn TextureStore, png: &Path, xml: &Path) -> Option<Sprite2D> {
+    let atlas = SparrowAtlas::from_file(xml).ok()?;
+    upload(store, build_skins(&(read_png(png)?, atlas))?)
 }
 
 fn upload(store: &mut dyn TextureStore, (sheet, atlas): (Rgba, SparrowAtlas)) -> Option<Sprite2D> {
@@ -575,5 +646,14 @@ mod tests {
         assert!(build(&Rgba::new(8, 8), &SparrowAtlas::default()).is_none());
         let empty = || (Rgba::new(8, 8), SparrowAtlas::default());
         assert!(build_online(&empty(), &empty()).is_none());
+        assert!(build_skins(&empty()).is_none());
+    }
+
+    #[test]
+    fn the_drawn_k_has_a_stem_and_two_arms() {
+        let k = Glyph::k(60, 14.0);
+        let runs = |y: i32| (0..k.w as i32).filter(|x| k.at(*x, y) >= 0.5 && k.at(x - 1, y) < 0.5).count();
+        assert_eq!([runs(8), runs(30), runs(52)], [2, 1, 2]);
+        assert!(k.h == 60 && k.cover.iter().all(|c| (0.0..=1.0).contains(c)));
     }
 }

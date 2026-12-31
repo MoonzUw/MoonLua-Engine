@@ -88,6 +88,10 @@ impl Art for Disk<'_> {
         Some((file, size))
     }
 
+    fn video_ms(&self, file: &Path) -> Option<f64> {
+        crate::video::length_ms(file)
+    }
+
     fn character(&self, id: &str) -> Option<CharFacts> {
         let d = CharacterData::find_json(id).filter(|d| d.vslice && d.render == RenderKind::Sparrow)?;
         let atlas = self.atlas(crate::assets::find_sparrow(d.sheets().first()?).1?)?;

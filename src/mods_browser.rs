@@ -696,7 +696,7 @@ impl ModsBrowser {
 
     pub fn render(&self, out: &mut RenderList, m: &dyn TextMetrics) {
         out.rect(0.0, 0.0, VIRTUAL_W, VIRTUAL_H, 0x0A0A_12C8);
-        let title = self.choosing.as_ref().map_or("BAIXAR MODS - GAMEBANANA", |f| f.title.as_str());
+        let title = self.choosing.as_ref().map_or(tr("BAIXAR MODS - GAMEBANANA", "GET MODS - GAMEBANANA"), |f| f.title.as_str());
         let room = if self.choosing.is_none() { CATEGORY.0 - LEFT - 20.0 } else { RIGHT - LEFT };
         out.text(FontId::Ui, title, LEFT, 40.0, fit(m, title, 34.0, room), WHITE, Align::Left);
         if self.choosing.is_none() {
@@ -829,7 +829,7 @@ fn choice_line(c: &Choice) -> Line {
             if p.size > 0 {
                 write_size(&mut right, p.size);
             } else {
-                right.push_str("pasta");
+                right.push_str(tr("pasta", "folder"));
             }
             let clean = crate::mod_download::api::clean;
             Line { name: clean(&p.name), right, info: clean(&p.path.to_string_lossy()), ..Line::default() }

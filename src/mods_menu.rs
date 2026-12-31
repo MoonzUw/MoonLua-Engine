@@ -22,7 +22,7 @@ use crate::menu::{c32, menu_backdrop, text_outlined, wrap_index, MenuContext, Me
 use crate::mod_download::net::{CurlHttp, Http};
 use crate::mod_engine::{self, ModEngine};
 use crate::mod_thumb;
-use crate::mod_hub::{HubAction, ModHub};
+use crate::mod_hub::{trip, HubAction, ModHub};
 use crate::mods::{ModInfo, ModManager, MODS_DIR};
 use crate::mods_browser::{BrowserAction, ModsBrowser};
 use crate::render::{VIRTUAL_H, VIRTUAL_W};
@@ -62,6 +62,9 @@ const HUB_OFF: &str = "Ative o mod para abrir os menus dele.";
 const HUB_BROKEN: &str = "Os menus deste mod nao abriram (o motivo esta no terminal). As musicas estao no Freeplay.";
 const NO_PRIORITY: &str = "Este mod ja esta no limite da lista de prioridade.";
 
+/// Onde começa a coluna do ON/OFF.
+const STATE_LEFT: f32 = VIRTUAL_W - 180.0;
+
 /// Miniatura de uma linha.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Thumb {
@@ -82,6 +85,8 @@ struct Row {
     path: PathBuf,
     thumb: Thumb,
     engine: ModEngine,
+    /// Selos a mais: as engines que o manifesto declara em `compat`/`tags`.
+    compat: Vec<ModEngine>,
     enabled: bool,
     /// Tem menus próprios.
     hub: bool,
@@ -91,6 +96,7 @@ impl Row {
     fn new(m: &ModInfo) -> Self {
         let name = if m.global { "mods/ (pasta global)" } else { m.display_name() };
         let description = m.pack.as_ref().and_then(|p| p.description.as_deref()).unwrap_or_default();
+        let mut engines = mod_engine::all(m).into_iter();
         Self {
             initial: name.chars().find(|c| c.is_alphanumeric()).unwrap_or('?').to_uppercase().collect(),
             path: m.path.clone(),
@@ -98,7 +104,8 @@ impl Row {
             thumb: if m.global { Thumb::Missing } else { Thumb::Pending },
             name: one_line(name, MAX_NAME),
             description: one_line(description, MAX_DESCRIPTION),
-            engine: mod_engine::detect(m),
+            engine: engines.next().unwrap_or(ModEngine::Unknown),
+            compat: engines.collect(),
             enabled: m.enabled,
             hub: !m.global && crate::mod_hub::exists(&m.path),
         }
@@ -143,6 +150,17 @@ pub struct ModsState {
     closing: Option<Box<ModHub>>,
     /// Uma música vai abrir no próximo quadro.
     starting: bool,
+    /// A música escolhida, à espera dos adesivos.
+    gate: crate::stickers::Gate<Transition>,
+}
+
+/// A música que `go` abre primeiro.
+fn first_song(go: &Transition) -> Option<(&std::path::Path, std::borrow::Cow<'_, crate::play::SongPick>)> {
+    match go {
+        Transition::StartSong { dir, pick, .. } => Some((dir, std::borrow::Cow::Borrowed(pick))),
+        Transition::StartWeek { songs, .. } => Some((songs.first()?, Default::default())),
+        _ => None,
+    }
 }
 
 impl ModsState {
@@ -172,6 +190,7 @@ impl ModsState {
             resume: false,
             closing: None,
             starting: false,
+            gate: Default::default(),
         };
         s.rebuild_rows();
         s
@@ -296,7 +315,7 @@ impl ModsState {
     /// Relê a pasta de mods: um mod copiado com o jogo aberto já aparece.
     pub fn on_enter(&mut self, ctx: &mut MenuContext) {
         if self.live {
-            self.loaded_roots = assets::mods().mod_roots();
+            self.loaded_roots = assets::installed_mods().mod_roots();
             self.rescan();
         } else {
             self.loaded_roots = self.manager.mod_roots();
@@ -306,9 +325,20 @@ impl ModsState {
         self.updated = false;
         self.asking = None;
         self.starting = false;
+        let back = trip::arrive();
+        self.resume |= back.is_some();
         self.hub = self.resting.take().filter(|_| std::mem::take(&mut self.resume));
         if let Some(h) = &mut self.hub {
             h.refresh();
+        } else if let Some(p) = back {
+            // Os menus recarregaram enquanto a música tocava (outro conjunto de mods): abre de novo, no mesmo lugar.
+            if let Some(i) = self.manager.all().iter().position(|m| m.folder == p.folder) {
+                self.selected = i;
+                self.open_hub(ctx);
+            }
+            if let Some(h) = &mut self.hub {
+                h.go_to(&p);
+            }
         }
         self.lerp_selected = self.selected as f32;
         ctx.audio.start_music();
@@ -388,7 +418,22 @@ impl ModsState {
             return Transition::Stay;
         }
         if let Some(h) = &mut self.hub {
-            return match h.update(input, dt, ctx) {
+            // Uma música espera os adesivos cobrirem a tela, com o mapa ainda nela.
+            let action = match self.gate.poll() {
+                Some(None) => HubAction::Stay,
+                Some(Some(go)) => HubAction::Start(go),
+                None => match h.update(input, dt, ctx) {
+                    HubAction::Start(go) => match first_song(&go) {
+                        Some((dir, pick)) => {
+                            crate::stickers::about_dir(dir, &pick);
+                            self.gate.hold(go).map_or(HubAction::Stay, HubAction::Start)
+                        }
+                        None => HubAction::Start(go),
+                    },
+                    other => other,
+                },
+            };
+            return match action {
                 HubAction::Stay => Transition::Stay,
                 HubAction::Close => {
                     // A arte volta para o `store` na próxima sincronia.
@@ -396,6 +441,10 @@ impl ModsState {
                     Transition::Stay
                 }
                 HubAction::Start(t) => {
+                    if let Some(m) = self.manager.all().get(self.selected) {
+                        let place = h.place(&m.folder);
+                        if t == Transition::Options { trip::visit(place) } else { trip::leave(place) }
+                    }
                     self.resting = self.hub.take();
                     self.starting = true;
                     t
@@ -549,8 +598,16 @@ impl ModsState {
 
     fn render_row(&self, ctx: &MenuContext, out: &mut RenderList, m: &dyn TextMetrics, i: usize, row: &Row, y: f32) {
         const H: f32 = 76.0;
-        /// Maior largura do nome: sobra espaço para o selo e o ON/OFF.
+        /// Maior largura do nome: sobra espaço para um selo e o ON/OFF.
         const NAME_W: f32 = 640.0;
+        const BADGE: f32 = 24.0;
+        const BADGE_H: f32 = 32.0;
+        /// Entre um selo e o próximo.
+        const GAP: f32 = 12.0;
+        let badge_w = |e: ModEngine| m.measure(FontId::Ui, BADGE, e.label()) + 24.0;
+        // Os selos a mais tomam o espaço do nome só na linha deles; o ON/OFF fica na coluna de sempre.
+        let extra: f32 = row.compat.iter().map(|e| badge_w(*e) + GAP).sum();
+        let name_room = if extra > 0.0 { (STATE_LEFT - (72.0 + 20.0 + H + 24.0) - 24.0 - badge_w(row.engine) - extra).clamp(120.0, NAME_W) } else { NAME_W };
         let active = i == self.selected;
         let alpha = if active { 1.0 } else { 0.6 };
         let x = 72.0 + if active { 20.0 } else { 0.0 };
@@ -564,25 +621,28 @@ impl ModsState {
         let color = if row.enabled { Color::new(1.0, 1.0, 1.0, alpha) } else { Color::new(0.6, 0.6, 0.66, alpha) };
         let name_w = if ctx.alphabet.covers(&row.name) {
             let full = ctx.alphabet.width(m, &row.name, 50.0);
-            let h = if full > NAME_W { 50.0 * NAME_W / full } else { 50.0 };
+            let h = if full > name_room { 50.0 * name_room / full } else { 50.0 };
             ctx.alphabet.draw(out, m, &row.name, x, y + (H - h) / 2.0, h, color, 0.0);
-            full.min(NAME_W)
+            full.min(name_room)
         } else {
-            let size = fit(m, &row.name, 44.0, NAME_W);
+            let size = fit(m, &row.name, 44.0, name_room);
             text_outlined(out, &row.name, x, y + H / 2.0 + size * 0.28, size, color, 0.0);
             m.measure(FontId::Ui, size, &row.name)
         };
 
-        // Selo da engine logo depois do nome.
-        const BADGE: f32 = 24.0;
-        const BADGE_H: f32 = 32.0;
-        let label = row.engine.label();
-        let (bx, by) = (x + name_w + 24.0, y + (H - BADGE_H) / 2.0);
-        let bw = m.measure(FontId::Ui, BADGE, label) + 24.0;
+        // Selo da engine logo depois do nome, e os das que ele também declara.
+        let (mut bx, by) = (x + name_w + 24.0, y + (H - BADGE_H) / 2.0);
         let a = alpha_byte(alpha);
-        out.rect(bx - 2.0, by - 2.0, bw + 4.0, BADGE_H + 4.0, a);
-        out.rect(bx, by, bw, BADGE_H, (row.engine.badge_color() & 0xFFFF_FF00) | a);
-        out.text(FontId::Ui, label, bx + bw / 2.0, by + BADGE_H / 2.0 + 7.0, BADGE, 0xFFFF_FF00 | a, Align::Center);
+        for e in std::iter::once(row.engine).chain(row.compat.iter().copied()) {
+            let bw = badge_w(e);
+            if e != row.engine && bx + bw > STATE_LEFT {
+                break;
+            }
+            out.rect(bx - 2.0, by - 2.0, bw + 4.0, BADGE_H + 4.0, a);
+            out.rect(bx, by, bw, BADGE_H, (e.badge_color() & 0xFFFF_FF00) | a);
+            out.text(FontId::Ui, e.label(), bx + bw / 2.0, by + BADGE_H / 2.0 + 7.0, BADGE, 0xFFFF_FF00 | a, Align::Center);
+            bx += bw + GAP;
+        }
 
         let (state, state_color) = if row.enabled {
             ("ON", Color::new(0.55, 1.0, 0.55, alpha))
@@ -755,6 +815,32 @@ mod tests {
         out.begin(LOGICAL_HD);
         s.render(&ctx, &mut out, &Mono);
         assert_eq!(out.capacities(), caps);
+    }
+
+    #[test]
+    fn a_tagged_mod_gets_one_more_badge_and_the_others_do_not_move() {
+        let t = Tmp::new("selos");
+        let ctx = MenuContext::new(MenuAudio::silent());
+        let texts = |s: &ModsState| {
+            let mut out = RenderList::default();
+            out.begin(LOGICAL_HD);
+            s.render(&ctx, &mut out, &Mono);
+            out.cmds().iter().filter_map(|c| if let RenderCmd::Text { start, len, x, y, .. } = c { Some((out.text_of(*start, *len).to_owned(), *x, *y)) } else { None }).collect::<Vec<_>>()
+        };
+        let before = texts(&ModsState::detached(ModManager::discover(&t.0)));
+        let long = "Um nome bem comprido que quase encosta no fim";
+        std::fs::write(t.0.join("mods/B/_polymod_meta.json"), format!(r#"{{"title":"{long}","compat":"NightmareVision"}}"#)).expect("meta");
+        let after = texts(&ModsState::detached(ModManager::discover(&t.0)));
+        let nmv = after.iter().find(|x| x.0 == "NightmareVision").expect("selo");
+        let half = nmv.0.len() as f32 * 24.0 * 0.5 / 2.0 + 12.0;
+        assert!(nmv.1 + half <= STATE_LEFT, "não encosta no ON/OFF: {}", nmv.1);
+        let own = after.iter().find(|x| x.0 == "V-Slice").expect("selo da engine");
+        assert!(own.1 < nmv.1 && own.2 == nmv.2);
+        // As outras linhas e o ON/OFF de todas: iguais.
+        for want in ["Mod Alfa", "Psych", "Desconhecida", "ON"] {
+            let of = |v: &[(String, f32, f32)]| v.iter().filter(|x| x.0 == want).cloned().collect::<Vec<_>>();
+            assert_eq!(of(&before), of(&after), "{want}");
+        }
     }
 
     #[test]

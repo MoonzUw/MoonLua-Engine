@@ -295,6 +295,7 @@ impl OnlineState {
     }
 
     pub fn on_enter(&mut self, ctx: &mut MenuContext) {
+        crate::mod_hub::trip::forget();
         let base = crate::assets::songs_dir();
         let mut songs = crate::song::discover_songs_with_mods(&base);
         order_by_weeks(&mut songs, &crate::song::active_weeks());
@@ -459,6 +460,7 @@ impl OnlineState {
 
     /// Uma vez por frame. Nunca espera a rede.
     pub fn update(&mut self, input: &MenuInput, dt: f32, ctx: &mut MenuContext, settings: &mut Settings, save: &SaveData) -> Transition {
+        crate::settings::catch_up(settings);
         ctx.online.tick(dt);
         if self.seen != ctx.online.revision() {
             self.follow(&ctx.online);

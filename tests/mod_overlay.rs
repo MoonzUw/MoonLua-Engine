@@ -145,7 +145,7 @@ fn select_reads_what_psych_and_vslice_mods_bring() {
     }
     write(format!("{p}/data/big-fight/big-fight-dialogue.json"), r#"{"dialogue":[]}"#);
     write(format!("{p}/songs/big-fight/Inst.ogg"), "x");
-    write(format!("{p}/weeks/w.json"), r#"{"songs":[["Big Fight","rival",[1,2,3]]],"storyName":"Rivals","weekName":"W"}"#);
+    write(format!("{p}/weeks/w.json"), r#"{"songs":[["Big Fight","rival",[1,2,3]]],"storyName":"Rivals","weekName":"W","difficulties":"Normal, Insane"}"#);
     write(format!("{p}/images/icons/icon-rival.png"), "x");
     // Sem semana: título e oponente saem do chart; o ícone, do JSON do oponente.
     write(format!("{p}/data/solta/solta.json"), chart.replace("\"dad\",\n    \"gfVersion", "\"boss\",\n    \"gfVersion"));

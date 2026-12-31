@@ -272,6 +272,54 @@ pub fn hooks_of_keys(text: &str) -> Vec<&'static str> {
     ["stepHit", "beatHit", "measureHit"].into_iter().filter(|h| hook(h)).collect()
 }
 
+/// Palavras que um quadro só pergunta com alguém jogando.
+const OF_THE_MATCH: [&str; 3] = ["health", "songMisses", "songScore"];
+
+/// Os ganchos de um script do NightmareVision que dependem de quem joga, pelos nomes com que são chamados: o acerto e o erro, o quadro
+/// e as batidas que usam o que eles mudam, e, com `keyed`, os que usam o que uma tecla mudou.
+///
+/// O quadro que só pergunta teclas fica também na carga: sem ninguém apertar, ela segue o caminho em que o script desiste de esperar.
+pub fn hooks_of_night(text: &str, keyed: bool) -> Vec<&'static str> {
+    const MATCH: [&str; 2] = ["goodNoteHit", "noteMiss"];
+    const FRAMES: [(&str, &str); 2] = [("onUpdate", "update"), ("onUpdatePost", "postUpdate")];
+    const BEATS: [(&str, &str); 3] = [("onStepHit", "stepHit"), ("onBeatHit", "beatHit"), ("onSectionHit", "measureHit")];
+    let text = bare(text);
+    let all = bodies(&text);
+    let body = |name: &str| all.iter().filter(|b| b.0 == name).map(|b| &text[b.1.clone()]).collect::<String>();
+    let mentions = |body: &str, names: &[&str]| names.iter().any(|n| {
+        let part = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+        body.match_indices(n).any(|(i, _)| !part(body[..i].chars().next_back()) && !part(body[i + n.len()..].chars().next()))
+    });
+    let vars: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("var ").map(word)).filter(|n| !n.is_empty()).collect();
+    // As variáveis do script a que `body` dá um valor.
+    let sets = |body: &str| -> Vec<&str> {
+        let set = |name: &str| body.match_indices(name).any(|(i, _)| {
+            let alone = !body[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '.');
+            let after = body[i + name.len()..].trim_start();
+            let given = after.starts_with('=') && !after.starts_with("==");
+            alone && (given || [".push(", "++", "--", "+=", "-=", "*=", "/="].iter().any(|o| after.starts_with(o)))
+        });
+        vars.iter().copied().filter(|n| set(n)).collect()
+    };
+    let mut out: Vec<&'static str> = MATCH.into_iter().filter(|n| !body(n).is_empty()).collect();
+    let felt = sets(&MATCH.map(body).concat());
+    let asks = |b: &str| b.contains("FlxG.keys.") || b.contains("controls.");
+    for (theirs, ours) in FRAMES {
+        let b = body(theirs);
+        if mentions(&b, &felt) || mentions(&b, &OF_THE_MATCH) && !asks(&b) {
+            out.push(ours);
+        }
+    }
+    let pressed = if keyed { sets(&FRAMES.map(|f| body(f.0)).into_iter().filter(|b| asks(b)).collect::<String>()) } else { Vec::new() };
+    for (theirs, ours) in BEATS {
+        let b = body(theirs);
+        if mentions(&b, &felt) || mentions(&b, &pressed) {
+            out.push(ours);
+        }
+    }
+    out
+}
+
 /// As teclas do macroquad de agora: seguradas e apertadas.
 pub fn from_macroquad() -> Taps {
     use macroquad::prelude::{is_key_down, is_key_pressed, is_key_released, KeyCode as K};
@@ -374,5 +422,16 @@ mod tests {
         let text = "var n = 0; \nvar outro = 1;\nfunction update() { if (FlxG.keys.justPressed.TAB) { n++; new FlxTimer().start(0.1, vira); } }\nfunction vira() {}\nfunction measureHit(m) { if (n < 3) vira(); }\nfunction beatHit(b) { outro = b; }\nfunction stepHit(s) vira();";
         assert_eq!(hooks_of_keys(text), ["stepHit", "measureHit"]);
         assert!(hooks_of_keys("function update() {} function beatHit(b) { x(); }").is_empty());
+    }
+
+    #[test]
+    fn a_nightmare_hook_goes_live_only_when_the_match_reaches_it() {
+        let drain = "var acido = 0;\nfunction goodNoteHit(n) { acido += 1; }\nfunction onUpdate(d) { game.health -= acido * d; }\nfunction onBeatHit() { nuvem.play(); }";
+        assert_eq!(hooks_of_night(drain, false), ["goodNoteHit", "update"]);
+        let dodge = "var fugiu = true;\nfunction onUpdate(d) { if (FlxG.keys.justPressed.SPACE) fugiu = true; }\nfunction onBeatHit() { if (!fugiu) game.health -= 1; }";
+        assert_eq!(hooks_of_night(dodge, true), ["beatHit"], "o quadro que só pergunta teclas também anda na carga");
+        assert!(hooks_of_night("var x = 0;\nfunction onUpdate(d) { x += d; healthBar.y = 1; }\nfunction onBeatHit() { x = 0; }", false).is_empty());
+        assert_eq!(hooks_of_night("function onUpdate(d) { overlay.alpha = 1 - game.health; }", false), ["update"]);
+        assert!(hooks_of_night("", true).is_empty());
     }
 }

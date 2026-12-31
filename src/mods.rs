@@ -58,6 +58,7 @@ use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
 use crate::assets;
+use crate::mod_engine::Tags;
 use crate::script_entry::{self, ScriptEntry};
 use crate::settings::{ModPref, ModPrefs};
 
@@ -205,10 +206,32 @@ pub fn data_file(root: &Path, rel: &str) -> Option<PathBuf> {
     over.or_else(|| assets::find_case_insensitive(&content_root(root), rel)).filter(|p| p.is_file())
 }
 
+/// As etiquetas dos manifestos do mod em `path`: os do overlay primeiro. Um que não se lê já deu o aviso dele na descoberta.
+fn read_tags(path: &Path) -> Tags {
+    let mut tags = Tags::default();
+    for dir in overlay_of(path).into_iter().chain([path.to_path_buf()]) {
+        for file in [PACK_JSON, POLYMOD_META, CODENAME_META].map(|f| dir.join(f)) {
+            if std::fs::metadata(&file).is_ok_and(|m| m.is_file() && m.len() <= MAX_META_BYTES)
+                && let Some(v) = assets::read_text(&file).ok().and_then(|t| crate::json::from_str::<serde_json::Value>(t.trim_start_matches('\u{feff}')).ok())
+            {
+                tags.read(&v);
+            }
+        }
+    }
+    tags
+}
+
+/// O mod em `path` saiu de um jogo completo (`imported_from_executable`) e não tem música nenhuma?
+fn lost_songs(path: &Path) -> bool {
+    let imported = || assets::read_text(path.join(CODENAME_META)).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).is_some_and(|v| v["imported_from_executable"] == true);
+    let songs = |r: &PathBuf| assets::find_case_insensitive(r, "songs").is_some_and(|d| !assets::visible_dirs(&d).is_empty());
+    path.join(CODENAME_META).is_file() && imported() && !roots_of(path).iter().any(songs)
+}
+
 /// Um arquivo que é da engine, e não do autor do mod.
 fn is_engine_file(rel: &Path) -> bool {
     let name = rel.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-    name == "encounters.json" || name.ends_with(".encounters.json") || name == crate::note_kinds::FILE || name == crate::event_hooks::FILE || name == crate::song_cast::FILE || name == "modifiers.json" || name == crate::video::FILE || name == crate::hud_theme::FILE || name == crate::gimmicks::FILE || name == crate::mod_hub::data::FILE
+    name == "encounters.json" || name.ends_with(".encounters.json") || name == crate::note_kinds::FILE || name == crate::note_fx::FILE || name == crate::event_hooks::FILE || name == crate::song_cast::FILE || name == "modifiers.json" || name == crate::video::FILE || name == crate::hud_theme::FILE || name == crate::gimmicks::FILE || name == crate::mod_hub::data::FILE || name == crate::skins::FILE
 }
 
 /// Antes de trocar `old` por `new`: copia para o overlay os arquivos da engine que só existem na versão antiga. O que já está no
@@ -318,7 +341,7 @@ impl SongMeta {
             bpm,
             difficulties,
             color: text("color"),
-            icon: text("icon"),
+            icon: text("icon").or_else(|| text("freeplayIcon")),
             needs_voices: v.get("needsVoices").and_then(|b| b.as_bool()),
             inst_suffix: text("instSuffix"),
             vocals_suffix: text("vocalsSuffix"),
@@ -355,6 +378,8 @@ pub struct ModInfo {
     pub global: bool,
     /// `true` para `content/<mod>/` (NightmareVision).
     pub content: bool,
+    /// O que o manifesto (ou o do overlay) declara: engine, compatibilidade e que mods ele muda.
+    pub tags: Tags,
 }
 
 impl ModInfo {
@@ -421,13 +446,15 @@ pub struct ModManager {
     game_root: PathBuf,
     /// Todos os mods em ordem de prioridade (maior primeiro), desativados inclusos.
     mods: Vec<ModInfo>,
+    /// Quantos dos primeiros de `mods` são o dono da música e os que o mudam ([`for_song`](Self::for_song)). 0 = fora de uma música.
+    inner: usize,
     warnings: Vec<String>,
 }
 
 impl ModManager {
     /// Só o base (`assets/`), sem mods.
     pub fn base_only(game_root: impl Into<PathBuf>) -> Self {
-        Self { game_root: game_root.into(), mods: Vec::new(), warnings: Vec::new() }
+        Self { game_root: game_root.into(), mods: Vec::new(), inner: 0, warnings: Vec::new() }
     }
 
     /// Descobre os mods de `game_root/mods/`. Nunca falha.
@@ -458,7 +485,7 @@ impl ModManager {
         }
         me.discover_content();
         if GLOBAL_CONTENT_DIRS.iter().any(|d| mods_dir.join(d).is_dir()) {
-            me.mods.push(ModInfo { folder: String::new(), path: mods_dir, enabled: true, pack: None, global: true, content: false });
+            me.mods.push(ModInfo { folder: String::new(), path: mods_dir, enabled: true, pack: None, global: true, content: false, tags: Tags::default() });
         }
         me
     }
@@ -503,6 +530,22 @@ impl ModManager {
         }
         // Ordenação estável: os não listados preservam a ordem entre si.
         self.mods.sort_by_cached_key(|m| (m.global, rank(&m.id()).unwrap_or(usize::MAX)));
+    }
+
+    /// Como os mods ficam durante uma música do mod em `dir`: ele na frente, e os outros atrás na ordem de sempre, para que um arquivo
+    /// de mesmo nome de outro mod não entre no lugar do dele. Quem está acima e declara que muda este mod ([`Tags::patches`]) continua
+    /// acima. Mod desligado, a `mods/` global ou desconhecido: `None`, a ordem de sempre.
+    pub fn for_song(&self, dir: &Path) -> Option<Self> {
+        use crate::mod_identity::canonical;
+        let at = self.mods.iter().position(|m| m.enabled && !m.global && m.path.starts_with(dir))?;
+        let owner = &self.mods[at];
+        let names = [canonical(&owner.folder), canonical(owner.display_name())];
+        let is_owner = |p: &String| p.eq_ignore_ascii_case(&owner.folder) || names.iter().any(|n| !n.is_empty() && *n == canonical(p));
+        let mut mods: Vec<ModInfo> = self.mods[..at].iter().filter(|m| m.enabled && m.tags.patches.iter().any(is_owner)).cloned().collect();
+        mods.push(owner.clone());
+        let inner = mods.len();
+        mods.extend(self.mods.iter().filter(|m| !mods[..inner].iter().any(|i| i.id() == m.id())).cloned().collect::<Vec<_>>());
+        Some(Self { mods, inner, ..self.clone() })
     }
 
     /// Estado atual como [`ModPrefs`]. Entradas de `old` cujo mod não está mais no disco são mantidas no fim: um mod
@@ -585,12 +628,15 @@ impl ModManager {
     }
 
     /// Remendos `_merge/<rel>` dos mods ativos (ex.: `data/characters/bf.json`), na ordem de aplicação: da **menor**
-    /// para a **maior** prioridade, então o mod do topo escreve por último. Sem `_merge/`: vazio.
+    /// para a **maior** prioridade, então o mod do topo escreve por último. Sem `_merge/`: vazio. Durante a música de um mod que tem o próprio
+    /// `rel`, só valem os dele e os de quem o muda.
     pub fn merge_files(&self, rel: &str) -> Vec<PathBuf> {
-        let Some(rel) = clean_rel(rel) else { return Vec::new() };
-        let rel = format!("{MERGE_DIR}/{rel}");
+        let Some(clean) = &clean_rel(rel) else { return Vec::new() };
+        let rel = format!("{MERGE_DIR}/{clean}");
+        let owned = self.mods[..self.inner].iter().any(|m| m.roots().any(|r| assets::find_case_insensitive(&r, clean).is_some()));
+        let mods = if owned { &self.mods[..self.inner] } else { &self.mods[..] };
         let mut out: Vec<PathBuf> =
-            self.active().filter_map(|m| assets::find_case_insensitive(&m.path, &rel)).filter(|p| p.is_file()).collect();
+            mods.iter().filter(|m| m.enabled).filter_map(|m| assets::find_case_insensitive(&m.path, &rel)).filter(|p| p.is_file()).collect();
         out.reverse();
         out
     }
@@ -784,7 +830,15 @@ impl ModManager {
             }
         });
         let pack = pack.or_else(|| self.read_polymod_meta(&path)).or_else(|| self.read_codename_meta(&path));
-        ModInfo { folder, path, enabled, pack, global: false, content: false }
+        let tags = read_tags(&path);
+        if enabled && lost_songs(&path) {
+            self.warn(format!(
+                "[mods] WARN: `{folder}` foi importado de um jogo completo e não tem nenhuma música em {}/songs/. Se o jogo tem músicas, \
+                 reinstale o mod: importações antigas deixavam de fora a pasta {CONTENT_DIR}/",
+                path.display()
+            ));
+        }
+        ModInfo { folder, path, enabled, pack, global: false, content: false, tags }
     }
 
     /// `_polymod_meta.json` (V-Slice): `title` e `description` viram um [`ModPack`].
@@ -1392,6 +1446,58 @@ mod tests {
         assert!(m.merge_files("data/characters/gf.json").is_empty());
         assert!(m.merge_files("../x").is_empty());
         assert!(ModManager::base_only(&t.0).merge_files(rel).is_empty());
+    }
+
+    #[test]
+    fn a_song_sees_its_own_mod_first_and_then_the_usual_order() {
+        let t = Tmp::new("song");
+        for m in ["remendo", "vizinho", "dono", "fim"] {
+            t.file(&format!("mods/{m}/images/a.png"), m);
+            t.file(&format!("mods/{m}/_merge/data/a.json"), "[]");
+        }
+        t.file("mods/dono/data/a.json", "{}");
+        t.file("mods/vizinho/images/b.png", "b");
+        t.file("mods/vizinho/custom_events/E.lua", "");
+        t.file("mods/dono/custom_events/E.lua", "");
+        t.file("mods/remendo/_polymod_meta.json", r#"{"title":"R","dependencies":{"Dono":"1.0.0"}}"#);
+        t.file("assets/images/c.png", "c");
+        t.file("modsList.txt", "vizinho|1\nremendo|1\ndono|1\nfim|1\n");
+        let m = ModManager::discover(&t.0);
+        let s = m.for_song(&t.0.join("mods/dono")).expect("mod ligado");
+        assert_eq!(active_names(&s), ["remendo", "dono", "vizinho", "fim"]);
+        assert_eq!(names(&m.custom_event("E")), ["vizinho:E.lua"]);
+        assert_eq!(names(&s.custom_event("E")), ["dono:E.lua"]);
+        // O que ele não tem vem dos outros e, por fim, do jogo.
+        assert_eq!(s.resolve("images/b.png"), Some(t.0.join("mods/vizinho/images/b.png")));
+        assert_eq!(s.resolve("images/c.png"), Some(t.0.join("assets/images/c.png")));
+        // Os remendos dos vizinhos não mexem no arquivo dele; num do jogo valem todos.
+        let who = |v: Vec<PathBuf>| v.iter().filter_map(|p| p.strip_prefix(t.0.join("mods")).ok()?.iter().next()?.to_str().map(str::to_owned)).collect::<Vec<_>>();
+        assert_eq!(who(s.merge_files("data/a.json")), ["dono", "remendo"]);
+        assert_eq!(who(m.merge_files("data/a.json")), ["fim", "dono", "remendo", "vizinho"]);
+        t.file("mods/fim/_merge/data/b.json", "[]");
+        assert_eq!(who(s.merge_files("data/b.json")), ["fim"]);
+        // Desligado ou desconhecido: a ordem de sempre.
+        assert!(m.for_song(&t.0.join("mods/nada")).is_none());
+        t.file("modsList.txt", "dono|0\n");
+        assert!(ModManager::discover(&t.0).for_song(&t.0.join("mods/dono")).is_none());
+    }
+
+    #[test]
+    fn tags_come_from_any_manifest_and_the_overlay_wins() {
+        let t = Tmp::new("tags");
+        t.file("mods/A/pack.json", r#"{"name":"A","engine":"Psych","compat":["NightmareVision"]}"#);
+        t.file("mods/B/_polymod_meta.json", r#"{"title":"B","tags":["nmv"]}"#);
+        t.file("mods/C/meta.json", r#"{"name":"C","engine":"NightmareVision"}"#);
+        t.file("mods/D/images/x.png", "");
+        t.file("mods/.overlay/D/pack.json", r#"{"engine":"NightmareVision"}"#);
+        let m = ModManager::discover(&t.0);
+        use crate::mod_engine::{all, ModEngine as E};
+        let of = |n: &str| all(m.all().iter().find(|i| i.folder == n).expect("mod"));
+        assert_eq!(of("A"), [E::Psych, E::NightmareVision]);
+        assert_eq!(of("B"), [E::VSlice, E::NightmareVision]);
+        assert_eq!(of("C"), [E::NightmareVision]);
+        assert_eq!(of("D"), [E::NightmareVision]);
+        assert!(m.warnings().is_empty());
     }
 
     #[test]

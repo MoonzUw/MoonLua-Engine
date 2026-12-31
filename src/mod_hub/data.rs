@@ -4,6 +4,7 @@
 //! Arquivo ausente: o mod não tem menu próprio na engine. Peça com defeito (um item da loja que não se lê, uma ficha sem imagem): ela
 //! sai da lista com um `[hub] WARN`, e o resto continua.
 
+use super::map::Map;
 use crate::mod_identity::Identity;
 use crate::settings::config_dir;
 use crate::storage;
@@ -78,6 +79,46 @@ pub struct Shop {
     pub panel: String,
     pub music: String,
     pub gifts: BTreeMap<String, Gift>,
+    /// O vendedor compra de volta. Ausente = não.
+    pub sell: Option<Sell>,
+}
+
+/// Vender o que se comprou.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Sell {
+    /// Quanto do preço pago ele devolve, 0 a 1.
+    pub rate: f64,
+}
+
+impl Default for Sell {
+    fn default() -> Self {
+        Self { rate: 0.5 }
+    }
+}
+
+/// Alguém que aparece uma vez e oferece alguma coisa (o vendedor de cartuchos).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Encounter {
+    /// Como ele se chama no menu.
+    pub name: String,
+    /// Aparece quando esta música é terminada. Vazio = desde o começo.
+    pub after: String,
+    /// Parado, e enquanto pergunta.
+    pub art: Art,
+    pub asking: Art,
+    /// Moldura da fala.
+    pub panel: String,
+    pub music: String,
+    /// O que ele diz antes da resposta; a última é a pergunta.
+    pub lines: Vec<String>,
+    /// O que ele diz a quem aceita e a quem recusa.
+    pub yes: String,
+    pub no: String,
+    pub yes_sound: String,
+    pub no_sound: String,
+    pub gift: Gift,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -98,8 +139,45 @@ pub struct Dex {
     pub frame: String,
     pub page: String,
     pub music: String,
-    /// Número da ficha -> música que a revela. Fora daqui, ela está sempre à vista.
+    /// Número da ficha -> música do personagem. Fora daqui, ela está sempre à vista.
     pub songs: BTreeMap<String, String>,
+    /// O que revela uma ficha.
+    pub reveal: Reveal,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Reveal {
+    /// Terminar a música do personagem.
+    #[default]
+    Finish,
+    /// Ter a música na lista, terminada ou comprada.
+    Unlock,
+    /// Nada: todas à vista.
+    Always,
+}
+
+/// A tela de créditos. Os nomes vêm do arquivo do mod, e os daqui entram depois deles.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Credits {
+    /// O XML de créditos da Codename (`<credit name= desc= url=/>`, com `<menu name=>` como título de um grupo) ou um JSON com a mesma lista
+    /// que `people`.
+    pub file: String,
+    pub people: Vec<Person>,
+    pub music: String,
+    /// Fundo da tela.
+    pub back: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Person {
+    pub name: String,
+    pub about: String,
+    pub url: String,
+    /// Um título, e não alguém.
+    pub heading: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -117,6 +195,9 @@ pub struct HubFile {
     pub shop: Option<Shop>,
     pub songs: Option<Songs>,
     pub dex: Option<Dex>,
+    pub map: Option<Map>,
+    pub encounter: Option<Encounter>,
+    pub credits: Option<Credits>,
 }
 
 impl HubFile {
@@ -159,6 +240,7 @@ pub struct Lines {
     pub idle: Vec<String>,
     pub buy: Vec<String>,
     pub poor: Vec<String>,
+    pub sell: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -187,6 +269,7 @@ pub struct Content {
     /// `(pasta, nome)`.
     pub songs: Vec<(String, String)>,
     pub entries: Vec<Entry>,
+    pub credits: Vec<Person>,
 }
 
 /// Um caminho que fica dentro do mod.
@@ -213,6 +296,41 @@ fn number(v: &serde_json::Value, k: &str) -> Option<f64> {
     v.get(k).and_then(|n| n.as_f64().or_else(|| n.as_str()?.trim().parse().ok())).filter(|n| n.is_finite())
 }
 
+/// Os créditos de um XML da Codename, na ordem do arquivo. Um trecho que não se lê encerra a lista no que já se leu.
+fn credits_of_xml(xml: &str) -> Vec<Person> {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_str(xml);
+    let mut out = Vec::new();
+    while let Ok(e) = reader.read_event() {
+        let tag = match &e {
+            Event::Start(t) | Event::Empty(t) => t,
+            Event::Eof => break,
+            _ => continue,
+        };
+        let heading = match tag.name().as_ref() {
+            "credit" => false,
+            "menu" => true,
+            _ => continue,
+        };
+        let word = |keys: &[&str]| {
+            let found = keys.iter().find_map(|k| tag.try_get_attribute(k).ok().flatten());
+            found.and_then(|a| Some(quick_xml::escape::unescape(&a.value).ok()?.trim().to_owned())).unwrap_or_default()
+        };
+        out.push(Person { name: word(&["name"]), about: word(&["desc", "description"]), url: word(&["url"]), heading });
+    }
+    out
+}
+
+/// O que se mostra de alguém: um texto sem fim ou um endereço que não é `https` não entram.
+fn checked(mut p: Person) -> Option<Person> {
+    let cut = |s: &str, n: usize| s.trim().chars().filter(|c| !c.is_control()).take(n).collect::<String>();
+    (p.name, p.about, p.url) = (cut(&p.name, 80), cut(&p.about, 600), cut(&p.url, 300));
+    if !p.url.starts_with("https://") {
+        p.url.clear();
+    }
+    (!p.name.is_empty()).then_some(p)
+}
+
 /// `10Coisa` vem depois de `9Outra`.
 fn natural(name: &str) -> (u32, String) {
     let digits: String = name.chars().take_while(char::is_ascii_digit).collect();
@@ -229,7 +347,15 @@ fn songs_of_week(xml: &str) -> Vec<String> {
 impl Content {
     /// `None` = o mod em `root` não tem menus próprios, ou não sobrou nada deles.
     pub fn load(root: &Path) -> Option<Self> {
-        let file = HubFile::of_mod(root)?;
+        let mut file = HubFile::of_mod(root)?;
+        if file.map.as_mut().is_some_and(|m| !m.check()) {
+            warn(Path::new(FILE), "o mapa não tem imagem ou não leva a lugar nenhum");
+            file.map = None;
+        }
+        if file.encounter.as_ref().is_some_and(|e| e.gift == Gift::default() || e.lines.is_empty()) {
+            warn(Path::new(FILE), "o encontro não tem fala ou não dá nada");
+            file.encounter = None;
+        }
         let mut c = Self { root: crate::mods::content_root(root), ..Self::default() };
         c.weeks = file.weeks.iter().flat_map(|w| w.list.iter().map(move |r| (w, r))).filter_map(|(w, r)| c.week(w, r)).collect();
         if let Some(s) = &file.shop {
@@ -237,7 +363,14 @@ impl Content {
         }
         c.songs = file.songs.iter().flat_map(|s| c.songs_of(s)).collect();
         c.entries = file.dex.iter().flat_map(|d| c.entries_of(d)).collect();
+        c.credits = file.credits.iter().flat_map(|k| c.credits_of(k)).collect();
         c.file = file;
+        // Sem a imagem dele, o mapa seria um passeio no escuro: as telas continuam na lista.
+        let lost = c.file.map.as_ref().map(|m| format!("images/{}.png", m.image)).filter(|i| c.find(i).is_none());
+        if let Some(i) = lost {
+            warn(Path::new(&i), "o mapa não tem imagem");
+            c.file.map = None;
+        }
         let empty = c.weeks.is_empty() && c.items.is_empty() && c.songs.is_empty() && c.entries.is_empty();
         if empty {
             crate::song::warn_once(format!("[hub] WARN mod=\"{}\" motivo=\"nenhuma tela de data/{FILE} tem o que mostrar\" ação=\"valem os menus da engine\"", root.display()));
@@ -285,12 +418,30 @@ impl Content {
         files.iter().filter_map(read).collect()
     }
 
+    /// Sem o arquivo (ou com ele estragado) ficam os de `people`; sem nenhum, a tela diz que não há.
+    fn credits_of(&self, k: &Credits) -> Vec<Person> {
+        let read = |rel: &str| -> Result<Vec<Person>, String> {
+            let path = self.find(rel).ok_or("não existe")?;
+            if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_FILE) {
+                return Err("é grande demais".into());
+            }
+            let text = crate::assets::read_text(&path).map_err(|e| e.to_string())?;
+            let text = text.trim_start_matches('\u{feff}');
+            if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) {
+                return crate::json::from_str(text).map_err(|e| e.to_string());
+            }
+            Some(credits_of_xml(text)).filter(|p| !p.is_empty()).ok_or_else(|| "não tem nenhum `<credit>`".to_owned())
+        };
+        let own = if k.file.is_empty() { Vec::new() } else { read(&k.file).map_err(|e| warn(Path::new(&k.file), &e)).unwrap_or_default() };
+        own.into_iter().chain(k.people.iter().cloned()).filter_map(checked).take(MAX_ENTRIES).collect()
+    }
+
     fn lines_of(&self, s: &Shop) -> Lines {
         let Some(p) = self.find(&s.lines) else { return Lines::default() };
         let v = read_json(&p).map_err(|e| warn(&p, &e)).unwrap_or_default();
         let v = v.get("shopLines").unwrap_or(&v);
         let list = |k: &str| v.get(k).and_then(|l| l.as_array()).into_iter().flatten().filter_map(|t| t.as_str()).map(|t| t.chars().take(300).collect()).take(MAX_ENTRIES).collect();
-        Lines { idle: list("idleLines"), buy: list("buyLines"), poor: list("poorLines") }
+        Lines { idle: list("idleLines"), buy: list("buyLines"), poor: list("poorLines"), sell: list("sellLines") }
     }
 
     fn songs_of(&self, s: &Songs) -> Vec<(String, String)> {
@@ -363,6 +514,12 @@ pub struct Book {
     pub money: i64,
     pub songs: BTreeMap<String, Unlock>,
     pub weeks: BTreeSet<String>,
+    /// Músicas terminadas pelo menos uma vez, em minúsculas.
+    pub done: BTreeSet<String>,
+    /// O que foi comprado, e por quanto.
+    pub bought: BTreeMap<String, i64>,
+    /// O encontro já aconteceu (e foi recusado, se o que ele dá não está aqui).
+    pub met: bool,
 }
 
 /// Por que uma compra não aconteceu.
@@ -370,6 +527,8 @@ pub struct Book {
 pub enum Refusal {
     Owned,
     Poor,
+    /// Não foi comprado aqui, ou não vale nada.
+    NotForSale,
 }
 
 impl Book {
@@ -384,7 +543,7 @@ impl Book {
     }
 
     pub fn owns(&self, item: &Item) -> bool {
-        item.gift.songs.iter().all(|s| self.has_song(s)) && item.gift.weeks.iter().all(|w| self.weeks.contains(w))
+        self.has(&item.gift)
     }
 
     pub fn buy(&mut self, item: &Item) -> Result<(), Refusal> {
@@ -397,7 +556,67 @@ impl Book {
         self.money -= item.price;
         item.gift.songs.iter().for_each(|s| self.unlock(s));
         self.weeks.extend(item.gift.weeks.iter().cloned());
+        self.bought.insert(item.id.clone(), item.price);
         Ok(())
+    }
+
+    /// Quanto o vendedor dá por `item`. `None` = ele não o compra.
+    pub fn worth(&self, rules: &HubFile, item: &Item) -> Option<i64> {
+        let rate = rules.shop.as_ref()?.sell.as_ref()?.rate;
+        let paid = *self.bought.get(&item.id)?;
+        Some(((paid.clamp(0, MAX_MONEY) as f64) * if rate.is_finite() { rate.clamp(0.0, 1.0) } else { 0.0 }) as i64).filter(|_| self.owns(item))
+    }
+
+    /// Devolve `item` ao vendedor. O que ele abriu volta a ficar trancado, menos o que se ganhou jogando, o que veio de outro item que
+    /// ainda se tem e as semanas que são de todos.
+    pub fn sell(&mut self, rules: &HubFile, item: &Item, all: &[Item]) -> Result<i64, Refusal> {
+        let worth = self.worth(rules, item).ok_or(Refusal::NotForSale)?;
+        self.bought.remove(&item.id);
+        let kept: Vec<&Gift> = all.iter().filter(|i| i.id != item.id && self.bought.contains_key(&i.id)).map(|i| &i.gift).collect();
+        for s in &item.gift.songs {
+            if !self.has_done(s) && !kept.iter().any(|g| g.songs.iter().any(|k| k.eq_ignore_ascii_case(s))) {
+                self.songs.retain(|k, _| !k.eq_ignore_ascii_case(s));
+            }
+        }
+        for w in &item.gift.weeks {
+            let free = rules.rule(w).is_some_and(|r| r.owned || !r.after.is_empty() && self.has_done(&r.after));
+            if !free && !kept.iter().any(|g| g.weeks.contains(w)) {
+                self.weeks.remove(w);
+            }
+        }
+        self.money = (self.money + worth).clamp(0, MAX_MONEY);
+        Ok(worth)
+    }
+
+    pub fn has_done(&self, song: &str) -> bool {
+        self.done.contains(&song.to_lowercase())
+    }
+
+    fn has(&self, gift: &Gift) -> bool {
+        gift.songs.iter().all(|s| self.has_song(s)) && gift.weeks.iter().all(|w| self.weeks.contains(w))
+    }
+
+    /// O encontro está à espera?
+    pub fn awaited(&self, e: &Encounter) -> bool {
+        (e.after.is_empty() || self.has_done(&e.after)) && !self.has(&e.gift)
+    }
+
+    /// Respondeu a ele.
+    pub fn answer(&mut self, e: &Encounter, yes: bool) {
+        self.met = true;
+        if yes {
+            e.gift.songs.iter().for_each(|s| self.unlock(s));
+            self.weeks.extend(e.gift.weeks.iter().cloned());
+        }
+    }
+
+    /// A ficha de um personagem com a música `song` já se vê?
+    pub fn reveals(&self, rule: Reveal, song: Option<&str>) -> bool {
+        song.is_none_or(|s| match rule {
+            Reveal::Finish => self.has_done(s),
+            Reveal::Unlock => self.has_song(s),
+            Reveal::Always => true,
+        })
     }
 
     /// Uma música chegou ao fim com `accuracy` de precisão (0 a 1). Devolve o que ela rendeu.
@@ -405,6 +624,7 @@ impl Book {
         let earned = (rules.earn * accuracy.clamp(0.0, 1.0)).clamp(0.0, MAX_MONEY as f64) as i64;
         self.money = (self.money + earned).clamp(0, MAX_MONEY);
         self.unlock(song);
+        self.done.insert(song.to_lowercase());
         let won = rules.weeks.iter().flat_map(|w| &w.list).filter(|w| !w.after.is_empty() && w.after.eq_ignore_ascii_case(song)).map(|w| w.id.clone());
         self.weeks.extend(won);
         earned
@@ -464,8 +684,13 @@ impl Progress {
         };
         let b = self.mods.entry(key).or_default();
         (b.name, b.folder, b.gb_id) = (who.name.clone(), who.folder.clone(), who.gb_id.or(b.gb_id));
-        if fresh {
+        // Um registro de antes de se contar o que foi terminado: o save da engine sabe.
+        if fresh || b.done.is_empty() {
             for s in played() {
+                if !fresh {
+                    b.done.insert(s.to_lowercase());
+                    continue;
+                }
                 b.finish(&HubFile { earn: 0.0, ..rules.clone() }, &s, 0.0);
                 b.songs.insert(s, Unlock::Open);
             }
@@ -514,6 +739,34 @@ mod tests {
     }
 
     #[test]
+    fn credits_come_from_the_file_of_the_mod_and_then_from_the_overlay() {
+        let xml = r#"<!DOCTYPE codename-mod-credits>
+            <credit portrait="false" name="Ana &amp; Bia" desc=" Fez tudo. " url="https://exemplo.org/a"/>
+            <menu name="Agradecimentos" desc="A quem ajudou"><credit name="Caio" url="javascript:alert(1)"/><credit desc="sem nome"/></menu>"#;
+        let person = |name: &str, about: &str, url: &str, heading| Person { name: name.into(), about: about.into(), url: url.into(), heading };
+        let got: Vec<Person> = credits_of_xml(xml).into_iter().filter_map(checked).collect();
+        assert_eq!(got, [person("Ana & Bia", "Fez tudo.", "https://exemplo.org/a", false), person("Agradecimentos", "A quem ajudou", "", true), person("Caio", "", "", false)]);
+        // Um XML cortado mostra o que dá.
+        assert_eq!(credits_of_xml("<credit name=\"Ana\"/><credit name=").len(), 1);
+
+        let root = std::env::temp_dir().join(format!("moonlua-credits-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::write(root.join("data/c.xml"), xml).unwrap();
+        std::fs::write(root.join("data/c.json"), r#"[{"name": "Dora", "about": "Música"}]"#).unwrap();
+        let of = |file: &str| {
+            crate::assets::clear_listing_cache();
+            let c = Content { root: root.clone(), ..Content::default() };
+            c.credits_of(&Credits { file: file.into(), people: vec![person("Overlay", "", "", false)], ..Credits::default() }).into_iter().map(|p| p.name).collect::<Vec<_>>()
+        };
+        assert_eq!(of("data/c.xml"), ["Ana & Bia", "Agradecimentos", "Caio", "Overlay"]);
+        assert_eq!(of("data/c.json"), ["Dora", "Overlay"]);
+        for missing in ["", "data/nada.xml", "../fora.xml"] {
+            assert_eq!(of(missing), ["Overlay"], "{missing}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn songs_pay_open_and_give_the_next_week() {
         let (rules, mut b) = (rules(), Book::default());
         assert_eq!(b.finish(&rules, "Fim", 0.5), 135);
@@ -542,11 +795,54 @@ mod tests {
     }
 
     #[test]
+    fn only_what_was_bought_is_sold_and_what_was_earned_stays() {
+        let mut rules = rules();
+        rules.shop = Some(Shop { sell: Some(Sell { rate: 0.5 }), ..Shop::default() });
+        let item = |id: &str, price: i64, songs: &[&str], weeks: &[&str]| Item { id: id.into(), price, prefix: String::new(), about: String::new(), gift: Gift { songs: songs.iter().map(|s| s.to_string()).collect(), weeks: weeks.iter().map(|s| s.to_string()).collect() } };
+        let all = [item("a", 101, &["x", "y"], &["Um", "Dois"]), item("b", 40, &["y"], &[])];
+        let mut b = Book { money: 141, ..Book::default() };
+        b.weeks.insert("Um".into());
+        assert_eq!(b.sell(&rules, &all[0], &all), Err(Refusal::NotForSale), "ainda não é dele");
+        b.buy(&all[1]).expect("b");
+        b.buy(&all[0]).expect("a");
+        assert_eq!(b.worth(&rules, &all[0]), Some(50));
+        // `y` também é do outro item; `Um` é de todos.
+        assert_eq!(b.sell(&rules, &all[0], &all), Ok(50));
+        assert_eq!((b.money, b.has_song("x"), b.has_song("y"), b.weeks.contains("Um"), b.weeks.contains("Dois")), (50, false, true, true, false));
+        assert_eq!(b.sell(&rules, &all[0], &all), Err(Refusal::NotForSale), "uma vez só");
+        // Terminada, a música é dele para sempre.
+        b.finish(&rules, "Y", 0.0);
+        assert_eq!((b.sell(&rules, &all[1], &all), b.has_song("y")), (Ok(20), true));
+        rules.shop = Some(Shop::default());
+        b.bought.insert("b".into(), 40);
+        assert_eq!(b.sell(&rules, &all[1], &all), Err(Refusal::NotForSale), "um vendedor que não compra");
+    }
+
+    #[test]
+    fn entries_open_by_the_rule_of_the_mod_and_the_encounter_waits_for_its_song() {
+        let mut b = Book::default();
+        b.unlock("Fim");
+        assert_eq!([Reveal::Finish, Reveal::Unlock, Reveal::Always].map(|r| b.reveals(r, Some("fim"))), [false, true, true], "comprada não é terminada");
+        assert!(b.reveals(Reveal::Finish, None), "quem não tem música está sempre à vista");
+        let e = Encounter { after: "fim".into(), gift: Gift { weeks: vec!["Dois".into()], ..Gift::default() }, ..Encounter::default() };
+        assert!(!b.awaited(&e));
+        b.finish(&HubFile::default(), "FIM", 1.0);
+        assert!(b.awaited(&e) && b.reveals(Reveal::Finish, Some("fim")));
+        b.answer(&e, false);
+        assert!(b.met && b.awaited(&e), "quem recusou pode voltar");
+        b.answer(&e, true);
+        assert!(!b.awaited(&e) && b.weeks.contains("Dois"));
+        assert_eq!(serde_json::from_str::<Dex>(r#"{"reveal": "unlock"}"#).map(|d| d.reveal).ok(), Some(Reveal::Unlock));
+        assert_eq!(Dex::default().reveal, Reveal::Finish);
+    }
+
+    #[test]
     fn a_new_version_of_the_mod_finds_its_book() {
         let mut all = Progress::default();
         let rules = rules();
         all.book(&who(Some(7), "mod-v1"), &rules, || vec!["fim".into()]).money = 50;
         let b = all.book(&who(Some(7), "mod-v2"), &rules, || panic!("já existe"));
+        assert!(b.has_done("FIM"));
         assert_eq!((b.money, b.songs["fim"], b.weeks.iter().map(String::as_str).collect::<Vec<_>>()), (50, Unlock::Open, vec!["Dois", "Um"]));
         assert_eq!(all.book(&who(None, "outro"), &rules, Vec::new).money, 0);
         // Ida e volta pelo disco; um registro estragado não leva os outros.

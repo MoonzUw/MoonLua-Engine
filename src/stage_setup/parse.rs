@@ -1,7 +1,7 @@
 //! Haxe dos scripts de mod virado em árvore: só o que a montagem de um cenário usa. Função que não couber aqui fica de fora
 //! e as outras da classe continuam valendo.
 
-use std::collections::HashMap;
+use super::names::Names;
 use std::rc::Rc;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -96,6 +96,8 @@ pub enum Expr {
     Ternary(Box<Expr>, Box<Expr>, Box<Expr>),
     /// `=`, `+=`... `++`/`--` viram `+= 1`.
     Assign(&'static str, Box<Expr>, Box<Expr>),
+    /// `chave => valor` de um mapa. Só o interpretador das cenas ([`crate::cutscene`]) a pede.
+    Pair(Box<Expr>, Box<Expr>),
     /// Função anônima: quem a recebe (temporizador, fim de animação) decide quando roda.
     Func(Rc<Func>),
 }
@@ -129,7 +131,7 @@ pub struct Func {
 #[derive(Debug, Default)]
 pub struct Class {
     pub vars: Vec<(Rc<str>, Expr)>,
-    pub funcs: HashMap<Rc<str>, Rc<Func>>,
+    pub funcs: Names<Rc<Func>>,
 }
 
 /// Mais fundo que isto não é script de verdade.
@@ -139,11 +141,22 @@ struct Parser {
     t: Vec<Tok>,
     i: usize,
     depth: u32,
+    /// Guarda as chaves dos mapas e entende `x is Tipo`.
+    full: bool,
 }
 
 impl Class {
     pub fn parse(src: &str) -> Option<Self> {
-        let mut p = Parser { t: lex(src), i: 0, depth: 0 };
+        Self::read(src, false)
+    }
+
+    /// [`parse`](Self::parse) com as chaves dos mapas (`Expr::Pair`) e `x is Tipo` (`Expr::Binary("is", ..)`).
+    pub fn parse_full(src: &str) -> Option<Self> {
+        Self::read(src, true)
+    }
+
+    fn read(src: &str, full: bool) -> Option<Self> {
+        let mut p = Parser { t: lex(src), i: 0, depth: 0, full };
         p.i = p.t.iter().position(|t| matches!(t, Tok::Id(s) if &**s == "class"))?;
         while !p.eat("{") {
             p.next()?;
@@ -219,7 +232,7 @@ impl Class {
     /// de [`TOP`]. As variáveis entram também nele, na ordem em que aparecem: uma pode depender da outra. O que não se entende é
     /// pulado, e o número disso volta junto.
     pub fn parse_loose(src: &str) -> (Self, usize) {
-        let mut p = Parser { t: lex(&without_conditions(src)), i: 0, depth: 0 };
+        let mut p = Parser { t: lex(&without_conditions(src)), i: 0, depth: 0, full: false };
         let (mut class, mut top, mut lost) = (Self::default(), Vec::new(), 0);
         while p.i < p.t.len() {
             let start = p.i;
@@ -447,6 +460,12 @@ impl Parser {
         if self.eat_word("var") || self.eat_word("final") {
             return self.var().map(|(n, v)| Stmt::Var(n, v));
         }
+        // `function nome(...) {...}` dentro de outra: uma variável dali, com ela dentro.
+        if self.at_word("function") && matches!(self.t.get(self.i + 1), Some(Tok::Id(_))) {
+            self.i += 1;
+            let name = self.ident()?;
+            return Some(Stmt::Var(name, Expr::Func(Rc::new(self.function()?))));
+        }
         if self.eat_word("if") {
             self.need("(")?;
             let cond = self.expr()?;
@@ -579,6 +598,10 @@ impl Parser {
         let Some(ops) = LEVELS.get(level) else { return self.unary() };
         let mut left = self.binary(level + 1)?;
         loop {
+            if self.full && ops.contains(&"==") && self.eat_word("is") {
+                left = Expr::Binary("is", Box::new(left), Box::new(self.postfix()?));
+                continue;
+            }
             let Some(op) = ops.iter().find(|op| self.at(op)) else { return Some(left) };
             self.i += 1;
             left = Expr::Binary(op, Box::new(left), Box::new(self.binary(level + 1)?));
@@ -675,8 +698,13 @@ impl Parser {
                 let mut out = Vec::new();
                 while !self.eat("]") {
                     let e = self.expr()?;
-                    out.push(if self.eat("=>") { self.expr()? } else { e });
-                    if !self.at("]") {
+                    out.push(match (self.eat("=>"), self.full) {
+                        (true, true) => Expr::Pair(Box::new(e), Box::new(self.expr()?)),
+                        (true, false) => self.expr()?,
+                        (false, _) => e,
+                    });
+                    // Uma vírgula esquecida entre dois textos: o hscript também a deixa passar.
+                    if !self.at("]") && !matches!(self.t.get(self.i), Some(Tok::Str(_))) {
                         self.need(",")?;
                     }
                 }

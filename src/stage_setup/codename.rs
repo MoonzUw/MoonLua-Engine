@@ -9,6 +9,9 @@
 //! de verdade. As duas têm um tempo e um número de contas por chamada, e um script que passa deles é desligado sozinho.
 //! Função que não existe devolve `null`, e o nome dela sai num aviso só.
 
+pub(crate) mod nightmare;
+
+use super::guests::Above;
 use super::*;
 use crate::character::{CharacterData, RenderKind};
 use crate::chart::{Chart, CodenameInfo, Side, Strumline};
@@ -16,8 +19,9 @@ use crate::codename_xml::EXTRA;
 use crate::gimmicks::HudNames;
 use crate::modchart::ModCue;
 use crate::color_adjust::ColorAdjust;
-use crate::screen_fx::{Cover, FxPace, ScreenFx, SpriteFx};
+use crate::screen_fx::{Cover, FxLayer, FxPace, ScreenFx, ShaderRule, ShaderText, ShaderTraits, SpriteFx};
 use crate::stage::StageData;
+use super::names::Names;
 use super::parse::TOP;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
@@ -29,7 +33,7 @@ const MAX_EVENTS: usize = 60_000;
 const MAX_CUES: usize = 24_000;
 const MAX_PROPS: usize = 400;
 /// Tempo de carga que os scripts de uma música podem gastar. Passou disso, o cenário para de mudar dali em diante.
-const TIME: Duration = Duration::from_secs(8);
+const TIME: Duration = Duration::from_secs(6);
 /// De quanto em quanto tempo um `FlxTween.num` é perguntado, e quantas vezes (os que vão e voltam não acabam nunca).
 const SAMPLE_MS: f64 = 100.0;
 const MAX_SAMPLES: u32 = 600;
@@ -41,7 +45,11 @@ const FRAMES_PER_TICK: u32 = 3;
 /// Limites deles: contas por chamada, vezes que um script pode estourá-las, tempo de carga e mudanças na música inteira.
 const FRAME_BUDGET: u32 = 8_000;
 const FRAME_STRIKES: u32 = 20;
-const FRAME_TIME: Duration = Duration::from_millis(3500);
+const FRAME_TIME: Duration = Duration::from_millis(5500);
+/// Numa máquina lenta, até quantos saltos se juntam num só: os scripts dão os mesmos quadros, e a cena é comparada menos vezes.
+const MAX_STRIDE: u32 = 4;
+/// Quanto os quadros podem adiantar-se ao que caberia a esta altura da música antes de os saltos se juntarem.
+const SLACK: Duration = Duration::from_millis(700);
 const MAX_FRAME_CUES: usize = 14_000;
 /// Retângulos do tamanho da tela que não seguem a câmera, para cobrirem tudo em qualquer zoom.
 const COVER: f64 = 5.0;
@@ -77,6 +85,8 @@ pub struct Input<'a> {
     pub hud: &'a HudNames,
     /// Scripts cujos `update()` não interessam a [`live`].
     pub still: &'a BTreeSet<String>,
+    /// O que o mod diz dos shaders dele.
+    pub shaders: &'a BTreeMap<String, ShaderRule>,
     /// Variáveis dos scripts que uma tela do mod mudaria antes da música (o personagem escolhido).
     pub statics: &'a [(String, bool)],
     /// Scripts que perguntam teclas, e os ganchos deles que dependem disso: são da thread de [`live`].
@@ -88,6 +98,8 @@ pub struct Input<'a> {
     pub frames: bool,
     /// Uma tela do mod no lugar da música: quanto ela é acompanhada, e quando o jogador confirma, em ms desde que ela abre.
     pub screen: Option<(f64, Option<f64>)>,
+    /// Os scripts são do NightmareVision ([`nightmare`]).
+    pub night: bool,
 }
 
 #[derive(Debug, Default)]
@@ -100,7 +112,7 @@ pub struct Output {
     pub handled: BTreeSet<String>,
     /// Uma linha cada, prontas para o log.
     pub warnings: Vec<String>,
-    /// Ajuste de cor da câmera do jogo, ou da tela inteira.
+    /// Ajuste de cor da câmera do jogo, da do HUD ou da tela inteira.
     pub filter: Option<(ColorAdjust, Cover)>,
     /// O shader que os scripts dão às notas de um tipo.
     pub note_fx: Vec<(String, SpriteFx)>,
@@ -116,6 +128,23 @@ pub struct Output {
     pub live: bool,
     /// O prop de cada objeto criado na montagem, para a thread de [`live`] falar deles.
     pub ids: Vec<(usize, usize)>,
+    /// Os criados depois: cada um pelo que é, e o prop dele.
+    pub later: Vec<(Twin, usize)>,
+}
+
+/// Um sprite criado no meio da música, nas duas execuções dos scripts: a imagem (ou o texto) e quantas iguais vieram antes.
+pub type Twin = (String, usize);
+
+#[derive(Default)]
+pub(super) struct Kin(BTreeMap<String, usize>);
+
+impl Kin {
+    pub(super) fn name(&mut self, e: &Shown) -> Twin {
+        let what = format!("{}|{}", e.prop.image, e.prop.text.as_ref().map_or("", |t| &t.text));
+        let n = self.0.entry(what.clone()).or_default();
+        *n += 1;
+        (what, *n - 1)
+    }
 }
 
 /// Um personagem que não tem lugar na cena: é um sprite que canta sozinho.
@@ -129,6 +158,8 @@ struct Extra {
     hold_ms: f64,
     /// Volta ao repouso daqui em diante.
     rest_at: f64,
+    /// Quantas vezes ele trocou de folha.
+    worn: u32,
 }
 
 /// Em que câmera um shader está.
@@ -178,8 +209,10 @@ pub(super) struct Loose {
     shaders: Vec<(usize, Lens)>,
     missing: BTreeSet<String>,
     unknown_shaders: BTreeSet<String>,
-    known_shaders: BTreeMap<String, ScreenFx>,
-    /// Os que o mod põe só na câmera do HUD: aqui cobrem também o que está atrás dele.
+    known_shaders: BTreeMap<String, &'static str>,
+    /// O efeito e o que o texto de cada shader já pedido diz.
+    shaders_read: Names<(Option<ScreenFx>, ShaderTraits)>,
+    /// Os que o mod põe só na câmera do HUD: aqui valem em volta das peças dele, com o cenário que está atrás.
     hud_only: BTreeSet<String>,
     /// Shaders de um sprite só que não têm equivalente: `shader em imagem`.
     lone_shaders: BTreeSet<String>,
@@ -215,8 +248,14 @@ pub(super) struct Loose {
     keyed: Vec<String>,
     own: Vec<(String, &'static str)>,
     listening: bool,
+    /// Objetos que nasceram num gancho que depende do teclado: `[do primeiro, até antes deste)`.
+    pub(super) born: Vec<(usize, usize)>,
+    /// Um desses ganchos rodou.
+    pub(super) aloud: bool,
     /// O que esses ganchos fizeram, separado do que a carga já sabe.
     kept: (Vec<Cue>, Vec<ModCue>, bool),
+    /// Só com scripts do NightmareVision.
+    night: Option<Box<nightmare::Night>>,
 }
 
 impl Loose {
@@ -228,6 +267,14 @@ impl Loose {
 }
 
 impl World<'_> {
+    /// Quem vem antes de `id` na fila de desenho e é do cenário ou um personagem.
+    pub(super) fn below(&self, id: usize, prop_of: &dyn Fn(usize) -> Option<usize>) -> Above {
+        let Some(l) = &self.loose else { return Above::Nothing };
+        let holds = |o: &usize| *o == id || matches!(&self.objs[*o].kind, Kind::Group(m) if m.borrow().iter().any(|v| matches!(v, Value::Obj(x) if *x == id)));
+        let at = l.order.iter().position(|o| holds(o)).unwrap_or(l.order.len());
+        l.order[..at].iter().rev().find_map(|o| self.seat_of(*o).map(Above::Cast).or_else(|| prop_of(*o).map(Above::Prop))).unwrap_or(Above::Nothing)
+    }
+
     /// Larga o que está na fila sem o transformar em mudanças da cena.
     pub(super) fn clear_queue(&mut self) {
         self.faded.clear();
@@ -239,6 +286,24 @@ impl World<'_> {
         (l.over, l.floor, l.glide, l.fine) = (false, None, 0.0, false);
     }
 
+    /// O que os ganchos daqui mandaram para a cena vai para a fila, na ordem em que foi pedido, e a vida e os sons voltam para quem
+    /// chama. O que veio dos outros ganchos sai: a carga já o sabe.
+    pub(super) fn sort_ours(&mut self) -> Vec<Cue> {
+        let l = self.free();
+        let (live, mut all) = (l.live, std::mem::take(&mut l.kept.0));
+        let others = std::mem::take(&mut self.faded);
+        if live {
+            all.extend(others);
+        }
+        let (rest, scene) = all.into_iter().partition(|c| matches!(c.change, Change::Health { .. } | Change::Sound(_)));
+        self.faded = scene;
+        rest
+    }
+
+    pub(super) fn keep_ours(&mut self, rest: Vec<Cue>) {
+        self.free().kept.0 = rest;
+    }
+
     /// Devolve à fila o que os ganchos do teclado fizeram.
     pub(super) fn take_kept(&mut self) {
         let l = self.free();
@@ -248,12 +313,28 @@ impl World<'_> {
         self.faded.extend(faded);
     }
 
+    /// A música foi para `by` ms adiante (ou para trás): o que tem hora marcada vai junto.
+    pub(super) fn shift_clock(&mut self, by: f64) {
+        self.timers.iter_mut().for_each(|t| t.due += by);
+        for o in &mut self.objs {
+            if let Kind::Sprite(s) = &mut o.kind {
+                s.started += by;
+            }
+        }
+        let l = self.free();
+        l.nums.iter_mut().for_each(|n| (n.start, n.next) = (n.start + by, n.next + by));
+        l.extras.values_mut().for_each(|e| e.rest_at += by);
+        l.zoomed_until += by;
+    }
+
     /// Um gancho que depende do teclado, no mundo que acompanha a partida: o que ele faz vale, e fica à parte do resto.
     fn call_aloud(&mut self, script: usize, f: &str, args: Vec<Value>) {
         let faded = std::mem::take(&mut self.faded);
+        let before = self.objs.len();
         let l = self.free();
         let (mods, over, live) = (std::mem::take(&mut l.mods), std::mem::take(&mut l.over), std::mem::replace(&mut l.live, true));
         self.call_script(script, f, args);
+        self.note_born(before);
         let mine = std::mem::replace(&mut self.faded, faded);
         let l = self.free();
         l.live = live;
@@ -261,6 +342,19 @@ impl World<'_> {
         let mine = std::mem::replace(&mut l.mods, mods);
         l.kept.1.extend(mine);
         l.kept.2 |= std::mem::replace(&mut l.over, over);
+    }
+
+    /// O que nasceu a partir de `before` é de quem aperta as teclas.
+    pub(super) fn note_born(&mut self, before: usize) {
+        let now = self.objs.len();
+        let l = self.free();
+        l.aloud = true;
+        if now > before {
+            match l.born.last_mut().filter(|b| b.1 == before) {
+                Some(b) => b.1 = now,
+                None => l.born.push((before, now)),
+            }
+        }
     }
 
     pub(super) fn free(&mut self) -> &mut Loose {
@@ -296,7 +390,7 @@ impl World<'_> {
             return v.clone();
         }
         match self.sharer(this, name, true).and_then(|s| Some((s, self.class_of(s)?.funcs.get(name)?.clone()))) {
-            Some((s, f)) => Value::Func(Rc::new(Closure { func: f, this: s, locals: Locals::new() })),
+            Some((s, f)) => Value::Func(Rc::new(Closure { func: f, this: s, locals: Locals::default() })),
             None => Null,
         }
     }
@@ -322,6 +416,10 @@ impl World<'_> {
     }
 
     pub(super) fn loose_health(&mut self, op: &str, v: Value) -> Value {
+        if self.is_night() {
+            self.night_health(op, &v);
+            return v;
+        }
         let live = self.loose.as_ref().is_some_and(|l| l.live);
         let by = match (op, v.num()) {
             ("+=", Some(n)) => n,
@@ -351,7 +449,7 @@ impl World<'_> {
         }
     }
 
-    fn ask(&mut self, f: &Value, args: Vec<Value>) -> Value {
+    pub(super) fn ask(&mut self, f: &Value, args: Vec<Value>) -> Value {
         let Value::Func(c) = f else { return Null };
         let c = c.clone();
         self.call_with(c.this, &c.func, c.locals.clone(), args)
@@ -381,6 +479,9 @@ impl World<'_> {
         }
         if let Some(s) = self.sharer(this, name, true) {
             return self.call_script(s, name, args);
+        }
+        if self.is_night() && let Some(v) = self.night_call(name, &args) {
+            return v;
         }
         let n = |i: usize| args.get(i).and_then(Value::num);
         match &**name {
@@ -448,7 +549,10 @@ impl World<'_> {
 
     /// Lê um script e roda o que está solto nele.
     fn load(&mut self, name: &str, src: &str) {
-        let (class, lost) = Class::parse_loose(src);
+        let (mut class, lost) = Class::parse_loose(src);
+        if self.is_night() {
+            nightmare::rename_hooks(&mut class);
+        }
         if lost > 0 {
             self.free().lost.push(format!("{name}: {lost}"));
         }
@@ -485,6 +589,9 @@ impl World<'_> {
     pub(super) fn loose_static(&mut self, class: &str, name: &str, args: &[Value]) -> Option<Value> {
         let n = |i: usize| args.get(i).and_then(Value::num);
         let word = |i: usize| args.get(i).and_then(Value::text);
+        if self.is_night() && let Some(v) = self.night_static(class, name, args) {
+            return Some(v);
+        }
         Some(match (class, name) {
             ("Paths", "getFrames" | "getAsepriteAtlas" | "getPackerAtlas") => library_path(args).map_or(Null, |p| Value::Sheet(p.as_str().into())),
             ("Paths", "font") => word(0).map_or(Null, Value::Str),
@@ -562,6 +669,9 @@ impl World<'_> {
     }
 
     pub(super) fn loose_create(&mut self, class: &str, args: &[Value]) -> Option<Value> {
+        if self.is_night() && let Some(v) = self.night_create(class, args) {
+            return Some(v);
+        }
         Some(match class {
             "CustomShader" | "FunkinShader" | "FlxRuntimeShader" => {
                 let name = args.first().and_then(Value::text).map_or(Null, Value::Str);
@@ -599,6 +709,11 @@ impl World<'_> {
 
     /// `true` = já resolvido.
     pub(super) fn loose_set(&mut self, id: usize, name: &Rc<str>, v: &Value) -> bool {
+        if &**name == "finishCallback" && self.is_night() {
+            // Pedido por quem depende da partida: o fim da pose também é dali.
+            let live = self.free().live;
+            self.objs[id].fields.insert("@live".into(), Value::Bool(live));
+        }
         match (&self.objs[id].kind, &**name) {
             (Kind::Sprite(_) | Kind::Group(_), "camera") => {
                 let all = list(vec![v.clone()]);
@@ -620,6 +735,9 @@ impl World<'_> {
     }
 
     pub(super) fn loose_method(&mut self, id: usize, name: &str, args: &[Value]) -> Option<Value> {
+        if self.is_night() && let Some(v) = self.night_method(id, name, args) {
+            return Some(v);
+        }
         let n = |i: usize| args.get(i).and_then(Value::num);
         let word = |i: usize| args.get(i).and_then(Value::text);
         let marked = |w: &Self, k: &str| w.objs[id].fields.contains_key(k);
@@ -916,6 +1034,8 @@ struct Look {
     text: Option<String>,
     /// Quanto uma barra está cheia.
     fill: f32,
+    /// De que folha o personagem solto é.
+    worn: u32,
     fx: SpriteFx,
 }
 
@@ -930,14 +1050,16 @@ struct Seat {
     fx: SpriteFx,
 }
 
-struct Shown {
-    id: usize,
-    prop: SetupProp,
+pub(super) struct Shown {
+    pub(super) id: usize,
+    pub(super) prop: SetupProp,
     look: Look,
 }
 
-struct Stagehand {
-    entries: Vec<Shown>,
+pub(super) struct Stagehand {
+    pub(super) entries: Vec<Shown>,
+    /// Com a partida andando, outra frase não é outro prop: fica aqui, `(entrada, texto)`.
+    pub(super) retexts: Option<Vec<(usize, String)>>,
     seats: [Option<Seat>; 3],
     /// Escala com que cada um nasceu.
     born: [f32; 3],
@@ -959,7 +1081,7 @@ struct Stagehand {
     drift: [[f32; 2]; 3],
     /// A câmera está parada (`followLerp = 0`).
     held: bool,
-    cues: Vec<Cue>,
+    pub(super) cues: Vec<Cue>,
 }
 
 /// Quebra as linhas maiores que `letters`, entre palavras, como a caixa de um `FlxText`.
@@ -986,7 +1108,9 @@ fn wrap(text: &str, letters: f32) -> String {
 }
 
 fn pace_moved(old: &FxPace, new: &FxPace) -> bool {
-    new.kind != old.kind || (new.speed - old.speed).abs() > 0.03 * old.speed.abs().max(0.1)
+    // O começo e a velocidade andam juntos: um quinto de um ponto no relógio já se vê.
+    let far = (new.base - old.base).abs() > 0.02 * new.speed.abs().max(1.0);
+    new.kind != old.kind || new.extra != old.extra || new.seeds != old.seeds || new.area != old.area || far || (new.speed - old.speed).abs() > 0.03 * old.speed.abs().max(0.1)
 }
 
 /// A diferença entre dois shaders de um sprite se vê?
@@ -1010,7 +1134,7 @@ impl World<'_> {
     }
 
     fn seen(&self, id: usize) -> f32 {
-        if matches!(self.field(id, "exists"), Value::Bool(false)) {
+        if matches!(self.field(id, "exists"), Value::Bool(false)) || self.is_night() && self.night_hides(id) {
             return 0.0;
         }
         self.alpha(id) * self.field(id, "@ink").num().unwrap_or(1.0) as f32
@@ -1062,8 +1186,9 @@ impl World<'_> {
             angle: self.number(id, "angle") as f32,
             tint: rgb_of(&self.field(id, "color")).unwrap_or([255; 3]),
             plays: self.sprite_of(id).map_or(0, |s| s.plays),
-            fill: (self.number(id, "percent") / 100.0).clamp(0.0, 1.0) as f32,
+            fill: self.night_cut(id).unwrap_or_else(|| (self.number(id, "percent") / 100.0).clamp(0.0, 1.0) as f32),
             fx: SpriteFx::NONE,
+            worn: self.loose.as_ref().and_then(|l| l.extras.get(&id)).map_or(0, |e| e.worn),
             text: self.sprite_of(id).filter(|s| s.text.is_some()).and_then(|_| self.field(id, "text").text()).map(|t| t.to_string()),
         }
     }
@@ -1087,18 +1212,36 @@ impl World<'_> {
             return SpriteFx::NONE;
         }
         let rate = self.clock_rate(s);
-        let fx = SpriteFx::of_shader(&name, &|k| self.field(s, k).num(), &|| (input.shader)(&name), rate);
+        let (effect, traits) = self.shader_read(&name, input);
+        let fx = SpriteFx::of_shader(&ShaderText { name: &name, traits, rule: input.shaders.get(&*name) }, &|k| self.field(s, k).num(), rate);
         match fx {
-            Some(fx) if fx.fx == ScreenFx::Split && fx.force > 0.0 => drop(self.free().known_shaders.insert(name.to_string(), fx.fx)),
+            Some(fx) if fx.fx == ScreenFx::Split && fx.force > 0.0 => self.note_gap(&name, fx.fx, &fx.pace),
             Some(_) => {}
             // Um pano do tamanho da tela com vaga-lumes é um efeito de tela.
-            None if self.covers(id) && ScreenFx::of_shader(&name) == Some(ScreenFx::Fireflies) => {}
+            None if self.covers(id) && effect == Some(ScreenFx::Fireflies) => {}
             None => {
                 let what = self.sprite_of(id).map(|s| s.image.clone()).unwrap_or_default();
                 self.free().lone_shaders.insert(format!("{name} em {what}"));
             }
         }
         fx.unwrap_or(SpriteFx::NONE)
+    }
+
+    /// O efeito que faz as vezes do shader `name` e o que o texto dele diz.
+    fn shader_read(&mut self, name: &Rc<str>, input: &Input) -> (Option<ScreenFx>, ShaderTraits) {
+        *self.free().shaders_read.entry(name.clone()).or_insert_with(|| {
+            let effect = ScreenFx::of_shader(name);
+            (effect, ShaderTraits::read(effect.and_then(|_| (input.shader)(name)).as_deref()))
+        })
+    }
+
+    /// Anota em que a versão daqui difere do shader `name`.
+    fn note_gap(&mut self, name: &str, fx: ScreenFx, pace: &FxPace) {
+        let Some(gap) = fx.gap(pace) else { return };
+        let known = &mut self.free().known_shaders;
+        if !known.contains_key(name) {
+            known.insert(name.to_owned(), gap);
+        }
     }
 
     /// Quantos segundos o `iTime` de um shader anda por segundo da música. Um script que o sorteia troca a imagem a cada sorteio, e
@@ -1108,7 +1251,7 @@ impl World<'_> {
         let now = self.time();
         let get = |w: &Self, k: &str| w.field(shader, k).num();
         let Some(last) = get(self, "@last") else {
-            for (k, v) in [("@last", t), ("@seen", t), ("@at", now), ("@hops", 0.0)] {
+            for (k, v) in [("@last", t), ("@seen", t), ("@at", now), ("@hops", 0.0), ("@set", now)] {
                 self.put(shader, k, v);
             }
             return 1.0;
@@ -1121,13 +1264,21 @@ impl World<'_> {
             }
             self.put(shader, "@way", way);
             self.put(shader, "@last", t);
+            self.put(shader, "@set", now);
             self.put(shader, "@hops", get(self, "@hops").unwrap_or(0.0) + 1.0);
         }
         let (at, seen) = (get(self, "@at").unwrap_or(now), get(self, "@seen").unwrap_or(t));
         if now - at >= 200.0 {
             let seconds = (now - at) / 1000.0;
             let odd = get(self, "@odd").is_some();
-            let rate = if odd { get(self, "@hops").unwrap_or(0.0) / seconds / GLITCHES_PER_S } else { (t - seen) / seconds };
+            // O valor de agora é de quando ele mudou, e não deste evento, que pode vir no meio de dois quadros.
+            let set = get(self, "@set").filter(|s| *s - at >= 100.0).unwrap_or(now);
+            let rate = if odd {
+                get(self, "@hops").unwrap_or(0.0) / seconds / GLITCHES_PER_S
+            } else {
+                (t - seen) / (set - at) * 1000.0
+            };
+            let now = if odd { now } else { set };
             // A conta de trocas oscila com o step: a primeira vale enquanto as outras forem parecidas.
             let old = get(self, "@rate").filter(|o| odd && rate > 0.0 && (rate / o - 1.0).abs() < 0.5);
             self.put(shader, "@rate", old.unwrap_or(rate));
@@ -1186,10 +1337,15 @@ impl World<'_> {
         (p.pos, p.scale, p.alpha, p.angle) = (look.pos, look.scale, look.alpha, look.angle);
         p.color = Some(look.tint).filter(|t| *t != [255; 3]);
         p.bar = self.bar_of(id, look.fill);
+        p.cut = self.night_cut(id);
         p.screen = self.camera_of(id).or_else(|| self.camera_of(owner?)).is_some();
         p.over_notes = p.screen;
+        p.over_hud = p.screen && self.is_night() && self.camera_of(id).or_else(|| self.camera_of(owner?)) != Some(self.hud_id());
         p.flip_y = self.field(id, "flipY").truth();
         p.dance_every = self.number(id, "@dance") as f32;
+        if let Some(v) = self.night_video(id) {
+            (p.solid, p.video) = (None, Some(v));
+        }
         if let Some(e) = self.loose.as_ref().and_then(|l| l.extras.get(&id)) {
             (p.atlas, p.anim_offsets) = (e.atlas, e.offsets.clone());
         }
@@ -1206,13 +1362,24 @@ impl World<'_> {
         Some(p)
     }
 
+    /// `id` (um sprite ou o grupo dele) é desenhado antes de todos os personagens?
+    fn is_behind_cast(&self, id: usize) -> bool {
+        let Some(l) = &self.loose else { return false };
+        let first = l.order.iter().position(|o| self.seat_of(*o).is_some());
+        l.order.iter().position(|o| *o == id).is_some_and(|at| first.is_some_and(|f| at < f))
+    }
+
     /// Sprites que podem aparecer, com o grupo de cada um: `(id, grupo, em cena)`.
     fn on_stage(&self) -> Vec<(usize, Option<usize>, bool)> {
         let Some(l) = &self.loose else { return Vec::new() };
-        let here: std::collections::HashSet<usize> = l.members.borrow().iter().filter_map(|v| if let Value::Obj(o) = v { Some(*o) } else { None }).collect();
-        let mut out = Vec::new();
+        let members = l.members.borrow();
+        let ids = || members.iter().filter_map(|v| if let Value::Obj(o) = v { Some(*o) } else { None });
+        // Um lugar por objeto do mundo: isto roda a cada evento da música, e um conjunto custava mais que o resto.
+        let mut here = vec![false; ids().max().map_or(0, |m| m + 1)];
+        ids().for_each(|o| here[o] = true);
+        let mut out = Vec::with_capacity(l.order.len());
         for id in &l.order {
-            let on = here.contains(id);
+            let on = here.get(*id).is_some_and(|h| *h);
             match &self.objs[*id].kind {
                 Kind::Sprite(_) if self.seat_of(*id).is_none() => out.push((*id, None, on)),
                 Kind::Group(m) => out.extend(m.borrow().iter().filter_map(|v| match v {
@@ -1228,8 +1395,10 @@ impl World<'_> {
     fn seat(&self, who: usize) -> Option<Seat> {
         let id = self.cast[who]?;
         let here = self.loose.as_ref().is_some_and(|l| l.members.borrow().iter().any(|v| matches!(v, Value::Obj(o) if *o == id)));
+        // No NightmareVision os scripts veem o canto do desenho, com o ajuste do personagem somado.
+        let by = if self.is_night() { self.loose.as_ref().and_then(|l| l.extras.get(&id)).map_or([0.0; 2], |e| e.global) } else { [0.0; 2] };
         Some(Seat {
-            pos: [self.number(id, "x") as f32, self.number(id, "y") as f32],
+            pos: [self.number(id, "x") as f32 - by[0], self.number(id, "y") as f32 - by[1]],
             alpha: if here { self.seen(id) } else { 0.0 },
             tint: rgb_of(&self.field(id, "color")).unwrap_or([255; 3]),
             scroll: self.pair(id, "scrollFactor").map(|v| v as f32),
@@ -1245,11 +1414,19 @@ impl World<'_> {
     pub(super) fn screen_effects(&mut self, input: &Input) -> Effects {
         let mut out = Effects::default();
         let mut on = self.free().shaders.clone();
-        // Um sprite do tamanho da tela com um shader por cima é um efeito de tela.
-        for (id, _, here) in self.on_stage() {
+        // Um sprite do tamanho da tela com um shader por cima é um efeito de tela: aqui, o pano dele e se fica atrás dos personagens.
+        let mut cloths: Vec<(usize, [f32; 4], bool)> = Vec::new();
+        for (id, owner, here) in self.on_stage() {
             let Value::Obj(s) = self.field(id, "shader") else { continue };
-            let whole = here && self.covers(id) && self.alpha(id) > 0.0;
-            if whole && self.field(s, "@shader").text().and_then(|n| ScreenFx::of_shader(&n)) == Some(ScreenFx::Fireflies) {
+            if !here || !self.covers(id) || self.alpha(id) <= 0.0 {
+                continue;
+            }
+            let Some(name) = self.field(s, "@shader").text() else { continue };
+            if self.shader_read(&name, input).0 == Some(ScreenFx::Fireflies) {
+                let [w, h] = self.sprite_of(id).map_or([0.0; 2], |s| s.frame);
+                let k = self.pair(id, "scale");
+                let area = [self.number(id, "x"), self.number(id, "y"), w * k[0].abs(), h * k[1].abs()].map(|v| v as f32);
+                cloths.push((s, area, self.is_behind_cast(owner.unwrap_or(id))));
                 on.push((s, Lens::Game));
             }
         }
@@ -1260,17 +1437,30 @@ impl World<'_> {
             if name.eq_ignore_ascii_case("adjustColor") {
                 continue;
             }
-            let Some(fx) = ScreenFx::of_shader(&name) else {
+            let (Some(fx), traits) = self.shader_read(&name, input) else {
                 self.free().unknown_shaders.insert(name.to_string());
                 continue;
             };
             let has = |l: Lens| on.contains(&(id, l));
             let light = matches!(fx, ScreenFx::Snow | ScreenFx::Fireflies);
-            let covers = [has(Lens::Game) && (light || has(Lens::All) || !has(Lens::Hud)), has(Lens::All) || has(Lens::Hud)];
+            let rule = input.shaders.get(&*name);
+            let cloth = cloths.iter().find(|c| c.0 == id);
+            let behind = fx == ScreenFx::Fireflies && rule.and_then(|r| r.layer).map_or(cloth.is_some_and(|c| c.2), |l| l == FxLayer::Behind);
+            // Só no HUD: a luz somada aparece na tela toda; o resto só onde há peças dele.
+            let hud_only = has(Lens::Hud) && !has(Lens::Game) && !has(Lens::All);
+            let world = has(Lens::Game) && (light || has(Lens::All) || !has(Lens::Hud));
+            let covers = [world && !behind, has(Lens::All) || has(Lens::Hud) && (light || !hud_only), hud_only && !light, world && behind];
             let rate = self.clock_rate(id);
             let read = |k: &str| self.field(id, k).num();
-            let k = fx.strength_of(&read, &|| (input.shader)(&name)).clamp(0.0, 1.0);
-            let pace = fx.pace_of(&name, &read, rate);
+            let k = fx.strength_of(&read, &traits).clamp(0.0, 1.0);
+            let mut pace = fx.pace_of(&ShaderText { name: &name, traits, rule }, &read, rate);
+            if fx.on_the_clock() {
+                // Onde o relógio do shader estava com a música no zero.
+                let clock = read("@last").map_or(0.0, |t| t - rate * read("@set").unwrap_or(0.0) / 1000.0);
+                let turn = if fx == ScreenFx::Snow { -read("SPEED").unwrap_or(1.5) } else { 1.0 };
+                pace.base = Some((clock * turn) as f32).filter(|b| b.is_finite()).unwrap_or(0.0);
+                pace.area = cloth.map_or([0.0; 4], |c| c.1);
+            }
             for (layer, _) in out.iter_mut().zip(covers).filter(|c| c.1) {
                 let was = &mut layer[fx as usize];
                 if fx == ScreenFx::Fireflies {
@@ -1281,21 +1471,89 @@ impl World<'_> {
                 }
             }
             if k > 0.0 {
-                if !light && has(Lens::Hud) && !has(Lens::Game) && !has(Lens::All) {
+                if hud_only && !light && fx != ScreenFx::Gray {
                     self.free().hud_only.insert(name.to_string());
                 }
-                self.free().known_shaders.insert(name.to_string(), fx);
+                self.note_gap(&name, fx, &pace);
             }
         }
         out
     }
 }
 
+impl World<'_> {
+    /// Quem está numa strumline e não tem lugar na cena é um sprite que canta sozinho.
+    pub(super) fn free_extras(&mut self, input: &Input, people: &[Vec<usize>], warnings: &mut Vec<String>) {
+        for id in people.iter().flatten().copied().collect::<Vec<_>>() {
+            if self.seat_of(id).is_some() {
+                continue;
+            }
+            // Uma pasta de várias folhas não cabe num sprite só.
+            let image = self.sprite_of(id).map(|s| s.image.clone()).unwrap_or_default();
+            if image.contains(',') {
+                let who = self.field(id, "curCharacter").text().unwrap_or_else(|| "".into());
+                warnings.push(format!("[codename] WARN música=\"{}\" personagem=\"{who}\": extra em várias folhas ação=\"só a primeira\"", input.chart.name));
+                let first = image.split(',').next().unwrap_or_default().to_owned();
+                if let Some(s) = self.sprite_mut(id) {
+                    s.image = first;
+                }
+            }
+            self.as_sprite(id);
+        }
+    }
+}
+
 impl Stagehand {
+    /// A cena como ela é antes de qualquer script: de onde cada um parte.
+    pub(super) fn before(w: &mut World, input: &Input, people: &[Vec<usize>]) -> Self {
+        let mut home = [([0.0; 2], [1.0; 2]); HudPart::COUNT];
+        let hud_parts = [([0.0; 2], [1.0; 2], 1.0); HudPart::COUNT];
+        for (h, id) in home.iter_mut().zip(w.free().hud) {
+            h.0 = [w.number(id, "@x") as f32, w.number(id, "@y") as f32];
+        }
+        let icon = |part: HudPart| w.field(w.loose.as_ref()?.hud[part as usize], "@icon").text().map(|t| t.to_string());
+        let look_icons = [icon(HudPart::Player), icon(HudPart::Opponent)];
+        let mut hand = Self {
+            hud_parts,
+            hud_home: home,
+            icons: look_icons,
+            flip: false,
+            bar_colors: None,
+            zoom_by: 1.0,
+            look_by: [0.0; 2],
+            entries: Vec::new(),
+            seats: Default::default(),
+            born: std::array::from_fn(|i| w.cast[i].map_or(1.0, |id| w.pair(id, "scale")[0] as f32)),
+            hud: 1.0,
+            game: true,
+            zoom: input.stage.default_zoom,
+            fx: Effects::default(),
+            retexts: None,
+            crowds: input.chart.codename.iter().flat_map(|c| &c.lines).zip(people).filter(|(l, ids)| input.crowd && l.seat < 3 && ids.len() > 1).map(|(l, ids)| (l.seat, ids.clone())).collect(),
+            drift: [[0.0; 2]; 3],
+            held: false,
+            cues: Vec::new(),
+        };
+        // De onde cada um parte: o lugar do XML, sem o que os scripts já mexeram.
+        let slots = input.stage.slots.unwrap_or_default();
+        let homes = [(input.stage.boyfriend, slots.boyfriend), (input.stage.opponent, slots.opponent), (input.stage.girlfriend, slots.girlfriend)];
+        for (who, (pos, slot)) in homes.into_iter().enumerate() {
+            let data = w.cast[who].and_then(|id| w.field(id, "curCharacter").text()).and_then(|n| (input.character)(&n));
+            hand.born[who] = data.map_or(1.0, |d| d.scale) * slot.scale;
+            hand.seats[who] = w.cast[who].map(|_| Seat { pos, alpha: slot.alpha, tint: [255; 3], scroll: slot.scroll, scale: hand.born[who], fx: SpriteFx::NONE });
+        }
+        hand
+    }
+
     /// Compara o mundo com a última foto e anota o que mudou.
-    fn settle(&mut self, w: &mut World, input: &Input) {
+    pub(super) fn settle(&mut self, w: &mut World, input: &Input) {
         let glide = std::mem::take(&mut w.free().glide);
         let fine = std::mem::take(&mut w.free().fine);
+        let night = w.is_night();
+        if night {
+            w.night_vanish();
+            w.night_settle();
+        }
         // Num quadro, menos que isto não se vê: o valor antigo fica, para as diferenças pequenas se somarem até valerem.
         let far = |a: f32, b: f32, least: f32| if fine { (a - b).abs() > least } else { a != b };
         let far2 = |a: [f32; 2], b: [f32; 2], least: f32| far(a[0], b[0], least) || far(a[1], b[1], least);
@@ -1308,11 +1566,20 @@ impl Stagehand {
         };
         let mut new = Vec::new();
         for (id, owner, on) in w.on_stage() {
+            if night {
+                w.night_axes(id);
+            }
             let mut look = w.look(id, owner, on);
             look.fx = w.sprite_fx(id, input);
             let known = self.entries.iter().rposition(|e| e.id == id);
             // Outra frase é outro prop: a anterior some e a nova aparece no lugar.
-            let same = known.filter(|i| self.entries[*i].look.text == look.text);
+            if let (Some(all), Some(i)) = (&mut self.retexts, known)
+                && self.entries[i].look.text != look.text
+            {
+                all.extend(look.text.clone().map(|t| (i, t)));
+                self.entries[i].look.text = look.text.clone();
+            }
+            let same = known.filter(|i| self.entries[*i].look.text == look.text && self.entries[*i].look.worn == look.worn);
             let camera = w.camera_of(id).or_else(|| w.camera_of(owner?)).filter(|c| *c != w.hud_id());
             let scale_point = if let Value::Obj(p) = w.field(id, "scale") { p } else { id };
             let zoomed = camera.filter(|c| w.tween_of(*c, &["zoom"]).is_some());
@@ -1352,8 +1619,24 @@ impl Stagehand {
                 new.push(Shown { id, prop, look });
                 continue;
             };
-            let old = self.entries[i].look.clone();
+            let mut old = self.entries[i].look.clone();
             let mut look = look;
+            // `x.alpha = 1; tween(x, {alpha: 0})`: o que o tween deixa para trás também se vê.
+            if night {
+                if let Some(from) = w.tween_of(id, &["alpha"]).map(|t| t.from as f32).filter(|f| (f - old.alpha).abs() > 0.004 && on && w.night_shows(id)) {
+                    self.cues.push(cue(w, id, &[], Change::PropAlpha(i, from.clamp(0.0, 1.0))));
+                    old.alpha = from;
+                }
+                if let Some(from) = w.tween_of(id, &["color"]).and_then(|t| rgb_of(&Num(t.from))).filter(|f| *f != old.tint) {
+                    self.cues.push(cue(w, id, &[], Change::PropTint(i, from)));
+                    old.tint = from;
+                }
+                let start: [f32; 2] = [("x", 0), ("y", 1)].map(|(f, k)| w.tween_of(id, &[f]).map_or(old.pos[k], |t| look.pos[k] - (t.to - t.from) as f32));
+                if far2(old.pos, start, 0.3) {
+                    self.cues.push(cue(w, id, &[], Change::PropPos(i, start)));
+                    old.pos = start;
+                }
+            }
             // O sprite cresce em volta do meio: a escala leva o canto junto.
             let grows = w.tween_of(scale_point, &["x", "y"]).map(|_| scale_point);
             let by: (usize, &[&str]) = match (zoomed, grows) {
@@ -1381,8 +1664,9 @@ impl Stagehand {
             } else {
                 look.alpha = old.alpha;
             }
-            if self.entries[i].prop.bar.is_some() {
-                if far(old.fill, look.fill, 0.004) {
+            let cut = self.entries[i].prop.cut.is_some();
+            if self.entries[i].prop.bar.is_some() || cut {
+                if far(old.fill, look.fill, if cut { 0.5 } else { 0.004 }) {
                     self.cues.push(cue(w, id, &["percent"], Change::PropBar(i, look.fill)));
                 } else {
                     look.fill = old.fill;
@@ -1423,7 +1707,17 @@ impl Stagehand {
             if let Some(old) = self.seats[who].as_ref().filter(|old| !fx_moved(&old.fx, &new.fx)) {
                 new.fx = old.fx;
             }
-            let Some(old) = self.seats[who].replace(new.clone()) else { continue };
+            let Some(mut old) = self.seats[who].replace(new.clone()) else { continue };
+            if night {
+                if let Some(from) = w.tween_of(id, &["alpha"]).map(|t| t.from as f32).filter(|f| (f - old.alpha).abs() > 0.004 && w.night_shows(id)) {
+                    self.cues.push(cue(w, id, &[], Change::CharAlpha(who, from.clamp(0.0, 1.0))));
+                    old.alpha = from;
+                }
+                if let Some(from) = w.tween_of(id, &["color"]).and_then(|t| rgb_of(&Num(t.from))).filter(|f| *f != old.tint) {
+                    self.cues.push(cue(w, id, &[], Change::CharTint(who, from)));
+                    old.tint = from;
+                }
+            }
             for (axis, f) in [(Aim::X, "x"), (Aim::Y, "y")] {
                 let i = usize::from(axis == Aim::Y);
                 if old.pos[i] != new.pos[i] || w.tween_of(id, &[f]).is_some_and(|t| t.repeat != Repeat::Once) {
@@ -1465,8 +1759,11 @@ impl Stagehand {
             self.cues.push(cue(w, w.play, &["defaultCamZoom"], Change::Zoom(zoom)));
             // A cena leva a câmera ao zoom novo sozinha: só o que os scripts puseram a mais continua a mais.
             if let Value::Obj(g) = w.field(w.play, "camGame") {
-                let now = w.field(g, "zoom").num().unwrap_or(1.0) + f64::from(zoom - self.zoom);
-                w.put(g, "zoom", now);
+                let now = w.field(g, "zoom").num().unwrap_or(1.0);
+                // No NightmareVision, quem escreve o zoom da câmera escreve o valor final.
+                if !night || (now - f64::from(self.zoom)).abs() < 0.001 {
+                    w.put(g, "zoom", now + f64::from(zoom - self.zoom));
+                }
             }
             self.zoom = zoom;
         }
@@ -1498,7 +1795,7 @@ impl Stagehand {
                 self.fx[c][i].0 = k;
             }
             if k > 0.0 && pace_moved(&old.1, &pace) {
-                self.cues.push(cue(w, w.play, &[], Change::ScreenPace(cover, f, pace)));
+                self.cues.push(cue(w, w.play, &[], Change::ScreenPace(cover, f, Box::new(pace))));
                 self.fx[c][i].1 = pace;
             }
         }
@@ -1641,8 +1938,18 @@ impl World<'_> {
             atlas: data.render == RenderKind::AnimateAtlas,
             hold_ms: conductor.crochet_at(0.0) / 4.0 * 1.1 * f64::from(data.sing_duration),
             rest_at: 0.0,
+            worn: 0,
         };
         self.free().extras.insert(o, extra);
+        if self.is_night() {
+            for (f, i) in [("x", 0), ("y", 1)] {
+                let at = self.number(o, f) + f64::from(data.position[i]);
+                self.put(o, f, at);
+            }
+            if let Some(e) = self.free().extras.get_mut(&o) {
+                e.eye = data.camera_position.map(f64::from);
+            }
+        }
         o
     }
 
@@ -1835,6 +2142,12 @@ impl World<'_> {
         let blends: Vec<(&str, Value)> = ["ADD", "MULTIPLY", "SCREEN", "OVERLAY", "SUBTRACT", "NORMAL", "DARKEN", "LIGHTEN"].map(|b| (b, text(&b.to_lowercase()))).to_vec();
         let blends = self.plain(blends);
         self.globals.extend([("FlxColor", colors), ("FlxTween", tweens), ("FlxAxes", axes), ("BlendMode", blends)]);
+        // Na Codename o relógio é a própria classe: `Conductor.songPosition`.
+        let clock = self.field(self.play, "conductorInUse");
+        if let Value::Obj(c) = clock {
+            self.objs[c].fields.insert("instance".into(), clock.clone());
+            self.globals.insert("Conductor", clock);
+        }
         cast
     }
 
@@ -1928,7 +2241,7 @@ impl World<'_> {
     /// Uma nota: os scripts dizem quem canta; sem ninguém a impedir, cantam todos os da linha.
     fn note_hit(&mut self, cast: &[Vec<usize>], line: usize, dir: usize, kind: Option<&str>, player: bool) {
         let Some(who) = cast.get(line) else { return };
-        let who = who.clone();
+        let who = if self.is_night() { self.night_singers(line, who) } else { who.clone() };
         let Value::Obj(lines) = self.field(self.play, "strumLines") else { return };
         let group = if let Kind::Group(m) = &self.objs[lines].kind { m.borrow().get(line).cloned().unwrap_or(Null) } else { Null };
         let kind = kind.map_or(Null, text);
@@ -1937,8 +2250,21 @@ impl World<'_> {
         let all = list(who.iter().map(|i| Value::Obj(*i)).collect());
         let e = self.object(Kind::Plain, vec![("note", note), ("noteType", kind), ("direction", Num(dir as f64)), ("player", Value::Bool(player)), ("character", first), ("characters", all), ("animSuffix", Null), ("rating", text("sick"))]);
         self.free().muted = player;
-        for f in [if player { "onPlayerHit" } else { "onDadHit" }, "onNoteHit"] {
-            self.tell(f, &[Value::Obj(e)]);
+        if self.is_night() {
+            // Com a partida andando, os acertos do jogador chegam dela.
+            if !(player && self.free().listening) {
+                let note = self.field(e, "note");
+                self.tell(if player { "goodNoteHit" } else { "opponentNoteHit" }, &[note]);
+            }
+            // Quem está preso noutra pose não canta, e o fim dela ainda chega.
+            if self.night_stops(if player { "goodNoteHitAnim" } else { "opponentNoteHitAnim" }) {
+                self.free().muted = false;
+                return;
+            }
+        } else {
+            for f in [if player { "onPlayerHit" } else { "onDadHit" }, "onNoteHit"] {
+                self.tell(f, &[Value::Obj(e)]);
+            }
         }
         self.free().muted = false;
         let suffix = self.field(e, "animSuffix").text();
@@ -2040,6 +2366,8 @@ pub(super) enum Next {
     Event,
     Step,
     Note,
+    /// Só passar por aqui: alguma coisa some neste instante.
+    Pause,
     Tick,
 }
 
@@ -2061,6 +2389,19 @@ pub(super) struct Runner<'a> {
     /// Tempo que eles já gastaram e o motivo de terem parado.
     spent: Duration,
     stopped: Option<&'static str>,
+    /// Saltos que vão juntos agora, e onde a música começa e acaba para essa conta.
+    stride: u32,
+    span: [f64; 2],
+}
+
+/// Quantos saltos juntar para os quadros caberem no tempo de carga, com `part` da música já percorrida.
+fn stride_for(spent: Duration, part: f64) -> u32 {
+    let due = FRAME_TIME.mul_f64(if part.is_finite() { part.clamp(0.0, 1.0) } else { 1.0 });
+    match spent.saturating_sub(due) {
+        over if over <= SLACK => 1,
+        over if over <= SLACK * 2 => 2,
+        _ => MAX_STRIDE,
+    }
 }
 
 impl<'a> Runner<'a> {
@@ -2081,7 +2422,14 @@ impl<'a> Runner<'a> {
         notes.sort_by(|a, b| a.0.total_cmp(&b.0));
         let now = w.time();
         let tick = if input.frames && w.has_frames() { now + TICK_MS } else { f64::INFINITY };
-        Self { notes, note: 0, event: 0, step: 0, measure: None, now, tick, accept: input.screen.and_then(|s| Some(now + s.1?)), spent: Duration::ZERO, stopped: None }
+        Self { notes, note: 0, event: 0, step: 0, measure: None, now, tick, accept: input.screen.and_then(|s| Some(now + s.1?)), spent: Duration::ZERO, stopped: None, stride: 1, span: [now, input.chart.end_ms()] }
+    }
+
+    /// Começa em `to`: o que é de antes não toca de novo.
+    pub(super) fn skip_to(&mut self, input: &Input, clock: &Conductor, to: f64) {
+        self.note = self.notes.partition_point(|n| n.0 < to);
+        self.event = input.chart.events.partition_point(|e| e.time_ms < to);
+        self.step = clock.step_at(to.max(0.0)).ceil() as i64;
     }
 
     /// Empate: temporizador, tween, animação, evento, step, nota, quadro.
@@ -2100,9 +2448,12 @@ impl<'a> Runner<'a> {
                 offer(t.next, Next::Num(i));
             }
         }
-        for (id, ..) in w.on_stage() {
-            let waits = matches!(w.field(id, "animation"), Value::Obj(a) if matches!(w.field(a, "finishCallback"), Value::Func(_)));
-            if let Some(at) = w.anim_end(id).filter(|_| waits) {
+        // No NightmareVision quem tem lugar na cena também avisa quando uma pose acaba.
+        let cast = w.cast.iter().flatten().copied().filter(|_| w.is_night());
+        for id in w.on_stage().into_iter().map(|s| s.0).chain(cast) {
+            // Quase nenhum está no meio de uma animação que acaba: só a esses se pergunta quem espera por ela.
+            let Some(at) = w.anim_end(id) else { continue };
+            if matches!(w.field(id, "animation"), Value::Obj(a) if matches!(w.field(a, "finishCallback"), Value::Func(_))) {
                 offer(at, Next::Ended(id));
             }
         }
@@ -2112,6 +2463,9 @@ impl<'a> Runner<'a> {
         offer(clock.ms_at_step(self.step as f64), Next::Step);
         if let Some(n) = self.notes.get(self.note) {
             offer(n.0, Next::Note);
+        }
+        if let Some(at) = w.next_vanish() {
+            offer(at, Next::Pause);
         }
         offer(self.tick, Next::Tick);
         Some((next.0, next.1?))
@@ -2123,6 +2477,12 @@ impl<'a> Runner<'a> {
         w.now = Some(now);
         w.budget = EVENT_BUDGET;
         w.clock_at(now, clock, input.chart.codename.as_ref());
+        if w.is_night() {
+            // Cada instante tem os dados dele: um sorteio a mais num dos dois mundos, o da carga ou o da partida, não muda os seguintes.
+            w.rng = Rng::new(((at * 8.0).round() as i64 as u64 ^ 0x9E37_79B9).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+            // Os scripts perguntam em que pose cada um está, e a resposta não pode depender de haver quadros.
+            w.settle_poses();
+        }
         match what {
             Next::Timer(i) => {
                 let t = &mut w.timers[i];
@@ -2161,6 +2521,8 @@ impl<'a> Runner<'a> {
                 });
                 if let Value::Obj(a) = w.field(id, "animation") {
                     let call = w.field(a, "finishCallback");
+                    let live = w.field(a, "@live").truth();
+                    w.free().live |= live;
                     if w.field(a, "@once").truth() {
                         w.objs[a].fields.insert("finishCallback".into(), Null);
                     }
@@ -2172,6 +2534,10 @@ impl<'a> Runner<'a> {
                 self.event += 1;
                 w.native_event(e, clock);
                 let name = e.value.get("psych").and_then(serde_json::Value::as_str).unwrap_or(&e.kind);
+                if w.is_night() {
+                    w.night_event(name, e);
+                    return;
+                }
                 let params: Vec<Value> = e.value.get("params").and_then(serde_json::Value::as_array).into_iter().flatten().map(from_json).collect();
                 if name == "HScript Call" {
                     // `[função, argumentos separados por vírgula]`
@@ -2200,9 +2566,14 @@ impl<'a> Runner<'a> {
                 let measure = input.chart.codename.as_ref().map_or(0.0, |c| c.measure_at(step as f64).0).floor() as i64;
                 if self.measure != Some(measure) {
                     self.measure = Some(measure);
+                    if w.is_night() {
+                        w.night_section(measure);
+                    }
                     w.tell("measureHit", &[Num(measure as f64)]);
                 }
-                if step % 4 == 0 {
+                if w.is_night() {
+                    w.night_rest(self.tick.is_infinite());
+                } else if step % 4 == 0 {
                     let mut idle: Vec<usize> = w.free().extras.iter().filter(|(_, e)| e.rest_at <= now).map(|e| *e.0).collect();
                     idle.retain(|id| w.seat_of(*id).is_none());
                     for id in idle {
@@ -2219,6 +2590,8 @@ impl<'a> Runner<'a> {
                 self.note += 1;
                 w.note_hit(cast, line, dir, kind, player);
             }
+            // Sem ninguém a olhar a cena, é aqui que quem devia sumir some; senão a música não passaria deste instante.
+            Next::Pause => w.night_vanish(),
             Next::Tick => {
                 if self.accept.is_some_and(|at| now >= at) {
                     self.accept = None;
@@ -2232,12 +2605,16 @@ impl<'a> Runner<'a> {
 
     /// Três quadros de `update()` e `postUpdate()` em todos os scripts, com o relógio parado neste instante.
     fn tick_frames(&mut self, w: &mut World) {
-        self.tick += TICK_MS;
+        // Uma tela dura segundos: só uma música precisa de se poupar.
+        let part = (self.now - self.span[0]) / (self.span[1] - self.span[0]).max(1.0);
+        self.stride = if self.accept.is_none() && !w.free().listening { stride_for(self.spent, part) } else { 1 };
+        let step = TICK_MS * f64::from(self.stride);
+        self.tick += step;
         let started = Instant::now();
         w.settle_poses();
         // Vida e sons de um quadro dependem da partida: são de [`live`].
         w.free().muted = true;
-        for _ in 0..FRAMES_PER_TICK {
+        for _ in 0..FRAMES_PER_TICK * self.stride {
             w.frame(FRAME_MS / 1000.0, &|_| true);
             w.zoom_back();
         }
@@ -2248,7 +2625,7 @@ impl<'a> Runner<'a> {
         w.acts.retain(|a| !seen.contains(&a.0) && { seen.push(a.0); true });
         w.acts.reverse();
         let l = w.free();
-        (l.fine, l.glide) = (true, (TICK_MS / 1000.0) as f32);
+        (l.fine, l.glide) = (true, (step / 1000.0) as f32);
         self.spent += started.elapsed();
         if self.spent > FRAME_TIME {
             self.stop_frames("tempo de carga esgotado");
@@ -2274,14 +2651,24 @@ impl World<'_> {
                 if !self.class_of(*s).is_some_and(|c| c.funcs.contains_key(f)) || self.free().strikes.get(s).is_some_and(|n| *n >= FRAME_STRIKES) {
                     continue;
                 }
+                let l = self.free();
+                // Um quadro que depende da partida: na carga ninguém joga.
+                if !l.listening && l.paths.get(s).is_some_and(|p| l.own.iter().any(|o| o.1 == f && o.0 == *p)) {
+                    continue;
+                }
                 self.budget = FRAME_BUDGET;
                 let l = self.free();
                 // As setas de quem ouve o teclado são da thread: duas fontes brigariam pela mesma coluna.
                 let keyed = !l.listening && l.paths.get(s).is_some_and(|p| l.keyed.contains(p));
+                let ears = l.listening;
                 let before = l.mods.len();
+                let objects = self.objs.len();
                 self.call_script(*s, f, vec![Num(dt)]);
                 if keyed {
                     self.free().mods.truncate(before);
+                }
+                if keyed || ears {
+                    self.note_born(objects);
                 }
                 if self.budget == 0 {
                     *self.free().strikes.entry(*s).or_default() += 1;
@@ -2332,8 +2719,11 @@ fn play_out(w: &mut World, input: &Input, cast: &[Vec<usize>], hand: &mut Stageh
         };
         run.fire(w, input, cast, clock, at, what);
         let before = hand.cues.len();
+        let settling = Instant::now();
         hand.settle(w, input);
         if matches!(what, Next::Tick) {
+            // Ver o que um quadro mudou custa mais do que ele: conta no tempo dos quadros, e não no do resto da música.
+            run.spent += settling.elapsed();
             framed += hand.cues.len() - before;
             if framed > MAX_FRAME_CUES {
                 run.stop_frames("mudanças demais");
@@ -2357,7 +2747,7 @@ pub(super) struct Set<'a> {
     pub(super) clock: Conductor,
     pub(super) people: Vec<Vec<usize>>,
     leads: [Option<String>; 3],
-    start_ms: f64,
+    pub(super) start_ms: f64,
 }
 
 pub(super) fn assemble<'a>(input: &Input, art: &'a dyn Art) -> Option<Set<'a>> {
@@ -2369,6 +2759,10 @@ pub(super) fn assemble<'a>(input: &Input, art: &'a dyn Art) -> Option<Set<'a>> {
     let keyed = input.keys.iter().map(|k| k.0.clone()).collect();
     w.loose = Some(Box::new(Loose { replaced: input.replaced.clone(), mechanics: input.mechanics, keyed, own: input.own.to_vec(), listening: input.listening, ..Default::default() }));
     w.now = Some(start_ms);
+    if input.night {
+        let people = nightmare::people_of(input);
+        w.free().night = Some(Box::new(nightmare::Night::of(people)));
+    }
     let people = w.furnish(input, &info.lines);
     w.options(input);
     // `importScript` dentro de um script: os textos têm de estar à mão.
@@ -2390,6 +2784,9 @@ pub(super) fn assemble<'a>(input: &Input, art: &'a dyn Art) -> Option<Set<'a>> {
             w.cast[l.seat] = ids.first().copied();
         }
     }
+    if input.night {
+        w.night_furnish(input);
+    }
     for (path, src) in input.scripts.iter().filter(|(p, _)| !input.replaced.contains(p.trim_end_matches(".hx"))) {
         w.budget = BUDGET;
         w.load(path, src);
@@ -2400,7 +2797,13 @@ pub(super) fn assemble<'a>(input: &Input, art: &'a dyn Art) -> Option<Set<'a>> {
         w.objs[to].fields.insert(name.as_str().into(), Value::Bool(*on));
     }
     w.budget = BUDGET;
-    w.tell("create", &[]);
+    if input.night {
+        for f in ["onLoad", "create", "onAddSpriteGroups"] {
+            w.tell(f, &[]);
+        }
+    } else {
+        w.tell("create", &[]);
+    }
     // O mod monta as cores da barra antes dos scripts da música: com o jogador já à esquerda, elas nascem trocadas.
     if w.field(w.play, &input.hud.flip).truth() && let Value::List(l) = w.field(w.play, &input.hud.colors) {
         l.borrow_mut().reverse();
@@ -2432,70 +2835,41 @@ pub(super) fn assemble<'a>(input: &Input, art: &'a dyn Art) -> Option<Set<'a>> {
     Some(Set { w, clock, people, leads, start_ms })
 }
 
+/// O começo da música: no NightmareVision, a contagem antes dela, e ela só no zero. `seen` olha a cena depois de cada chamada.
+pub(super) fn open_song(w: &mut World, input: &Input, clock: &Conductor, start_ms: f64, seen: &mut dyn FnMut(&mut World)) {
+    if input.night {
+        for tick in 0..=4 {
+            let at = f64::from(tick - 4) * clock.crochet_at(0.0);
+            w.now = Some(at.max(start_ms + 1.0));
+            w.budget = EVENT_BUDGET;
+            w.tell("onCountdownTick", &[Num(f64::from(tick))]);
+            seen(w);
+        }
+        w.now = Some(0.0);
+    }
+    w.tell("onSongStart", &[]);
+    seen(w);
+}
+
 /// Percorre a música e devolve o cenário inteiro: as camadas do XML e o que os scripts põem, tiram e mudam.
 pub fn run(input: &Input, art: &dyn Art) -> Option<Output> {
     let Set { mut w, clock, people, leads, start_ms } = assemble(input, art)?;
     let montage = w.objs.len();
     let mut warnings = Vec::new();
-    for id in people.iter().flatten().copied().collect::<Vec<_>>() {
-        if w.seat_of(id).is_some() {
-            continue;
-        }
-        // Uma pasta de várias folhas não cabe num sprite só.
-        let image = w.sprite_of(id).map(|s| s.image.clone()).unwrap_or_default();
-        if image.contains(',') {
-            let who = w.field(id, "curCharacter").text().unwrap_or_else(|| "".into());
-            warnings.push(format!("[codename] WARN música=\"{}\" personagem=\"{who}\": extra em várias folhas ação=\"só a primeira\"", input.chart.name));
-            let first = image.split(',').next().unwrap_or_default().to_owned();
-            if let Some(s) = w.sprite_mut(id) {
-                s.image = first;
-            }
-        }
-        w.as_sprite(id);
-    }
-    let mut home = [([0.0; 2], [1.0; 2]); HudPart::COUNT];
-    let hud_parts = [([0.0; 2], [1.0; 2], 1.0); HudPart::COUNT];
-    for (h, id) in home.iter_mut().zip(w.free().hud) {
-        h.0 = [w.number(id, "@x") as f32, w.number(id, "@y") as f32];
-    }
+    w.free_extras(input, &people, &mut warnings);
     let montaged: Vec<usize> = w.on_stage().iter().map(|s| s.0).collect();
     let adjusts: HashMap<usize, ColorAdjust> = montaged.into_iter().filter_map(|id| Some((id, w.adjust_of(id)?))).collect();
     let on_camera = w.free().shaders.clone();
-    let filter = on_camera.into_iter().filter(|s| w.field(s.0, "@shader").text().is_some_and(|n| n.eq_ignore_ascii_case("adjustColor"))).find_map(|s| Some((w.adjust_with(s.0)?, if s.1 == Lens::Game { Cover::World } else { Cover::All })));
+    let filter = on_camera.into_iter().filter(|s| w.field(s.0, "@shader").text().is_some_and(|n| n.eq_ignore_ascii_case("adjustColor"))).collect::<Vec<_>>();
+    let filter = filter.iter().find_map(|s| {
+        let has = |l: Lens| filter.contains(&(s.0, l));
+        let cover = if has(Lens::All) || has(Lens::Game) && has(Lens::Hud) { Cover::All } else if has(Lens::Hud) { Cover::Hud } else { Cover::World };
+        Some((w.adjust_with(s.0)?, cover))
+    });
     let seat_adjust = std::array::from_fn(|who| w.cast[who].and_then(|id| w.adjust_of(id)));
-    let icon = |part: HudPart| w.field(w.loose.as_ref()?.hud[part as usize], "@icon").text().map(|t| t.to_string());
-    let look_icons = [icon(HudPart::Player), icon(HudPart::Opponent)];
-    let mut hand = Stagehand {
-        hud_parts,
-        hud_home: home,
-        icons: look_icons,
-        flip: false,
-        bar_colors: None,
-        zoom_by: 1.0,
-        look_by: [0.0; 2],
-        entries: Vec::new(),
-        seats: Default::default(),
-        born: std::array::from_fn(|i| w.cast[i].map_or(1.0, |id| w.pair(id, "scale")[0] as f32)),
-        hud: 1.0,
-        game: true,
-        zoom: input.stage.default_zoom,
-        fx: Effects::default(),
-        crowds: input.chart.codename.iter().flat_map(|c| &c.lines).zip(&people).filter(|(l, ids)| input.crowd && l.seat < 3 && ids.len() > 1).map(|(l, ids)| (l.seat, ids.clone())).collect(),
-        drift: [[0.0; 2]; 3],
-        held: false,
-        cues: Vec::new(),
-    };
-    // De onde cada um parte: o lugar do XML, sem o que os scripts já mexeram.
-    let slots = input.stage.slots.unwrap_or_default();
-    let homes = [(input.stage.boyfriend, slots.boyfriend), (input.stage.opponent, slots.opponent), (input.stage.girlfriend, slots.girlfriend)];
-    for (who, (pos, slot)) in homes.into_iter().enumerate() {
-        let data = w.cast[who].and_then(|id| w.field(id, "curCharacter").text()).and_then(|n| (input.character)(&n));
-        hand.born[who] = data.map_or(1.0, |d| d.scale) * slot.scale;
-        hand.seats[who] = w.cast[who].map(|_| Seat { pos, alpha: slot.alpha, tint: [255; 3], scroll: slot.scroll, scale: hand.born[who], fx: SpriteFx::NONE });
-    }
+    let mut hand = Stagehand::before(&mut w, input, &people);
     hand.settle(&mut w, input);
-    w.tell("onSongStart", &[]);
-    hand.settle(&mut w, input);
+    open_song(&mut w, input, &clock, start_ms, &mut |w| hand.settle(w, input));
     let stopped = play_out(&mut w, input, &people, &mut hand, &clock, &mut warnings);
     let live = input.scripts.iter().any(|(p, t)| (super::live::wants(t) || input.keys.iter().any(|k| k.0 == *p)) && !input.replaced.contains(p) && !input.still.contains(p));
 
@@ -2509,13 +2883,16 @@ pub fn run(input: &Input, art: &dyn Art) -> Option<Output> {
     if !l.unknown_shaders.is_empty() {
         warnings.push(format!("[shader] WARN música=\"{}\" shaders=\"{}\" ação=\"sem o efeito\"", input.chart.name, join(&l.unknown_shaders)));
     }
-    let mut near: Vec<String> = l.known_shaders.iter().filter_map(|(n, fx)| Some(format!("{n}: {}", fx.gap()?))).collect();
-    near.extend(l.hud_only.iter().map(|n| format!("{n}: no mod só o HUD, aqui a tela inteira")));
+    let mut near: Vec<String> = l.known_shaders.iter().map(|(n, gap)| format!("{n}: {gap}")).collect();
+    near.extend(l.hud_only.iter().map(|n| format!("{n}: no mod só o HUD, aqui também o cenário logo atrás das peças")));
     if !near.is_empty() {
         warnings.push(format!("[shader] música=\"{}\" aproximados=\"{}\"", input.chart.name, near.join("; ")));
     }
     if !l.lone_shaders.is_empty() {
         warnings.push(format!("[shader] WARN música=\"{}\" shaders de um sprite só=\"{}\" ação=\"o sprite aparece sem o efeito\"", input.chart.name, join(&l.lone_shaders)));
+    }
+    if let Some(n) = &l.night {
+        warnings.extend(nightmare::report(n, &input.chart.name, input.stage_name));
     }
     if !l.missing.is_empty() {
         warnings.push(format!("[codename] WARN música=\"{}\" sem_suporte=\"{}\" ação=\"ignorado\"", input.chart.name, join(&l.missing)));
@@ -2526,10 +2903,17 @@ pub fn run(input: &Input, art: &dyn Art) -> Option<Output> {
 
     // Altura de cada um pela fila de desenho.
     let mut rank: HashMap<usize, i32> = HashMap::new();
+    let mut inner = 0;
     for (i, id) in l.order.iter().enumerate() {
-        rank.insert(*id, i as i32);
+        rank.insert(*id, i as i32 + inner);
         if let Kind::Group(m) = &w.objs[*id].kind {
-            m.borrow().iter().for_each(|v| if let Value::Obj(o) = v { rank.insert(*o, i as i32); });
+            for v in m.borrow().iter() {
+                // Um que só aparece no meio da música continua no lugar dele dentro do grupo.
+                inner += i32::from(input.night);
+                if let Value::Obj(o) = v {
+                    rank.insert(*o, i as i32 + inner);
+                }
+            }
         }
     }
     let whole = std::array::from_fn(|who| w.cast[who].and_then(|id| rank.get(&id).copied()).unwrap_or(0));
@@ -2549,24 +2933,37 @@ pub fn run(input: &Input, art: &dyn Art) -> Option<Output> {
         }
     }
     kept.sort_by(|a, b| a.at_ms.total_cmp(&b.at_ms));
-    let mut order: Vec<usize> = (0..entries.len()).filter(|i| entries[*i].prop.alpha > 0.0 || kept.iter().any(|c| matches!(c.change, Change::PropAlpha(j, a) if j == *i && a > 0.0))).collect();
+    // O que um gancho do teclado cria aparece pela thread que o ouve ([`live`]), e não duas vezes.
+    let ours = |id: usize| !l.born.iter().any(|b| (b.0..b.1).contains(&id));
+    let mut order: Vec<usize> = (0..entries.len()).filter(|i| ours(entries[*i].id)).filter(|i| entries[*i].prop.alpha > 0.0 || kept.iter().any(|c| matches!(c.change, Change::PropAlpha(j, a) if j == *i && a > 0.0))).collect();
     for e in &mut entries {
         e.prop.adjust = adjusts.get(&e.id).copied();
         e.prop.z = rank.get(&e.id).copied().unwrap_or(0);
     }
     order.sort_by_key(|i| entries[*i].prop.z);
     let slots: HashMap<usize, usize> = order.iter().enumerate().map(|(new, old)| (*old, new)).collect();
-    kept.retain_mut(|c| match &mut c.change {
-        Change::PropPos(i, _) | Change::PropAlpha(i, _) | Change::PropPlay(i, ..) | Change::PropAngle(i, _) | Change::PropTint(i, _) | Change::PropScale(i, _) | Change::PropBar(i, _) | Change::PropFx(i, _) => slots.get(i).map(|n| *i = *n).is_some(),
-        _ => true,
+    kept.retain_mut(|c| match c.change.prop_mut() {
+        Some(i) => slots.get(i).map(|n| *i = *n).is_some(),
+        None => true,
     });
     let props = order.iter().map(|i| entries[*i].prop.clone()).collect();
     let mentions = |name: &str| input.scripts.iter().any(|(_, s)| s.contains("onEvent") && (s.contains(&format!("'{name}'")) || s.contains(&format!("\"{name}\""))));
-    let handled = input.chart.events.iter().map(|e| e.kind.clone()).filter(|k| matches!(k.as_str(), "HScript Call" | "Camera Flash" | "Alt Animation Toggle" | "Time Signature Change") || mentions(k)).collect();
-    let setup = StageSetup { zoom: input.stage.default_zoom, props, cues: kept, start_ms, whole: Some(whole), ..Default::default() };
+    let handled = input.chart.events.iter().map(|e| e.kind.clone()).filter(|k| matches!(k.as_str(), "HScript Call" | "Camera Flash" | "Alt Animation Toggle" | "Time Signature Change") || mentions(k) || input.night && *k == nightmare::CAMERA_ZOOM).collect();
+    let mut swaps = l.night.map(|n| n.swaps).unwrap_or_default();
+    // As trocas pedidas num gancho que a carga não roda: não se sabe quando, mas o personagem tem de estar à mão.
+    for (path, text) in input.scripts.iter().filter(|(p, _)| input.own.iter().any(|o| o.0 == *p)) {
+        for (who, id) in nightmare::loads_of(text) {
+            if !swaps.iter().any(|s| s.id.eq_ignore_ascii_case(&id) && s.who == who) && (input.character)(&id).is_some() {
+                swaps.push(Swap { who: who.into(), id, at_ms: crate::cast_plan::ANY_TIME, script: path.clone() });
+            }
+        }
+    }
+    let setup = StageSetup { zoom: input.stage.default_zoom, props, cues: kept, start_ms, swaps, whole: Some(whole), ..Default::default() };
     // Só quem já existia na montagem: dali em diante as duas execuções podem criar coisas em ordens diferentes.
     let ids = order.iter().enumerate().filter(|(_, old)| entries[**old].id < montage).map(|(new, old)| (entries[*old].id, new)).collect();
-    Some(Output { setup, mods: l.mods, leads, handled, warnings, filter, adjust: seat_adjust, note_fx, over: None, pause: None, music: l.music, video, live, ids })
+    let mut kin = Kin::default();
+    let later: Vec<(Twin, usize)> = entries.iter().enumerate().filter(|(_, e)| e.id >= montage && ours(e.id)).map(|(i, e)| (kin.name(e), i)).filter_map(|(k, i)| Some((k, *slots.get(&i)?))).collect();
+    Some(Output { later, setup, mods: l.mods, leads, handled, warnings, filter, adjust: seat_adjust, note_fx, over: None, pause: None, music: l.music, video, live, ids })
 }
 
 
@@ -2607,9 +3004,11 @@ pub fn screen(input: &Input, name: &str, text: &str, accepts: bool, art: &dyn Ar
             replaced: input.replaced,
             hud: input.hud,
             still: input.still,
+            shaders: input.shaders,
             statics: input.statics,
             frames: true,
             screen: Some((total, accepts.then_some(SCREEN_MS))),
+            night: false,
         },
         art,
     )?;
@@ -2645,4 +3044,21 @@ pub fn screen(input: &Input, name: &str, text: &str, accepts: bool, art: &dyn Ar
     }
     let shown = DefeatScreen { name: name.to_owned(), props, cues, sounds, music, accept_ms: 300.0, choices: if accepts { vec![choice] } else { Vec::new() }, ..Default::default() };
     Some((shown, out.video))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_slow_machine_compares_the_scene_less_often_and_catches_up() {
+        let ms = Duration::from_millis;
+        assert_eq!(stride_for(Duration::ZERO, 0.0), 1);
+        assert_eq!(stride_for(SLACK, 0.0), 1, "o começo é sempre mais caro");
+        assert_eq!(stride_for(SLACK + ms(1), 0.0), 2);
+        assert_eq!(stride_for(SLACK * 3, 0.0), MAX_STRIDE);
+        // O mesmo gasto, mais adiante na música, já cabe: volta ao passo fino.
+        assert_eq!(stride_for(SLACK * 3, 0.5), 1);
+        assert_eq!((stride_for(FRAME_TIME, 1.0), stride_for(FRAME_TIME, 7.0), stride_for(ms(1), f64::NAN)), (1, 1, 1));
+    }
 }

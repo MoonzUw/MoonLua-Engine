@@ -73,17 +73,92 @@ fn icon_path(id: &str, find: &dyn Fn(&str) -> Option<PathBuf>) -> Option<PathBuf
     let own = exact.or_else(|| crate::character::variant_chain(id).find_map(|n| find(&format!("icons/icon-{n}"))));
     let own = own.or_else(|| find(&format!("icons/{id}"))).or_else(|| find(&format!("icons/{id}/icon")));
     own.or_else(|| {
-        eprintln!("[icon] sem images/icons/icon-{id}.png: usando icon-face");
+        crate::song::warn_once(format!("[icon] WARN falta=\"images/icons/icon-{id}.png\" procurado=\"{}\" ação=\"icon-face\" (ou diga onde ele está em data/icons.json)", assets::searched(&format!("images/icons/icon-{id}.png"))));
         find("icons/icon-face")
     })
+}
+
+/// Um ícone que o mod não traz como `icon-<id>.png`, dito em `data/icons.json` (do mod ou do overlay dele).
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Listed {
+    /// Imagem em `images/`, com ou sem XML.
+    image: String,
+    /// Prefixos do quadro normal e do de quem perde.
+    #[serde(default)]
+    idle: Option<String>,
+    #[serde(default)]
+    losing: Option<String>,
+    /// Um pedaço do quadro: `[x, y, largura, altura]`.
+    #[serde(default)]
+    clip: Option<[f32; 4]>,
+}
+
+/// O ícone de `id` (nome do ícone ou do personagem) no primeiro `data/icons.json` que o tem.
+pub(crate) fn listed(id: &str) -> Option<IconArt> {
+    assets::find_all("data/icons.json").iter().find_map(|p| {
+        let all: std::collections::BTreeMap<String, serde_json::Value> = serde_json::from_str(&assets::read_text(p).ok()?)
+            .map_err(|e| crate::song::warn_once(format!("[icon] WARN arquivo=\"{}\" motivo=\"{e}\" ação=ignorado", p.display())))
+            .ok()?;
+        let own = all.into_iter().find(|(k, _)| k.eq_ignore_ascii_case(id))?.1;
+        let l: Listed = serde_json::from_value(own).map_err(|e| crate::song::warn_once(format!("[icon] WARN arquivo=\"{}\" ícone=\"{id}\" motivo=\"{e}\" ação=ignorado", p.display()))).ok()?;
+        Some(IconArt { image: l.image, idle: l.idle, losing: l.losing, clip: l.clip })
+    })
+}
+
+/// O pedaço `[x, y, largura, altura]` de um quadro, em pixels dele (as margens cortadas do atlas contam).
+fn cut(f: &SparrowFrame, [x, y, w, h]: [f32; 4]) -> SparrowFrame {
+    if f.rotated || !(w > 0.0 && h > 0.0) {
+        return f.clone();
+    }
+    // Onde o desenho começa dentro do quadro inteiro.
+    let (ox, oy) = (-f.frame_x, -f.frame_y);
+    let (l, t) = ((x - ox).clamp(0.0, f.width), (y - oy).clamp(0.0, f.height));
+    let (r, b) = ((x + w - ox).clamp(l, f.width), (y + h - oy).clamp(t, f.height));
+    SparrowFrame { x: f.x + l, y: f.y + t, width: r - l, height: b - t, frame_x: x - ox - l, frame_y: y - oy - t, frame_width: w, frame_height: h, ..f.clone() }
 }
 
 /// Os quadros normal e perdendo de `art` numa folha. Falta um: vale o outro.
 fn sheet_frames(atlas: &SparrowAtlas, art: &IconArt) -> Option<[SparrowFrame; 2]> {
     let frame = |p: &Option<String>| atlas.frames.get(*atlas.frames_with_prefix(p.as_deref()?).first()?).cloned();
+    let frame = |p: &Option<String>| frame(p).map(|f| art.clip.map_or_else(|| f.clone(), |c| cut(&f, c)));
     let (idle, losing) = (frame(&art.idle), frame(&art.losing));
     let normal = idle.clone().or_else(|| losing.clone())?;
     Some([normal, losing.or(idle)?])
+}
+
+/// Desenha o quadro `f` de `image`, `k` vezes menor, na casa `n` de `out` (casas `cell`, lado a lado): cada ponto é a média do pedaço
+/// que ele cobre, pesada pela opacidade.
+fn shrink(image: &Image, f: &SparrowFrame, k: f32, cell: [usize; 2], out: &mut [u8], n: usize) {
+    let (stride, wide) = (usize::from(image.width) * 4, cell[0] * 2 * 4);
+    let (ox, oy) = (-f.frame_x, -f.frame_y);
+    let span = |i: usize, off: f32, len: f32| {
+        let (a, b) = (i as f32 / k - off, (i + 1) as f32 / k - off);
+        (a.max(0.0).floor() as usize, b.min(len).ceil().max(0.0) as usize)
+    };
+    for y in 0..cell[1] {
+        let (y0, y1) = span(y, oy, f.height);
+        for x in 0..cell[0] {
+            let (x0, x1) = span(x, ox, f.width);
+            let (mut sum, mut seen) = ([0u32; 4], 0u32);
+            for sy in y0..y1 {
+                let row = (f.y as usize + sy) * stride;
+                for sx in x0..x1 {
+                    let i = row + (f.x as usize + sx) * 4;
+                    let Some(p) = image.bytes.get(i..i + 4) else { continue };
+                    let a = u32::from(p[3]);
+                    (0..3).for_each(|c| sum[c] += u32::from(p[c]) * a);
+                    sum[3] += a;
+                    seen += 1;
+                }
+            }
+            let to = y * wide + (n * cell[0] + x) * 4;
+            if let (Some(p), true) = (out.get_mut(to..to + 4), sum[3] > 0) {
+                (0..3).for_each(|c| p[c] = (sum[c] / sum[3]) as u8);
+                p[3] = (sum[3] / seen.max(1)) as u8;
+            }
+        }
+    }
 }
 
 impl<T: SkinTexture> HealthIconOf<T> {
@@ -160,6 +235,12 @@ impl HealthIcon2D {
         if crate::chart::is_nobody(id) {
             return Self::placeholder(id, color);
         }
+        if let Some(art) = listed(id) {
+            match Self::load_piece(store, id, &art, color, pixel) {
+                Some(icon) => return icon,
+                None => crate::song::warn_once(format!("[icon] WARN ícone=\"{id}\" pedido=\"images/{}.png\" quadros=\"{}\" procurado=\"{}\" motivo=\"data/icons.json aponta para o que não existe\" ação=\"o comum\"", art.image, art.idle.as_deref().unwrap_or_default(), assets::searched(&format!("images/{}.png", art.image)))),
+            }
+        }
         // Pasta da Codename com uma folha e os nomes das animações.
         if let Some(icon) = crate::codename_xml::icon(id).and_then(|a| Self::load_art(store, id, &a, color, pixel)) {
             return icon;
@@ -171,6 +252,39 @@ impl HealthIcon2D {
             }
         }
         Self::load_pixel_with(store, id, color, pixel)
+    }
+
+    /// Os dois quadros de `art` numa textura do tamanho deles: a folha de um personagem inteiro não ocupa a placa outra vez.
+    fn load_piece(store: &mut dyn TextureStore, id: &str, art: &IconArt, color: Color, pixel: bool) -> Option<Self> {
+        let png = crate::stage::find_layer_image(&art.image, None)?;
+        let image = crate::preload::decode_file(&png).map_err(|e| eprintln!("[icon] {}: {e}", png.display())).ok()?;
+        let (iw, ih) = (f32::from(image.width), f32::from(image.height));
+        let frames = if art.idle.is_none() && art.losing.is_none() {
+            let f = SparrowFrame { name: String::new(), x: 0.0, y: 0.0, width: iw, height: ih, frame_x: 0.0, frame_y: 0.0, frame_width: iw, frame_height: ih, rotated: false };
+            let f = art.clip.map_or_else(|| f.clone(), |c| cut(&f, c));
+            [f.clone(), f]
+        } else {
+            sheet_frames(&SparrowAtlas::from_file(png.with_extension("xml")).ok()?, art)?
+        };
+        let inside = |f: &SparrowFrame| !f.rotated && f.width >= 1.0 && f.height >= 1.0 && f.x >= 0.0 && f.y >= 0.0 && f.x + f.width <= iw && f.y + f.height <= ih;
+        if !frames.iter().all(inside) {
+            return None;
+        }
+        let whole = frames.iter().map(|f| f.logical_size()).fold(Vec2::ZERO, |a, b| a.max(b));
+        let k = (2.0 * ICON_SIZE / whole.x.max(whole.y)).min(1.0);
+        let cell = [(whole.x * k).ceil().max(1.0) as usize, (whole.y * k).ceil().max(1.0) as usize];
+        let mut out = vec![0u8; cell[0] * 2 * cell[1] * 4];
+        for (n, f) in frames.iter().enumerate() {
+            shrink(&image, f, k, cell, &mut out, n);
+        }
+        let tex = store.upload_rgba(cell[0] as u32 * 2, cell[1] as u32, &out, pixel_filter(pixel)).map_err(|e| eprintln!("[icon] {e}")).ok()?;
+        let mut icon = Self::with_texture(id, color, Some(tex));
+        let at = |n: usize| {
+            let (w, h) = (cell[0] as f32, cell[1] as f32);
+            SparrowFrame { name: String::new(), x: n as f32 * w, y: 0.0, width: w, height: h, frame_x: 0.0, frame_y: 0.0, frame_width: w, frame_height: h, rotated: false }
+        };
+        icon.sheet = Some(Box::new([at(0), at(1)]));
+        Some(icon)
     }
 
     fn load_art(store: &mut dyn TextureStore, id: &str, art: &IconArt, color: Color, pixel: bool) -> Option<Self> {
@@ -188,6 +302,7 @@ impl HealthIcon2D {
         let mut icon = Self::with_texture(id, color, Some(tex));
         icon.sheet = Some(Box::new(frames.unwrap_or_else(|| {
             let f = SparrowFrame { name: String::new(), x: 0.0, y: 0.0, width: tex.w, height: tex.h, frame_x: 0.0, frame_y: 0.0, frame_width: tex.w, frame_height: tex.h, rotated: false };
+            let f = art.clip.map_or_else(|| f.clone(), |c| cut(&f, c));
             [f.clone(), f]
         })));
         Some(icon)
@@ -348,7 +463,7 @@ mod tests {
         let xml = r#"<TextureAtlas><SubTexture name="Bendo instance 10000" x="10" y="20" width="126" height="115"/>
             <SubTexture name="Bravo0000" x="200" y="0" width="300" height="200"/></TextureAtlas>"#;
         let atlas = SparrowAtlas::parse(xml).unwrap();
-        let art = |idle: Option<&str>, losing: Option<&str>| IconArt { image: "f".into(), idle: idle.map(Into::into), losing: losing.map(Into::into) };
+        let art = |idle: Option<&str>, losing: Option<&str>| IconArt { image: "f".into(), idle: idle.map(Into::into), losing: losing.map(Into::into), clip: None };
         let names = |a: IconArt| sheet_frames(&atlas, &a).map(|f| f.map(|f| f.name));
         assert_eq!(names(art(Some("Bendo instance 1"), Some("Bravo"))).unwrap(), ["Bendo instance 10000", "Bravo0000"]);
         assert_eq!(names(art(Some("Bendo instance 1"), Some("não tem"))).unwrap(), ["Bendo instance 10000"; 2]);

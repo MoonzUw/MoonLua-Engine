@@ -30,6 +30,7 @@ use crate::alphabet::Alphabet;
 use crate::animate::{Affine, AnimateSprite, AnimateSprite2D};
 use crate::assets;
 use crate::audio::{MenuAudio, MenuSfx};
+use crate::branding::{Logo, Newgrounds, TitleLook};
 use crate::character::{Character, CharacterData};
 use crate::gfx::{Align, Blend, FontId, RenderList, SpriteParams, Tex, TextMetrics, TextureStore};
 use crate::online::Online;
@@ -37,6 +38,7 @@ use crate::render::{VIRTUAL_H, VIRTUAL_W};
 use crate::song::{order_by_weeks, Difficulty, SongEntry, Week};
 use crate::sparrow::{load_tex, try_load_sparrow_2d, Sprite2D};
 use crate::stage::{Stage, StageCamera};
+use crate::stickers::Gate;
 use crate::stage_setup::{Cue, StageSetup, TitleScreen, Track};
 use macroquad::prelude::*;
 use moonz_select::state::input::{Action, InputFrame};
@@ -142,6 +144,10 @@ pub struct MenuInput {
     pub tab: bool,
     /// Delete: apagar o mod escolhido.
     pub remove: bool,
+    /// Q e E: o personagem da semana no Story Mode.
+    pub other: [bool; 2],
+    /// Seguradas: cima, baixo, esquerda, direita.
+    pub held: [bool; 4],
     pub pointer: Pointer,
     pub text: TextInput,
 }
@@ -160,6 +166,8 @@ impl MenuInput {
             refresh: false,
             tab: f.pressed(Action::CharSelect),
             remove: f.pressed(Action::Remove),
+            other: [Action::FilterPrev, Action::FilterNext].map(|a| f.pressed(a)),
+            held: [Action::Up, Action::Down, Action::Left, Action::Right].map(|a| f.held(a)),
             pointer: Pointer::new(f.touch.x, f.touch.y, f.touch.just_pressed, f.wheel),
             text: TextInput::default(),
         }
@@ -189,6 +197,8 @@ impl MenuInput {
             refresh: any(&[KeyCode::F5]),
             tab: any(&[KeyCode::Tab]),
             remove: any(&[KeyCode::Delete]),
+            other: [KeyCode::Q, KeyCode::E].map(is_key_pressed),
+            held: [[KeyCode::Up, KeyCode::W], [KeyCode::Down, KeyCode::S], [KeyCode::Left, KeyCode::A], [KeyCode::Right, KeyCode::D]].map(|k| k.iter().any(|k| is_key_down(*k))),
             pointer: Pointer::new(mx * sx, my * sy, is_mouse_button_pressed(MouseButton::Left), -mouse_wheel().1),
             text: TextInput {
                 typed,
@@ -206,6 +216,12 @@ impl MenuInput {
 
     pub fn horizontal(&self) -> i32 {
         self.right as i32 - self.left as i32
+    }
+
+    /// Para onde as teclas seguradas apontam, `[x, y]`. Um toque mais curto que um quadro também conta.
+    pub fn way(&self) -> [i32; 2] {
+        let [up, down, left, right] = self.held;
+        [i32::from(right || self.right) - i32::from(left || self.left), i32::from(down || self.down) - i32::from(up || self.up)]
     }
 }
 
@@ -421,6 +437,7 @@ impl MenuContext {
 
     /// Avança o relógio, a GF e o alfabeto; retorna `true` num beat novo.
     pub fn tick(&mut self, dt: f32) -> bool {
+        self.flashing_lights = crate::settings::flashing_lights(self.flashing_lights);
         match self.audio.music_position_ms() {
             Some(pos) if (pos - self.last_audio_ms).abs() > f64::EPSILON => {
                 self.clock_ms = pos;
@@ -430,6 +447,9 @@ impl MenuContext {
         }
         self.time += dt;
         self.audio.update(dt);
+        if let Some(click) = crate::stickers::take_click() {
+            self.audio.play_data(click);
+        }
         let hit = self.beat.update(self.clock_ms);
         if hit {
             self.gf.on_beat(self.beat_number());
@@ -615,8 +635,17 @@ pub fn transition_2d(out: &mut RenderList, progress: f32) {
 }
 
 /// [`transition_2d`] desenhada agora no macroquad (laço do `main.rs`).
+///
+/// Com os adesivos na tela ela não aparece: eles já cobrem a troca. No primeiro quadro, em que a tela nova ainda não foi desenhada, o
+/// fundo deles é preto.
 pub fn draw_transition(progress: f32) {
     if progress.clamp(0.0, 1.0) >= 1.0 {
+        return;
+    }
+    if crate::stickers::covering() {
+        if progress <= 0.0 {
+            crate::gfx::mq::draw_now(|out, _| out.clear(0x0000_00FF), |_, _| {});
+        }
         return;
     }
     crate::gfx::mq::draw_now(|out, _| transition_2d(out, progress), |_, _| {});
@@ -682,11 +711,11 @@ pub fn intro_lines(beat: i64, pair: &(String, String)) -> Option<Vec<String>> {
     let v = |l: &[&str]| Some(l.iter().map(|s| s.to_string()).collect());
     match beat {
         i64::MIN..=0 => v(&[]),
-        1..=2 => v(&["moonlua engine"]),
-        3 => v(&["moonlua engine", "by moonzuw"]),
+        1..=2 => v(&["made with"]),
+        3 => v(&["made with", "by moonzuw"]),
         4 => v(&[]),
-        5..=6 => v(&["uma engine", "escrita em"]),
-        7 => v(&["uma engine", "escrita em", "rust"]),
+        5 => v(&["medalhas no"]),
+        6..=7 => v(&["medalhas no", "newgrounds"]),
         8 => v(&[]),
         9..=10 => v(&[&pair.0]),
         11 => v(&[&pair.0, &pair.1]),
@@ -698,7 +727,33 @@ pub fn intro_lines(beat: i64, pair: &(String, String)) -> Option<Vec<String>> {
     }
 }
 
+/// Imagem que acompanha os textos num beat da intro.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Badge {
+    /// O logotipo da engine, entre "made with" e quem a fez.
+    Engine,
+    /// O do Newgrounds, embaixo do nome, como no FNF.
+    Newgrounds,
+}
+
+/// Do segundo beat de cada quadro em diante, como o logotipo do Newgrounds no FNF.
+fn intro_badge(beat: i64) -> Option<Badge> {
+    match beat {
+        2..=3 => Some(Badge::Engine),
+        6..=7 => Some(Badge::Newgrounds),
+        _ => None,
+    }
+}
+
 pub struct TitleState {
+    /// Logotipos da abertura e o da tela de título da engine ([`crate::branding`]).
+    made_with: Option<Logo>,
+    newgrounds: Option<Newgrounds>,
+    /// Segundos desde que ele entrou na abertura.
+    newgrounds_age: f32,
+    engine_logo: Option<Logo>,
+    /// Quanto o logotipo ainda está crescido pelo último beat, 1 a 0.
+    bump: f32,
     logo: Option<Sprite2D>,
     enter: Option<Sprite2D>,
     /// "Press Enter" do FNF v0.8 (atlas do Animate, rótulos `Idle`/`Confirm`) no macroquad
@@ -764,6 +819,11 @@ impl TitleState {
     /// Sem sprites (fallback total; usado nos testes).
     pub fn empty() -> Self {
         Self {
+            made_with: None,
+            newgrounds: None,
+            newgrounds_age: 0.0,
+            engine_logo: None,
+            bump: 0.0,
             logo: None,
             enter: None,
             enter_atlas: None,
@@ -789,6 +849,9 @@ impl TitleState {
     pub fn load_with(store: &mut dyn TextureStore, caps: LoadCaps) -> Self {
         let mut s = Self::empty();
         s.intro_pair = pick_intro_text();
+        s.made_with = Logo::intro(store);
+        s.newgrounds = Newgrounds::load(store);
+        s.engine_logo = Logo::title(store);
         s.custom = ModTitle::load(store);
         s.opening = crate::video::opening().filter(|p| !crate::settings::opening_seen(p));
         s.logo = load_sprite(store, "logoBumpin").and_then(|mut sp| {
@@ -883,6 +946,7 @@ impl TitleState {
     }
 
     pub fn on_beat(&mut self) {
+        self.bump = 1.0;
         if let Some(logo) = self.logo.as_mut() {
             logo.play("bump", true);
         }
@@ -900,6 +964,7 @@ impl TitleState {
         }
         self.time += dt;
         self.flash = (self.flash - dt).max(0.0);
+        self.bump *= (-dt * 7.0).exp();
         if beat_hit {
             self.on_beat();
         }
@@ -918,10 +983,10 @@ impl TitleState {
         }
 
         if !self.intro_done {
-            if intro_lines(self.intro_beat(ctx), &self.intro_pair).is_none() || input.accept {
+            let shown = intro_badge(self.intro_beat(ctx)) == Some(Badge::Newgrounds);
+            self.newgrounds_age = if shown { self.newgrounds_age + dt } else { 0.0 };
+            if intro_lines(self.intro_beat(ctx), &self.intro_pair).is_none() || input.accept || input.back {
                 self.skip_intro();
-            } else if input.back {
-                return Transition::Quit;
             }
             return Transition::Stay;
         }
@@ -980,28 +1045,57 @@ impl TitleState {
 
         if !self.intro_done {
             if let Some(lines) = intro_lines(self.intro_beat(ctx), &self.intro_pair) {
+                let beat = self.intro_beat(ctx);
+                if (1..=3).contains(&beat) {
+                    return self.render_made_with(ctx, out, m, &lines, beat);
+                }
+                if let (Some(Badge::Newgrounds), Some(ng)) = (intro_badge(beat), &self.newgrounds) {
+                    ng.draw(out, [VIRTUAL_W / 2.0, VIRTUAL_H * 0.52 + 145.0], [300.0, 290.0], self.newgrounds_age, self.bump);
+                }
                 // createCoolText: linhas centralizadas a partir de y = 200.
                 for (i, line) in lines.iter().enumerate() {
-                    ctx.alphabet.draw(out, m, &line.to_uppercase(), VIRTUAL_W / 2.0, 200.0 + i as f32 * 80.0, 62.0, WHITE, 0.5);
+                    ctx.alphabet.draw(out, m, &t(line).to_uppercase(), VIRTUAL_W / 2.0, 200.0 + i as f32 * 80.0, 62.0, WHITE, 0.5);
                 }
             }
             return;
         }
 
-        if let Some(c) = &self.custom {
+        let ours = self.engine_logo.filter(|_| TitleLook::current() == TitleLook::MoonLua);
+        if let Some(c) = self.custom.as_ref().filter(|_| ours.is_none()) {
             c.render(out);
             return self.render_flash(ctx, out);
         }
 
         let pulse = ctx.pulse();
-        match &self.logo {
-            Some(logo) => logo.draw(out, vec2(-150.0, -100.0), 1.0, 0xFFFF_FFFF),
-            None => draw_fallback_logo(out, vec2(VIRTUAL_W * 0.27, VIRTUAL_H * 0.36), 1.0 + 0.06 * pulse),
+        // A mesma tela, com o logotipo da engine ou com o do jogo.
+        match (&self.logo, &ours) {
+            (_, Some(logo)) => logo.draw(out, [VIRTUAL_W * 0.26, VIRTUAL_H * 0.34], [600.0, 400.0], 1.0 + 0.045 * self.bump),
+            (Some(logo), None) => logo.draw(out, vec2(-150.0, -100.0), 1.0, 0xFFFF_FFFF),
+            _ => draw_fallback_logo(out, vec2(VIRTUAL_W * 0.27, VIRTUAL_H * 0.36), 1.0 + 0.06 * pulse),
         }
 
         // GF na frente do logo (ordem do TitleState.hx).
         ctx.render_gf(out, vec2(VIRTUAL_W * 0.4, VIRTUAL_H * 0.07), 1.0);
 
+        self.render_enter(out);
+        self.render_flash(ctx, out);
+    }
+
+    /// "Made with", o logotipo e quem a fez. Sem a imagem, o nome por escrito.
+    fn render_made_with(&self, ctx: &MenuContext, out: &mut RenderList, m: &dyn TextMetrics, lines: &[String], beat: i64) {
+        let write = |out: &mut RenderList, s: &str, y: f32| ctx.alphabet.draw(out, m, &s.to_uppercase(), VIRTUAL_W / 2.0, y, 62.0, WHITE, 0.5);
+        for (line, y) in lines.iter().zip([50.0, 625.0]) {
+            write(out, line, y);
+        }
+        if intro_badge(beat) == Some(Badge::Engine) {
+            match self.made_with {
+                Some(logo) => logo.draw(out, [VIRTUAL_W / 2.0, 375.0], [660.0, 430.0], 1.0 + 0.03 * self.bump),
+                None => write(out, "moonlua engine", 355.0),
+            }
+        }
+    }
+
+    fn render_enter(&self, out: &mut RenderList) {
         match (&self.enter, &self.enter_atlas, &self.enter_atlas2d) {
             (Some(e), _, _) => e.draw(out, vec2(100.0, VIRTUAL_H * 0.8), 1.0, 0xFFFF_FFFF),
             (None, Some(_), _) => out.legacy(legacy::TITLE_ENTER_ATLAS, [0.0; 3]),
@@ -1017,8 +1111,6 @@ impl TitleState {
                 text_outlined(out, "Aperte ENTER para começar", VIRTUAL_W * 0.33, VIRTUAL_H * 0.92, 56.0, with_alpha(color, blink), 0.5);
             }
         }
-
-        self.render_flash(ctx, out);
     }
 
     fn render_flash(&self, ctx: &MenuContext, out: &mut RenderList) {
@@ -1067,19 +1159,22 @@ pub enum MenuOption {
     StoryMode,
     Freeplay,
     Online,
+    /// Menu Skins ([`crate::skins_menu`]).
+    Skins,
     /// Menu de mods: sempre logo acima das opções.
     Mods,
     Options,
 }
 
 impl MenuOption {
-    pub const ALL: [MenuOption; 5] = [Self::StoryMode, Self::Freeplay, Self::Online, Self::Mods, Self::Options];
+    pub const ALL: [MenuOption; 6] = [Self::StoryMode, Self::Freeplay, Self::Online, Self::Skins, Self::Mods, Self::Options];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::StoryMode => "STORY MODE",
             Self::Freeplay => "FREEPLAY",
             Self::Online => "ONLINE",
+            Self::Skins => "SKINS",
             Self::Mods => "MODS",
             Self::Options => "OPTIONS",
         }
@@ -1103,6 +1198,12 @@ impl MenuOption {
                 ["mainmenu/online", "mainmenu/menu_online"],
                 ["online idle", "online basic", "online basic", "online basic"],
                 ["online selected", "online white", "online white", "online white"],
+            ),
+            // Idem.
+            Self::Skins => (
+                ["mainmenu/skins", "mainmenu/menu_skins"],
+                ["skins idle", "skins basic", "skins basic", "skins basic"],
+                ["skins selected", "skins white", "skins white", "skins white"],
             ),
             // O jogo base não tem este botão (a Psych tem `menu_mods`): sem atlas, vem do `button_text`.
             Self::Mods => (
@@ -1182,6 +1283,8 @@ impl MainMenuState {
             };
             if slot.is_none() && opt == MenuOption::Mods {
                 *slot = sheet("mainmenu/storymode").and_then(|(p, x)| crate::button_text::load(store, &p, &x)).and_then(ready);
+            } else if slot.is_none() && opt == MenuOption::Skins {
+                *slot = sheet("mainmenu/options").and_then(|(p, x)| crate::button_text::load_skins(store, &p, &x)).and_then(ready);
             } else if slot.is_none() && opt == MenuOption::Online {
                 let both = sheet("mainmenu/options").zip(sheet("mainmenu/freeplay"));
                 *slot = both.and_then(|(o, f)| crate::button_text::load_online(store, &o, &f)).and_then(ready);
@@ -1216,12 +1319,16 @@ impl MainMenuState {
     }
 
     pub fn update(&mut self, input: &MenuInput, dt: f32, ctx: &mut MenuContext) -> Transition {
+        // Passagem da volta de uma música que os menus de um mod abriram.
+        if crate::mod_hub::trip::coming() {
+            return Transition::Mods;
+        }
         self.time += dt;
         ctx.online.tick(dt);
         for sp in self.items.iter_mut().flatten() {
             sp.update(dt);
         }
-        let target = (self.selected as f32 - (MenuOption::ALL.len() - 1) as f32 / 2.0) * 20.0;
+        let target = (self.selected as f32 - (MenuOption::ALL.len() - 1) as f32 / 2.0) * 12.0;
         self.camera_y += (target - self.camera_y) * (dt * 8.0).min(1.0);
 
         if let Some((t, opt)) = self.confirming.as_mut() {
@@ -1234,6 +1341,10 @@ impl MainMenuState {
                     MenuOption::Freeplay => Transition::Freeplay,
                     MenuOption::Online => Transition::Online,
                     MenuOption::Mods => Transition::Mods,
+                    MenuOption::Skins => {
+                        crate::skins_menu::ask();
+                        Transition::Options
+                    }
                     MenuOption::Options => Transition::Options,
                 };
             }
@@ -1305,7 +1416,7 @@ impl MainMenuState {
                     sp.draw_centered(out, vec2(cx, y), scale, c32(with_alpha(WHITE, alpha)));
                 }
                 None => {
-                    let h = if active { 88.0 + 6.0 * pulse } else { 78.0 };
+                    let h = if active { 80.0 + 6.0 * pulse } else { 70.0 };
                     let color = if active { WHITE } else { Color::from_rgba(255, 200, 120, 255) };
                     if active {
                         let w = ctx.alphabet.width(m, opt.label(), h) + 70.0;
@@ -1335,11 +1446,11 @@ impl MainMenuState {
 /// Centro horizontal das opções do MainMenu (a GF ocupa a direita).
 const MAIN_MENU_X: f32 = 410.0;
 /// Distância do centro do botão ONLINE até o indicador.
-const ONLINE_BADGE_X: f32 = 290.0;
-/// Os botões encolhem um pouco: com cinco, o contorno do escolhido cobriria os vizinhos.
-const MAIN_MENU_SCALE: f32 = 0.9;
-/// Distância entre as opções (menor que os 160 do V-Slice, para caberem cinco) e centro da primeira: a lista fica centrada na tela.
-const MAIN_MENU_GAP: f32 = 124.0;
+const ONLINE_BADGE_X: f32 = 250.0;
+/// Os botões encolhem um pouco: com seis, o contorno do escolhido cobriria os vizinhos.
+const MAIN_MENU_SCALE: f32 = 0.76;
+/// Distância entre as opções (menor que os 160 do V-Slice, para caberem seis) e centro da primeira: a lista fica centrada na tela.
+const MAIN_MENU_GAP: f32 = 104.0;
 const MAIN_MENU_TOP: f32 = (VIRTUAL_H - MAIN_MENU_GAP * (MenuOption::ALL.len() - 1) as f32) / 2.0;
 
 // ---------------------------------------------------------------- Freeplay
@@ -1354,6 +1465,8 @@ pub struct FreeplayState {
     bg: Option<Tex>,
     lerp_selected: f32,
     bg_color: Color,
+    /// A música escolhida, à espera dos adesivos.
+    gate: Gate<Transition>,
     /// Nomes em maiúsculas (`"PHILLY NICE"`), na mesma ordem de `songs`.
     /// Refeitos só no `refresh`, para não alocar a cada quadro.
     upper_names: Vec<String>,
@@ -1380,6 +1493,7 @@ impl FreeplayState {
             bg: None,
             lerp_selected: 0.0,
             bg_color: Color::from_rgba(146, 113, 253, 255),
+            gate: Gate::default(),
             upper_names: Vec::new(),
         };
         s.refresh();
@@ -1430,6 +1544,12 @@ impl FreeplayState {
     }
 
     pub fn update(&mut self, input: &MenuInput, dt: f32, ctx: &mut MenuContext) -> Transition {
+        if let Some(go) = self.gate.poll() {
+            return go.unwrap_or(Transition::Stay);
+        }
+        if crate::mod_hub::trip::turn_back() {
+            return Transition::Mods;
+        }
         self.lerp_selected += (self.selected as f32 - self.lerp_selected) * (dt * 9.6).min(1.0);
         if let Some(song) = self.current() {
             let target = song_color(&song.name);
@@ -1463,7 +1583,9 @@ impl FreeplayState {
         if input.accept {
             if let Some(song) = self.current() {
                 ctx.audio.play(MenuSfx::Confirm);
-                return Transition::StartSong { dir: song.dir.clone(), difficulty: self.difficulty, pick: Default::default() };
+                crate::stickers::about_dir(&song.dir, &Default::default());
+                let go = Transition::StartSong { dir: song.dir.clone(), difficulty: self.difficulty, pick: Default::default() };
+                return self.gate.hold(go).unwrap_or(Transition::Stay);
             }
             ctx.audio.play(MenuSfx::Cancel);
         }
@@ -1600,6 +1722,8 @@ mod tests {
         assert_eq!(intro_lines(11, &pair), Some(vec!["a".into(), "b".into()]));
         assert_eq!(intro_lines(15, &pair).unwrap(), ["friday", "night", "funkin"]);
         assert_eq!(intro_lines(16, &pair), None);
+        // Os logotipos entram depois do texto deles e saem com ele.
+        assert_eq!([1, 2, 3, 4, 5, 6, 7, 8].map(intro_badge), [None, Some(Badge::Engine), Some(Badge::Engine), None, None, Some(Badge::Newgrounds), Some(Badge::Newgrounds), None]);
         assert_eq!(parse_intro_texts("oi--tchau\n\nsem separador\n x -- y "), vec![
             ("oi".to_string(), "tchau".to_string()),
             ("x".to_string(), "y".to_string()),
@@ -1615,6 +1739,11 @@ mod tests {
         // Enter durante a intro só pula a intro.
         assert_eq!(t.update(&press(|i| i.accept = true), 0.016, &mut c, false), Transition::Stay);
         assert!(t.intro_done);
+        // Esc também só pula.
+        let mut esc = TitleState::empty();
+        esc.on_enter(&mut c);
+        assert_eq!(esc.update(&press(|i| i.back = true), 0.016, &mut c, false), Transition::Stay);
+        assert!(esc.intro_done);
         // Sozinha: termina no beat 16.
         let mut t2 = TitleState::empty();
         t2.on_enter(&mut c);
@@ -1681,6 +1810,12 @@ mod tests {
     fn mods_entry_is_right_above_options_and_fits_the_screen() {
         let at = |o| MenuOption::ALL.iter().position(|x| *x == o);
         assert_eq!(at(MenuOption::Mods).map(|i| i + 1), at(MenuOption::Options));
+        // Skins abre a própria tela, hospedada pela Options.
+        let (mut s, mut c) = (MainMenuState::empty(), ctx());
+        s.selected = at(MenuOption::Skins).expect("botão");
+        s.update(&press(|i| i.accept = true), 0.016, &mut c);
+        assert_eq!(s.update(&MenuInput::default(), CONFIRM_DELAY, &mut c), Transition::Options);
+        assert!(crate::skins_menu::take_ask());
         // Todas as opções ficam visíveis, qualquer que seja a selecionada.
         let mut c = ctx();
         for selected in 0..MenuOption::ALL.len() {

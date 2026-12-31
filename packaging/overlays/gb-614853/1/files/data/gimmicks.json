@@ -1,6 +1,8 @@
 {
   "replaces": ["data/scripts/pendulum", "songs/icons", "songs/sustainEffect", "songs/money", "unownMechanic", "typhlosionMechanic", "freezeBar", "ljBar", "timeBar"],
   "still": ["songs/songUtils"],
+  "native": {"ndllexample_set_windows_transparent": "a janela fica como é; o mod só a chama com monochromeWindow, desligada de fábrica"},
+  "shaders": {"gameboy": {"dither": true}, "old": {"curve": 0.8}},
   "hud": {"bar": "customHealthBar", "frame": "customHealthBarBG", "player": "iconBF", "opponent": "iconDAD", "flip": "FlipIcons", "colors": "customHealthBarColors",
     "playerColor": "bfColor", "opponentColor": "dadColor", "art": "UI/base/healthBar", "margin": "setMarginColor", "marginPulse": "marginTween"},
   "fixes": {"songs/mauve-macabre/scripts/4343434": [["insert(-1, blackScreen);", ""]],

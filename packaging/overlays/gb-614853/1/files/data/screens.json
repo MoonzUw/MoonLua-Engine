@@ -11,7 +11,7 @@
     "music": "freakyMenu",
     "list": [
       {"id": "HypnoWeek", "name": "Hypno's Lullaby", "owned": true},
-      {"id": "LostSilverWeek", "name": "Lost Silver", "after": "lost-cause"},
+      {"id": "LostSilverWeek", "name": "Lost Silver"},
       {"id": "GlitchWeek", "name": "Missingno", "hidden": true}
     ]
   },
@@ -23,6 +23,7 @@
     "bubble": "UI/base/amusia/questionareTextBox",
     "panel": "UI/base/amusia/bigsquaredTextBox",
     "music": "FreeplayMenu",
+    "sell": {"rate": 0.5},
     "gifts": {
       "1Pokemon Silver": {"weeks": ["LostSilverWeek"]},
       "9Broken Vinyl": {"songs": ["shinto", "shitno"]}
@@ -39,10 +40,45 @@
     "frame": "menus/pokedex/boxes",
     "page": "menus/pokedex/altBG",
     "music": "PokedexTheme",
+    "reveal": "finish",
     "songs": {
       "1": "safety-lullaby", "2": "left-unchecked", "3": "lost-cause", "4": "monochrome", "5": "frostbite", "6": "frostbite", "7": "frostbite", "8": "insomnia",
       "9": "insomnia", "10": "missingno", "11": "brimstone", "12": "dissension", "13": "isotope", "14": "amusia", "15": "bygone-purpose", "16": "death-toll",
       "17": "purin", "18": "purin", "19": "shinto", "20": "shitno", "21": "shitno", "22": "pasta-night", "23": "pasta-night", "24": "pasta-night"
     }
+  },
+  "credits": {"file": "data/config/credits.xml", "music": "creditsTheme"},
+  "encounter": {
+    "name": "Cartridge Guy",
+    "after": "lost-cause",
+    "art": {"image": "menus/cartridgeguy/CartridgeGuy_Cutscene", "prefix": "CG_Cutscene_01"},
+    "asking": {"image": "menus/cartridgeguy/CartridgeGuy_Cutscene", "prefix": "CG_Cutscene_02"},
+    "panel": "menus/cartridgeguy/textBox",
+    "lines": ["Hello Player,", "want a free videogame?"],
+    "yes": "If your curiosity calls for more, you can find me elsewhere.",
+    "no": "If your curiosity calls for more, you can find me elsewhere.",
+    "yesSound": "cartridgeguy/selectorYes",
+    "noSound": "cartridgeguy/selectorNo",
+    "gift": {"weeks": ["LostSilverWeek"]}
+  },
+  "map": {
+    "image": "overworld/cinnabar",
+    "under": "overworld/ocean",
+    "music": "CinnabarOverworld",
+    "panel": "UI/pixel/textBox",
+    "tile": 16, "zoom": 3.75, "bounds": [16, 35, 400, 320], "start": [12, 9], "speed": 4,
+    "hero": {"image": "overworld/bf", "frame": [16, 16], "lift": 4, "down": [1, 0, 1, 2], "side": [7, 6], "up": [4, 3, 4, 5], "fps": 9},
+    "walls": [[3, 4, 1, 13], [4, 16, 1, 1], [5, 16, 1, 2], [5, 18, 15, 1], [20, 13, 1, 6], [20, 6, 1, 6], [9, 2, 1, 2], [12, 2, 2, 2],
+      [4, 4, 6, 4], [14, 4, 6, 4], [4, 10, 6, 4], [10, 12, 4, 4], [14, 12, 4, 4]],
+    "spots": [
+      {"at": [10, 2, 2, 2], "step": true, "open": "weeks"},
+      {"at": [20, 12, 1, 1], "step": true, "week": "GlitchWeek", "sound": "StartupBroke", "wait": 5},
+      {"at": [6, 13, 1, 1], "open": "credits"},
+      {"at": [11, 15, 1, 1], "open": "options"},
+      {"at": [15, 15, 1, 1], "open": "shop"},
+      {"at": [13, 7, 1, 1], "text": "North: Story\nSouth: Menu houses\nEast: ???"},
+      {"at": [9, 9, 1, 1], "text": "Why is this sign even here?"},
+      {"at": [9, 15, 1, 1], "text": "Left house: Credits\nMiddle house: Options\nRight house: Shop"}
+    ]
   }
 }

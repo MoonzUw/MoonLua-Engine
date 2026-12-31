@@ -191,8 +191,21 @@ pub struct SongFiles {
     pub arrow_skin: Option<String>,
     /// Luzes piscantes desligadas nas opções: os scripts da Psych perguntam. Também é de quem abre a música.
     pub calm: bool,
+    /// Pasta do mod de onde a música saiu. `None` = do jogo, ou montada sem [`load_song_pick`](crate::play::load_song_pick).
+    pub owner: Option<std::path::PathBuf>,
+    /// As skins do jogador. Como as regras, quem abre a música põe.
+    pub skins: crate::skins::Worn,
     /// As regras com que a partida é montada. Não vem do chart: quem abre a música põe.
     pub modifiers: crate::modifiers::ModifierSet,
+    /// O que foi pedido a [`load_song_pick`](crate::play::load_song_pick): serve para abrir a música noutra dificuldade.
+    pub opened: Option<Box<Opened>>,
+}
+
+/// De onde uma música foi aberta.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Opened {
+    pub arg: std::path::PathBuf,
+    pub pick: crate::play::SongPick,
 }
 
 /// `"ammo": 3` (todo tipo de nota que tem munição) ou `"ammo": {"Bullet": 3}`: quantas notas do tipo podem passar.

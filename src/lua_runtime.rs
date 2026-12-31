@@ -603,6 +603,11 @@ impl LuaScripts {
         !name.is_empty() && self.sources.iter().any(|(_, s)| quoted.iter().any(|q| s.contains(q)))
     }
 
+    /// `f` vale para o texto de algum script?
+    pub fn any(&self, f: impl Fn(&str) -> bool) -> bool {
+        self.sources.iter().any(|(_, s)| f(s))
+    }
+
     pub fn empty() -> Self {
         Self { sources: Vec::new(), vms: Vec::new(), limits: LuaLimits::default(), globals: SongGlobals::default() }
     }

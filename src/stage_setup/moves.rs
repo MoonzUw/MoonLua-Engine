@@ -181,7 +181,7 @@ impl World<'_> {
                     asked.extend(args.first().cloned());
                 }
             });
-            let key = asked.iter().find_map(|a| self.key_of(this, a, &mut Locals::new()));
+            let key = asked.iter().find_map(|a| self.key_of(this, a, &mut Locals::default()));
             if let Some(key) = key.filter(|k| matches!(k, Key::Dodge | Key::Attack)) {
                 out.push(Trigger { this, key, guards, cond, body });
             }
@@ -192,7 +192,7 @@ impl World<'_> {
     /// O script aceitaria a tecla agora?
     pub(super) fn is_open(&mut self, t: &Trigger) -> bool {
         let before = self.pressed.replace(t.key);
-        let mut l = Locals::new();
+        let mut l = Locals::default();
         let open = t.guards.iter().all(|(g, want)| self.eval(t.this, g, &mut l).truth() == *want) && self.eval(t.this, &t.cond, &mut l).truth();
         self.pressed = before;
         open
@@ -200,7 +200,7 @@ impl World<'_> {
 
     pub(super) fn press(&mut self, t: &Trigger) {
         let before = self.pressed.replace(t.key);
-        self.stmt(t.this, &t.body, &mut Locals::new(), &mut Null);
+        self.stmt(t.this, &t.body, &mut Locals::default(), &mut Null);
         self.pressed = before;
     }
 

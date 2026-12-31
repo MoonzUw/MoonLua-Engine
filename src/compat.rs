@@ -21,6 +21,8 @@ pub fn fnv64(bytes: &[u8]) -> u64 {
 pub enum Origin {
     VSlice,
     Codename,
+    /// Mods em `content/<mod>/`, ao lado de `assets/`.
+    NightmareVision,
     /// Psych 0.7 em diante: tudo em `assets/shared`.
     PsychNew,
     /// Psych 0.4 a 0.6: `assets/preload`.
@@ -37,6 +39,7 @@ impl Origin {
         match self {
             Self::VSlice => "v-slice",
             Self::Codename => "codename",
+            Self::NightmareVision => "nightmarevision",
             Self::PsychNew => "psych-0.7+",
             Self::PsychOld => "psych-0.4-0.6",
             Self::Kade => "kade",
@@ -48,6 +51,9 @@ impl Origin {
     /// Pelo conteúdo da pasta do jogo (a que tem `assets/` e `mods/`).
     pub fn detect(game: &Path) -> Self {
         let dir = |rel: &str| crate::assets::find_case_insensitive(game, rel).filter(|p| p.is_dir());
+        if dir(crate::mods::CONTENT_DIR).is_some_and(|c| entries(&c).iter().any(|p| crate::mod_download::import::is_pack(p))) {
+            return Self::NightmareVision;
+        }
         let roots: Vec<PathBuf> = ["assets", "assets/preload", "assets/shared", "mods"].iter().filter_map(|r| dir(r)).collect();
         let packs = dir("mods").map(|m| entries(&m)).unwrap_or_default();
         let all: Vec<&PathBuf> = roots.iter().chain(packs.iter().filter(|p| p.is_dir())).collect();
@@ -279,8 +285,8 @@ pub fn normalize_songs(mod_dir: &Path, origin: Origin) -> std::io::Result<SongRe
             let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
             let Some(want) = audio_name(&name) else { continue };
             r.renamed += usize::from(rename_into(&f, &f.with_file_name(&want))?);
-            if want.starts_with("Inst") && !want.ends_with(".ogg") {
-                r.warnings.push(format!("songs/{id}/{name}: a engine só toca .ogg; a música fica sem som"));
+            if want.starts_with("Inst") && !want.ends_with(".ogg") && !f.with_file_name(&want).with_extension("ogg").exists() {
+                r.warnings.push(format!("songs/{id}/{name}: sem versão em .ogg; para ouvi-la é preciso ter o `ffmpeg` instalado"));
             }
         }
     }
@@ -315,8 +321,16 @@ pub fn normalize_songs(mod_dir: &Path, origin: Origin) -> std::io::Result<SongRe
             }
         }
     }
+    // Charts ao lado do áudio: `songs/<música>/<música>-hard.json` ou `songs/<música>/charts/hard.json`.
+    for id in &ids {
+        for at in [format!("songs/{id}"), format!("songs/{id}/charts")] {
+            for f in entries(&mod_dir.join(&at)).into_iter().filter(|p| has_ext(p, "json")) {
+                check_chart(&f, &at, &mut r)?;
+            }
+        }
+    }
     if r.songs > 0 && r.charts == 0 {
-        r.warnings.push(format!("{} música(s) e nenhum chart em data/: só dá para ouvir", r.songs));
+        r.warnings.push(format!("{} música(s) e nenhum chart em data/ nem em songs/: só dá para ouvir", r.songs));
     }
     Ok(r)
 }
@@ -392,7 +406,8 @@ pub fn fill_characters(mod_dir: &Path) -> Vec<String> {
     let plain = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
     let sheets: Vec<PathBuf> = entries(&mod_dir.join("images/characters")).into_iter().filter(|p| has_ext(p, "xml")).collect();
     let mut wanted = BTreeSet::new();
-    for d in entries(&mod_dir.join("data")).into_iter().chain(entries(&mod_dir.join("data/songs"))).filter(|p| p.is_dir()) {
+    let songs = entries(&mod_dir.join("songs")).into_iter().flat_map(|d| [d.join("charts"), d]);
+    for d in entries(&mod_dir.join("data")).into_iter().chain(entries(&mod_dir.join("data/songs"))).chain(songs).filter(|p| p.is_dir()) {
         for f in entries(&d).into_iter().filter(|p| has_ext(p, "json")) {
             let Some(root) = read_chart(&f) else { continue };
             let Some(song) = song_object(&root) else { continue };
@@ -426,9 +441,9 @@ pub fn fill_characters(mod_dir: &Path) -> Vec<String> {
 /// Tipos de nota que [`crate::character::Character::sing_kind`] conhece.
 pub(crate) const NOTES: [&str; 5] = ["Alt Animation", "No Animation", "noanim", crate::scene::GF_SING, crate::scene::HEY];
 /// Eventos que a cena entende, além dos que têm script `.lua`.
-const EVENTS: [&str; 21] =
+const EVENTS: [&str; 22] =
     [
-        "FocusCamera", "ZoomCamera", "PlayAnimation", "SetCameraBop", "SetHealthIcon", "ScrollSpeed", "Hey!", "Play Animation", "Alt Idle Animation",
+        "FocusCamera", "ZoomCamera", "PlayAnimation", "SetCameraBop", "SetTargetBopSpeed", "SetHealthIcon", "ScrollSpeed", "Hey!", "Play Animation", "Alt Idle Animation",
         "Change Character", "Add Camera Zoom", "Screen Shake", "Camera Follow Pos", "Set Property", "Change Scroll Speed", "Set Cam Zoom", "Set Cam Pos", "Camera Bop", "BPM Change", "Continuous BPM Change", "",
     ];
 
@@ -530,6 +545,8 @@ pub(crate) mod tests {
             (vec![("assets/data/dad-battle/dad-battle.json", kade.as_str())], Origin::Kade),
             (vec![("assets/preload/images/KadeEngineLogo.png", "")], Origin::Kade),
             (vec![("assets/data/dad-battle/dad-battle.json", CHART)], Origin::Legacy),
+            (vec![("assets/preload/characters/x.json", "{}"), ("content/Mod/data/a/a-hard.json", CHART)], Origin::NightmareVision),
+            (vec![("assets/preload/characters/x.json", "{}"), ("content/leia.txt", "")], Origin::PsychOld),
             (vec![("assets/images/a.png", "")], Origin::Unknown),
         ] {
             let t = Tmp::new("origem", &files);

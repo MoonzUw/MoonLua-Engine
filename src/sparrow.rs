@@ -370,6 +370,13 @@ impl AnimationPlayer {
         true
     }
 
+    /// A animação atual passa a dar a volta, ou a parar no fim.
+    pub fn set_looped(&mut self, on: bool) {
+        if let Some(a) = self.current.as_ref().and_then(|n| self.anims.get_mut(n)) {
+            a.looped = on;
+        }
+    }
+
     pub fn update(&mut self, dt: f32) {
         let Some(anim) = self.current.as_ref().and_then(|n| self.anims.get(n)) else { return };
         if self.finished || anim.fps <= 0.0 {

@@ -54,7 +54,7 @@ impl DebugOverlay {
             let _ = writeln!(self.lines, "MEM: {mb} MB");
         }
         if build {
-            let _ = writeln!(self.lines, "MoonLua {}", crate::VERSION);
+            let _ = writeln!(self.lines, "MoonLua v{}", crate::VERSION);
         }
     }
 
@@ -88,6 +88,7 @@ mod tests {
         (0..60).for_each(|_| o.update(1.0 / 60.0, &s));
         assert!(o.lines.starts_with("FPS: 60\n"), "{}", o.lines);
         assert!(22.0 + 2.0 * LINE < AREA[1] + AREA[3], "as três linhas cabem");
+        assert!(o.lines.ends_with(concat!("MoonLua v", crate::version!(), "\n")), "{}", o.lines);
         s.show_memory = true;
         o.set(1.0, 144, &s);
         assert!(o.lines.starts_with("FPS: 144\n"));

@@ -38,6 +38,8 @@ Thumbs.db
 /mods/*
 !/mods/README.md
 /overlays/
+# Skins soltas do jogador.
+/skins/
 # Configuração antiga e logs locais do jogo e do launcher.
 /launcher.toml.bak
 /moonlua_*.txt

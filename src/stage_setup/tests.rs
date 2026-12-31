@@ -300,9 +300,9 @@ fn the_health_icon_comes_from_the_character_script() {
             PlayState.instance.iconP2.animation.addByPrefix('losing', 'Tinta brava', 24, true); }
         if (this.characterType == CharacterType.BF) PlayState.instance.iconP1.loadGraphic(Paths.image('IconeSolto')); } }";
     let icon = |s: &str, player: bool| super::character::icon(s, player, &Fake);
-    let sheet = IconArt { image: "NovosIcones".into(), idle: Some("Tinta instance 1".into()), losing: Some("Tinta brava".into()) };
+    let sheet = IconArt { image: "NovosIcones".into(), idle: Some("Tinta instance 1".into()), losing: Some("Tinta brava".into()), clip: None };
     assert_eq!(icon(script, false), Some(sheet));
-    assert_eq!(icon(script, true), Some(IconArt { image: "IconeSolto".into(), idle: None, losing: None }));
+    assert_eq!(icon(script, true), Some(IconArt { image: "IconeSolto".into(), idle: None, losing: None, clip: None }));
     for nothing in ["", "class A { function initHealthIcon(o) { super.initHealthIcon(o); } }", "class A { function initHealthIcon( }"] {
         assert_eq!(icon(nothing, false), None, "{nothing}");
     }

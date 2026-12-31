@@ -97,8 +97,8 @@ pub enum BlendFn {
     Adjust = 16,
     /// Aberração cromática: a cor do quad traz a distância em 16 bits ([`crate::color_adjust::draw_split`]).
     Split = 17,
-    /// Efeitos dos shaders de tela dos mods ([`crate::screen_fx`]). A cor do quad traz os números de cada um, e o `uv` vai de 0 a 1
-    /// de canto a canto.
+    /// Efeitos dos shaders de tela dos mods ([`crate::screen_fx`]). A cor do quad traz os números de cada um, ou o lugar deles em
+    /// [`RenderList::fx_rows`] ([`BlendFn::has_rows`]), e o `uv` vai de 0 a 1 de canto a canto.
     Blur = 18,
     /// Ar quente: a imagem inteira ondula em anéis.
     Heat = 19,
@@ -108,6 +108,43 @@ pub enum BlendFn {
     Blocks = 21,
     Snow = 22,
     Fireflies = 23,
+    /// Aberração cromática com distorção de almofada: cada cor é puxada para o meio com uma força.
+    Pincushion = 24,
+    /// Os quatro tons de um Game Boy, com ou sem pontilhado.
+    GameBoy = 25,
+    /// O vidro curvo de um monitor antigo, com as linhas de varredura.
+    Tube = 26,
+}
+
+impl BlendFn {
+    /// Um efeito de [`crate::screen_fx`]: tem um shader só dele, que uma placa pode recusar sem levar os modos de mistura junto.
+    pub fn is_screen_fx(self) -> bool {
+        self as u8 >= Self::Blur as u8
+    }
+
+    /// Os números dele estão em [`RenderList::fx_rows`]?
+    pub fn has_rows(self) -> bool {
+        matches!(self, Self::Snow | Self::Fireflies | Self::Tube)
+    }
+}
+
+/// Linhas de quatro números que um efeito de tela pode levar, e quantos efeitos por quadro.
+pub const FX_ROWS: usize = 5;
+pub const FX_SETS: usize = 8;
+pub type FxRows = [[f32; 4]; FX_ROWS];
+
+static NO_SCREEN_FX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A placa aceita os shaders dos efeitos de tela? Vale `true` até um backend dizer que não ([`refuse_screen_fx`]).
+pub fn screen_fx_ok() -> bool {
+    !NO_SCREEN_FX.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A placa recusou os shaders dos efeitos de tela: dali em diante valem as versões simples.
+pub(crate) fn refuse_screen_fx(why: &str) {
+    if !NO_SCREEN_FX.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("[shader] WARN a placa recusou os efeitos de tela ({why}); aberração e Game Boy simples, os outros não aparecem");
+    }
 }
 
 impl Blend {
@@ -238,6 +275,9 @@ pub enum RenderCmd {
     Legacy { slot: u16, args: [f32; 3] },
 }
 
+/// Quantos retângulos [`RenderList::areas_since`] devolve no máximo.
+pub const MAX_AREAS: usize = 8;
+
 /// Parâmetros de [`RenderList::sprite`]: os mesmos de `DrawTextureParams` do macroquad.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SpriteParams {
@@ -261,6 +301,8 @@ pub struct RenderList {
     logical: [f32; 2],
     skipped: u32,
     legacy: u32,
+    fx: [FxRows; FX_SETS],
+    fx_len: u8,
 }
 
 impl Default for RenderList {
@@ -276,7 +318,7 @@ fn finite2(p: [f32; 2]) -> bool {
 
 impl RenderList {
     pub fn with_capacity(cmds: usize, text_bytes: usize) -> Self {
-        Self { cmds: Vec::with_capacity(cmds), arena: String::with_capacity(text_bytes), logical: LOGICAL_HD, skipped: 0, legacy: 0 }
+        Self { cmds: Vec::with_capacity(cmds), arena: String::with_capacity(text_bytes), logical: LOGICAL_HD, skipped: 0, legacy: 0, fx: Default::default(), fx_len: 0 }
     }
 
     /// Começa um frame com a área lógica `logical` (mantém a capacidade: sem alocar).
@@ -285,11 +327,28 @@ impl RenderList {
         self.arena.clear();
         self.skipped = 0;
         self.legacy = 0;
+        self.fx_len = 0;
         self.logical = if finite2(logical) && logical[0] > 0.0 && logical[1] > 0.0 { logical } else { LOGICAL_HD };
     }
 
     pub fn logical(&self) -> [f32; 2] {
         self.logical
+    }
+
+    /// Guarda os números de um efeito de tela para este quadro e devolve o lugar deles. `None` = já há [`FX_SETS`] outros.
+    pub fn fx_rows(&mut self, rows: FxRows) -> Option<u8> {
+        let used = usize::from(self.fx_len);
+        if let Some(i) = self.fx[..used].iter().position(|r| *r == rows) {
+            return Some(i as u8);
+        }
+        *self.fx.get_mut(used)? = rows;
+        self.fx_len += 1;
+        Some(used as u8)
+    }
+
+    /// Os números de todos os efeitos deste quadro.
+    pub fn fx_sets(&self) -> &[FxRows] {
+        &self.fx[..usize::from(self.fx_len)]
     }
     pub fn cmds(&self) -> &[RenderCmd] {
         &self.cmds
@@ -357,6 +416,93 @@ impl RenderList {
                 _ => {}
             }
         }
+    }
+
+    /// Tira a cor do que foi desenhado desde o comando `start`, na proporção `k`. Quem tem mistura própria fica como está.
+    pub fn gray_since(&mut self, start: usize, k: f32) {
+        let fx = crate::screen_fx::SpriteFx { force: k, ..crate::screen_fx::SpriteFx::NONE };
+        let Some(effect) = fx.pack(0.0) else { return };
+        self.shade_since(start, effect);
+        // O que não tem textura leva a conta na própria cor.
+        let gray = |c: &mut u32| {
+            let [r, g, b, a] = c.to_be_bytes();
+            let y = 0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b);
+            let mix = |v: u8| (f32::from(v) + (y - f32::from(v)) * k.clamp(0.0, 1.0)).round() as u8;
+            *c = u32::from_be_bytes([mix(r), mix(g), mix(b), a]);
+        };
+        for cmd in self.cmds.iter_mut().skip(start) {
+            match cmd {
+                RenderCmd::Quad { tex: TexId::WHITE, color, blend: Blend::Alpha, .. } => color.iter_mut().for_each(gray),
+                RenderCmd::Tri { color, .. } | RenderCmd::Text { color, .. } => gray(color),
+                _ => {}
+            }
+        }
+    }
+
+    /// Retângulos da tela, sem se cobrirem, que juntos contêm o que foi desenhado desde o comando `start`: `(lista, quantos)`. Peças
+    /// vizinhas ficam no mesmo. Um pano que cobre quase a tela toda não conta. Não aloca.
+    pub fn areas_since(&self, start: usize) -> ([[f32; 4]; MAX_AREAS], usize) {
+        /// Folga em volta de cada peça, e distância até a qual duas são uma só.
+        const PAD: f32 = 6.0;
+        const NEAR: f32 = 24.0;
+        let [w, h] = self.logical;
+        let (mut out, mut n) = ([[0.0f32; 4]; MAX_AREAS], 0usize);
+        let mut view = View::screen(self.logical);
+        for cmd in self.cmds[..start.min(self.cmds.len())].iter().rev() {
+            if let RenderCmd::SetView(v) = cmd {
+                view = *v;
+                break;
+            }
+        }
+        let near = |a: &[f32; 4], b: &[f32; 4], gap: f32| a[0] <= b[2] + gap && b[0] <= a[2] + gap && a[1] <= b[3] + gap && b[1] <= a[3] + gap;
+        let join = |a: &[f32; 4], b: &[f32; 4]| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
+        let mut add = |points: &[[f32; 2]], view: &View| {
+            let mut r = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+            for p in points {
+                let p = view.apply(*p, [w, h]);
+                r = join(&r, &[p[0], p[1], p[0], p[1]]);
+            }
+            let mut r = [(r[0] - PAD).max(0.0), (r[1] - PAD).max(0.0), (r[2] + PAD).min(w), (r[3] + PAD).min(h)];
+            // Também cai fora o que não é número.
+            let solid = r[2] > r[0] && r[3] > r[1];
+            if !solid || (r[2] - r[0]) * (r[3] - r[1]) > 0.7 * w * h {
+                return;
+            }
+            // Crescer pode encostar em outro: repete até ninguém se tocar.
+            let mut i = 0;
+            while i < n {
+                // Sem lugar, junta com o que houver.
+                if near(&r, &out[i], NEAR) || n == MAX_AREAS {
+                    r = join(&r, &out[i]);
+                    n -= 1;
+                    out[i] = out[n];
+                    i = 0;
+                } else {
+                    i += 1;
+                }
+            }
+            out[n] = r;
+            n += 1;
+        };
+        for cmd in &self.cmds[start.min(self.cmds.len())..] {
+            match cmd {
+                RenderCmd::SetView(v) => view = *v,
+                RenderCmd::Quad { pos, color, .. } if color.iter().any(|c| c & 0xFF != 0) => add(pos, &view),
+                RenderCmd::Tri { pos, color, .. } if color & 0xFF != 0 => add(pos, &view),
+                RenderCmd::Text { size, x, y, color, align, len, .. } if color & 0xFF != 0 => {
+                    // A largura certa é de quem tem a fonte; esta sobra um pouco.
+                    let wide = *len as f32 * size * 0.62;
+                    let x = x - match align {
+                        Align::Left => 0.0,
+                        Align::Center => wide / 2.0,
+                        Align::Right => wide,
+                    };
+                    add(&[[x, y - size], [x + wide, y + size * 0.3]], &view);
+                }
+                _ => {}
+            }
+        }
+        (out, n)
     }
 
     /// Passa por um efeito de sprite ([`Blend::Shaded`]) as imagens desenhadas desde o comando `start`. Texto, retângulos e o que
@@ -507,6 +653,28 @@ impl RenderList {
                     ([*x, *y], *angle) = (p, *angle + radians);
                 }
                 _ => {}
+            }
+        }
+    }
+
+    /// Tira o que passa de `right` nos quads empilhados desde `start`, com a textura cortada junto. Só para quem ainda não girou.
+    pub fn cut_since(&mut self, start: usize, right: f32) {
+        if !right.is_finite() {
+            return;
+        }
+        for cmd in self.cmds.iter_mut().skip(start) {
+            let RenderCmd::Quad { pos, uv, .. } = cmd else { continue };
+            // Cada canto da direita anda pela borda em que está, até o da esquerda no máximo.
+            for (a, b) in [(0, 1), (3, 2)] {
+                let (a, b) = if pos[a][0] <= pos[b][0] { (a, b) } else { (b, a) };
+                let wide = pos[b][0] - pos[a][0];
+                if pos[b][0] <= right || wide <= 0.0 {
+                    continue;
+                }
+                let k = ((right - pos[a][0]) / wide).clamp(0.0, 1.0);
+                for v in [&mut *pos, uv] {
+                    v[b] = std::array::from_fn(|i| v[a][i] + (v[b][i] - v[a][i]) * k);
+                }
             }
         }
     }
@@ -764,6 +932,20 @@ pub trait Painter2D: TextureStore + TextMetrics {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_meter_is_cut_with_its_texture() {
+        let mut out = RenderList::default();
+        out.quad(TexId(7), [[0.0, 0.0], [100.0, 0.0], [100.0, 10.0], [0.0, 10.0]], [[0.0, 0.0], [50.0, 0.0], [50.0, 5.0], [0.0, 5.0]], [u32::MAX; 4], Blend::Alpha);
+        let edge = |out: &RenderList| if let RenderCmd::Quad { pos, uv, .. } = &out.cmds()[0] { (pos[1][0], pos[2][0], uv[1][0], uv[2][0], pos[0][0]) } else { panic!("quad") };
+        out.cut_since(0, 300.0);
+        out.cut_since(0, f32::NAN);
+        assert_eq!(edge(&out).0, 100.0);
+        out.cut_since(0, 40.0);
+        assert_eq!(edge(&out), (40.0, 40.0, 20.0, 20.0, 0.0));
+        out.cut_since(0, -5.0);
+        assert_eq!(edge(&out), (0.0, 0.0, 0.0, 0.0, 0.0));
+    }
+
     /// Trocar os mods só recarrega o que mudou.
     #[test]
     fn a_reload_keeps_the_textures_whose_file_is_the_same() {
@@ -921,6 +1103,48 @@ mod tests {
         l.circle([0.0, 0.0], -1.0, 0xFFFF_FFFF);
         assert!(l.is_empty());
         assert_eq!(l.skipped(), 3);
+    }
+
+    #[test]
+    fn areas_gather_neighbours_and_never_cover_each_other() {
+        let mut l = RenderList::default();
+        l.view(View { center: [0.0, 0.0], zoom: 1.0, angle: 0.0 });
+        l.rect(0.0, 0.0, 10.0, 10.0, 0xFFFF_FFFF);
+        let start = l.len();
+        // A câmera que já valia conta: o canto deste é o meio da tela.
+        l.rect(0.0, 0.0, 10.0, 10.0, 0xFFFF_FFFF);
+        l.view(View::screen(LOGICAL_HD));
+        l.rect(0.0, 0.0, 1280.0, 720.0, 0x0000_00FF);
+        l.rect(100.0, 100.0, 50.0, 50.0, 0xFFFF_FFFF);
+        l.rect(160.0, 100.0, 50.0, 50.0, 0xFFFF_FFFF);
+        l.rect(900.0, 500.0, 50.0, 50.0, 0xFFFF_FF00);
+        let (a, n) = l.areas_since(start);
+        assert_eq!(&a[..n], [[634.0, 354.0, 656.0, 376.0], [94.0, 94.0, 216.0, 156.0]]);
+        // Muitas peças longe umas das outras: o limite vale, e ainda cobre todas.
+        let mut l = RenderList::default();
+        for i in 0..60 {
+            l.rect((i % 12) as f32 * 105.0, (i / 12) as f32 * 140.0, 20.0, 20.0, 0xFFFF_FFFF);
+        }
+        let (a, n) = l.areas_since(0);
+        assert!((1..=MAX_AREAS).contains(&n));
+        assert!((0..60).all(|i| a[..n].iter().any(|r| r[0] <= (i % 12) as f32 * 105.0 && r[2] >= (i % 12) as f32 * 105.0 + 20.0 && r[1] <= (i / 12) as f32 * 140.0)));
+        assert!((0..n).all(|i| (0..i).all(|j| a[i][0] >= a[j][2] || a[j][0] >= a[i][2] || a[i][1] >= a[j][3] || a[j][1] >= a[i][3])));
+        assert_eq!(l.areas_since(999).1, 0);
+    }
+
+    #[test]
+    fn gray_reaches_images_colors_and_text() {
+        let mut l = RenderList::default();
+        l.rect(0.0, 0.0, 5.0, 5.0, 0xFF00_00FF);
+        let start = l.len();
+        l.rect(0.0, 0.0, 5.0, 5.0, 0xFF00_00FF);
+        l.sprite(Tex { id: TexId(3), w: 4.0, h: 4.0 }, 0.0, 0.0, 0xFFFF_FFFF, &SpriteParams::default(), Blend::Alpha);
+        l.gray_since(start, 0.0);
+        assert!(matches!(l.cmds()[1], RenderCmd::Quad { color: [0xFF00_00FF, ..], .. }));
+        l.gray_since(start, 1.0);
+        assert!(matches!(l.cmds()[0], RenderCmd::Quad { color: [0xFF00_00FF, ..], .. }), "o que veio antes fica");
+        assert!(matches!(l.cmds()[1], RenderCmd::Quad { color: [0x3636_36FF, ..], .. }));
+        assert!(matches!(l.cmds()[2], RenderCmd::Quad { blend: Blend::Shaded(1023), .. }));
     }
 
     #[test]

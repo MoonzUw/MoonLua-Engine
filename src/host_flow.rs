@@ -158,6 +158,10 @@ impl MenuFlow {
             }
             HostScreen::Mods => {
                 let t = self.mods.update(input, dt, ctx);
+                if !matches!(t, Transition::Stay | Transition::Options) {
+                    // Aqui o host leva a música de volta para eles (`resume_hub`).
+                    crate::mod_hub::trip::forget();
+                }
                 if t == Transition::MainMenu && self.mods.changed() {
                     self.enter(HostScreen::MainMenu, ctx);
                     return FlowAction::ReloadMods;
@@ -236,7 +240,8 @@ impl MenuFlow {
             HostScreen::Options => self.options.render(ctx, out, m),
             HostScreen::Story => self.story.render(ctx, out, m),
         }
-        if self.fade > 0.0 {
+        // Os adesivos já cobrem a troca.
+        if self.fade > 0.0 && !crate::stickers::covering() {
             transition_2d(out, 1.0 - self.fade / FADE_TIME);
         }
     }

@@ -13,6 +13,7 @@
 //!
 //! - Uma partida facilitada não vale recorde ([`ModifierSet::ranked`]). A partida Rival usa sempre o conjunto padrão.
 
+use crate::settings::tr;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
@@ -34,9 +35,9 @@ impl Mechanics {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Hell => "INFERNO",
+            Self::Hell => tr("INFERNO", "HELL"),
             Self::Standard => "NORMAL",
-            Self::Off => "DESLIGADAS",
+            Self::Off => tr("DESLIGADAS", "OFF"),
         }
     }
 

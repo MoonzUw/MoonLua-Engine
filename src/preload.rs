@@ -208,6 +208,11 @@ pub fn want_images(paths: &[PathBuf]) {
     enqueue(paths.iter().cloned(), false);
 }
 
+/// `path` foi pedida e ainda não está pronta?
+pub fn pending(path: &Path) -> bool {
+    lock().entries.get(path).is_some_and(|e| matches!(e.slot, Slot::Queued | Slot::Running))
+}
+
 /// Começa a decodificar os sons de `paths`.
 pub fn want_sounds(paths: &[PathBuf]) {
     enqueue(paths.iter().cloned(), true);

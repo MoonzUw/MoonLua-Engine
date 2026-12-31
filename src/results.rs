@@ -1647,6 +1647,8 @@ fn frame_clipped_2d(out: &mut RenderList, spr: &Sprite2D, index: usize, pos: Vec
 
 pub struct ResultsState {
     params: ResultsParams,
+    /// A saída, à espera dos adesivos.
+    gate: crate::stickers::Gate<Transition>,
     rank: Rank,
     /// Segundos desde que a tela abriu.
     time: f32,
@@ -1757,6 +1759,7 @@ impl ResultsState {
         let score = ScoreDisplay::new(params.score, f24(37.0));
         let mut s = Self {
             params,
+            gate: Default::default(),
             rank,
             time: 0.0,
             a,
@@ -1974,6 +1977,9 @@ impl ResultsState {
     }
 
     pub fn update(&mut self, input: &MenuInput, dt: f32, ctx: &mut MenuContext) -> Transition {
+        if let Some(go) = self.gate.poll() {
+            return go.unwrap_or(Transition::Stay);
+        }
         let prev = self.time;
         self.time += dt;
         let now = self.time;
@@ -2031,7 +2037,14 @@ impl ResultsState {
 
         if input.accept || input.back {
             self.leave(ctx);
-            return if self.params.story_mode { Transition::StoryMenu } else { Transition::Freeplay };
+            let go = match self.params.story_mode {
+                // Aberta pelos menus de um mod: a volta é para eles.
+                _ if crate::mod_hub::trip::turn_back() => Transition::Mods,
+                true => Transition::StoryMenu,
+                false => Transition::Freeplay,
+            };
+            // A volta à sala do Online não espera nada.
+            return if ctx.online.game().is_some() { go } else { self.gate.hold(go).unwrap_or(Transition::Stay) };
         }
         Transition::Stay
     }

@@ -24,7 +24,7 @@ use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle};
 
 use crate::assets;
 use crate::gfx::{Blend, Filter, RenderList, SpriteParams, Tex, TextureStore};
-use crate::script_entry::{quoted, song_script};
+use crate::script_entry::{quoted, song_script_for};
 use crate::settings::tr;
 
 const W: usize = 1280;
@@ -54,9 +54,9 @@ pub struct SongVideos {
 }
 
 impl SongVideos {
-    pub fn of_song(song: &str) -> Self {
+    pub fn of_song(song: &str, variation: Option<&str>) -> Self {
         let hook = VideoHooks::load().songs.remove(&crate::lua_runtime::song_folder(song)).unwrap_or_default();
-        let [intro, outro] = song_script(song).map(|t| video_names(&t)).unwrap_or_default();
+        let [intro, outro] = song_script_for(song, variation).map(|t| video_names(&t)).unwrap_or_default();
         let file = |n: Option<String>| n.and_then(|n| find_video(&n).or_else(|| still_of(&n)));
         Self { intro: file(hook.intro.or(intro)), outro: file(hook.outro.or(outro)) }
     }
@@ -787,7 +787,7 @@ impl VideoScreen {
         let alpha = (HINT_SECS - self.time).clamp(0.0, 1.0) * 0.8;
         if alpha > 0.0 {
             let c = macroquad::prelude::Color::new(1.0, 1.0, 1.0, alpha);
-            crate::menu::text_outlined(out, tr("Enter: pular", "Enter: skip"), W as f32 - 24.0, H as f32 - 24.0, 26.0, c, 1.0);
+            crate::menu::text_outlined(out, tr("Enter/Esc: pular", "Enter/Esc: skip"), W as f32 - 24.0, H as f32 - 24.0, 26.0, c, 1.0);
         }
     }
 }

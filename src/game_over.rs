@@ -745,6 +745,7 @@ mod tests {
         let prop = SetupProp {
             anim_offsets: Vec::new(),
             bar: None,
+            cut: None,
             adjust: None,
             atlas: false,
             flip_y: false,
@@ -752,7 +753,7 @@ mod tests {
             gap: [0.0; 2],
             owner: None,
             image: "fim".into(), solid: None, pos: [100.0, 50.0], scale: [1.0; 2], scroll: [0.0; 2], z: 0, alpha: 0.0, blend: Default::default(), color: None,
-            pixel: false, flip_x: false, anims: vec![anim("fica"), anim("entra")], playing: false, screen: false, over_notes: false, mirror: None, dance_every: 0.0, repeat: [false; 2], velocity: [0.0; 2],
+            pixel: false, flip_x: false, anims: vec![anim("fica"), anim("entra")], playing: false, screen: false, over_notes: false, over_hud: false, mirror: None, dance_every: 0.0, repeat: [false; 2], velocity: [0.0; 2],
             angle: 0.0, text: None, video: None,
         };
         let setup = StageSetup { zoom: 1.0, props: vec![prop], ..Default::default() };

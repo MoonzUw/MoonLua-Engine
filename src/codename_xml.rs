@@ -361,7 +361,7 @@ pub fn icon(id: &str) -> Option<crate::stage_setup::IconArt> {
     let data = crate::script_entry::safe_name(id).then(|| crate::assets::find_asset(&format!("images/{dir}/data.xml"))).flatten()?;
     let root = Node::parse(&crate::assets::read_text(data).ok()?)?;
     let anim = |name: &str| root.children.iter().find(|n| n.name == "anim" && n.get("name") == Some(name)).and_then(|n| n.get("anim")).map(str::to_owned);
-    Some(crate::stage_setup::IconArt { image: format!("{dir}/icon"), idle: anim("neutral"), losing: anim("lose").or_else(|| anim("losing")) })
+    Some(crate::stage_setup::IconArt { image: format!("{dir}/icon"), idle: anim("neutral"), losing: anim("lose").or_else(|| anim("losing")), clip: None })
 }
 
 #[cfg(test)]

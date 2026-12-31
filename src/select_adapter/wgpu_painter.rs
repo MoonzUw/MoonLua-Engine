@@ -32,7 +32,7 @@ use moonz_select::view::painter::{Align, Blend, DrawCmd, DrawList, Painter};
 use winit::window::Window;
 
 use crate::gfx::batch::{self, GlyphTable, PipeKind, QuadSink, TexKey};
-use crate::gfx::{BlendFn, GfxError, Painter2D, RenderList, Tex, TexId, TextMetrics, TextureStore};
+use crate::gfx::{BlendFn, FxRows, GfxError, Painter2D, FX_ROWS, FX_SETS, RenderList, Tex, TexId, TextMetrics, TextureStore};
 
 use super::painter::{clip_span, fit_prefix};
 use super::cpu_vfs::CpuGfx;
@@ -42,6 +42,10 @@ use super::vfs::Gfx;
 type Vertex = [u32; 5];
 
 const VERTEX_BYTES: u64 = std::mem::size_of::<Vertex>() as u64;
+/// A área lógica (16 bytes) e os números dos efeitos de tela ([`RenderList::fx_sets`]).
+const UNIFORM_BYTES: u64 = 16 + (FX_SETS * FX_ROWS * 16) as u64;
+// `U.rows` do shader.
+const _: () = assert!(FX_SETS * FX_ROWS == 40);
 const CLEAR: wgpu::Color = wgpu::Color { r: 18.0 / 255.0, g: 12.0 / 255.0, b: 30.0 / 255.0, a: 1.0 };
 /// Tamanho de rasterização do atlas da fonte (o texto é escalado a partir daqui).
 const FONT_BASE_PX: f32 = 32.0;
@@ -50,7 +54,7 @@ const ATLAS_W: u32 = 512;
 const EXTRA_BASE_PX: f32 = 48.0;
 
 const SHADER: &str = r#"
-struct U { screen: vec2<f32>, pad: vec2<f32> };
+struct U { screen: vec2<f32>, pad: vec2<f32>, rows: array<vec4<f32>, 40> };
 @group(0) @binding(0) var<uniform> u: U;
 @group(1) @binding(0) var t: texture_2d<f32>;
 @group(1) @binding(1) var s: sampler;
@@ -200,7 +204,7 @@ fn adjust(d: vec3<f32>, p: vec4<f32>) -> vec3<f32> {
     return clamp(mix(vec3<f32>(dot(h, vec3<f32>(0.2126, 0.7152, 0.0722))), h, t), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-// ---- Efeitos de tela dos mods (18 a 23): mantenha igual ao GLSL de `gfx/mq.rs`. ----
+// ---- Efeitos de tela dos mods (18 a 26): mantenha igual ao GLSL de `gfx/mq.rs`. ----
 fn fetch(p: vec2<f32>) -> vec3<f32> {
     let size = vec2<i32>(textureDimensions(back));
     let q = p - 0.5;
@@ -216,6 +220,22 @@ fn fetch(p: vec2<f32>) -> vec3<f32> {
 fn hash1(v: f32) -> f32 { return fract(sin(v) * 43768.5453); }
 fn hash2(v: vec2<f32>) -> f32 { return fract(sin(dot(v, vec2<f32>(12.9898, 78.233))) * 43768.5453); }
 fn hash22(v: vec2<f32>) -> vec2<f32> { return vec2<f32>(hash2(v + 77.77), hash2(v + 999.999)); }
+// As rotas dos vaga-lumes são as do shader: o mesmo sorteio.
+fn route1(p: vec2<f32>) -> f32 {
+    var a = fract(p.xyx * vec3<f32>(213.897, 653.453, 253.098));
+    a = a + dot(a, a.yzx + 79.76);
+    return fract((a.x + a.y) * a.z);
+}
+fn route(p: vec2<f32>) -> vec2<f32> {
+    let n = route1(p);
+    return vec2<f32>(n, route1(p + n));
+}
+fn tone(i: i32) -> vec3<f32> {
+    if (i == 0) { return vec3<f32>(8.0, 24.0, 32.0) / 255.0; }
+    if (i == 1) { return vec3<f32>(52.0, 104.0, 86.0) / 255.0; }
+    if (i == 2) { return vec3<f32>(136.0, 192.0, 112.0) / 255.0; }
+    return vec3<f32>(224.0, 248.0, 208.0) / 255.0;
+}
 fn effect(mode: u32, at: vec2<f32>, uv: vec2<f32>, d: vec3<f32>, c: vec4<f32>) -> vec3<f32> {
     let size = vec2<f32>(textureDimensions(back));
     let b = floor(c * 255.0 + 0.5);
@@ -223,14 +243,16 @@ fn effect(mode: u32, at: vec2<f32>, uv: vec2<f32>, d: vec3<f32>, c: vec4<f32>) -
     if (mode == 18u) {
         // Oito direções e quatro anéis; a soma do shader dos mods escurece um pouco, e aqui também.
         let r = b.r / 255.0 * 64.0 * size.y / 720.0;
-        if (r < 0.3) { return d * 33.0 / 42.0; }
+        // O filtro do OpenFL não escurece.
+        let light = select(33.0 / 42.0, 1.0, b.b > 0.5);
+        if (r < 0.3) { return d * light; }
         var sum = d;
         for (var k = 0; k < 8; k = k + 1) {
             let a = f32(k) * 0.78539816;
             let dir = vec2<f32>(cos(a), sin(a)) * r;
             for (var i = 1; i <= 4; i = i + 1) { sum = sum + fetch(at + dir * f32(i) * 0.25); }
         }
-        return sum / 42.0;
+        return sum / 33.0 * light;
     }
     let phase = wide / 65536.0 * 6.2831853;
     if (mode == 19u) {
@@ -242,6 +264,11 @@ fn effect(mode: u32, at: vec2<f32>, uv: vec2<f32>, d: vec3<f32>, c: vec4<f32>) -
         return fetch(at + vec2<f32>(o, 0.0) * size);
     }
     if (mode == 21u) {
+        if (b.a > 199.5) {
+            // Quadrados: a conta do `pixel.frag` que os mods usam, com o tamanho de 0 a 8.
+            let cell = vec2<f32>(wide / 65535.0 * 8.0) / vec2<f32>(500.0, 275.0);
+            return fetch(at + (floor(uv / cell) * cell - uv) * size);
+        }
         let seed = wide / 15.0;
         let thr = b.b / 255.0 * 0.25;
         var p = uv;
@@ -262,39 +289,100 @@ fn effect(mode: u32, at: vec2<f32>, uv: vec2<f32>, d: vec3<f32>, c: vec4<f32>) -
         if (b.a < 4.5) { return fetch(at + (fract(p) - uv) * size); }
         return vec3<f32>(fetch(at + vec2<f32>(0.16 * g, 0.0) * size).r, fetch(at + vec2<f32>(0.04 * g, 0.0) * size).g, fetch(at + vec2<f32>(-0.8 * g, 0.0) * size).b);
     }
+    // Neve, vaga-lumes e tubo: os números vêm em `u.rows` (`RenderList::fx_rows`); a cor diz onde.
+    let slot = min(u32(b.r), 7u) * 5u;
+    let r0 = u.rows[slot];
+    let r1 = u.rows[slot + 1u];
+    let r2 = u.rows[slot + 2u];
+    let t = r0.x;
     if (mode == 22u) {
         // Camadas de flocos em paralaxe, as de longe menores.
-        let t = wide / 100.0;
-        let width = b.a / 50.0;
+        let r3 = u.rows[slot + 3u];
+        let r4 = u.rows[slot + 4u];
+        let seeded = r1.y > 0.5;
+        let dof = r0.y;
+        let depth = r0.z;
+        let width = r0.w;
         var light = 0.0;
-        for (var i = 0; i < i32(b.b); i = i + 1) {
+        for (var i = 0; i < min(i32(r1.x), 64); i = i + 1) {
             let fi = f32(i);
-            var q = vec2<f32>(uv.x, uv.y * 0.5625) * (1.0 + fi * 0.6) + 7.0;
-            q = q + vec2<f32>(q.y * (width * fract(fi * 7.238917) - width * 0.5), -t / (1.0 + fi * 0.018));
-            let cell = floor(q);
-            let r = hash22(cell + fi * 3.17);
-            let k = (fract(q) - 0.5 + 0.9 * r - 0.45) * vec2<f32>(1.0, 1.0);
-            let s = abs(k);
+            let far_by = 1.0 + fi * depth;
+            var q = vec2<f32>(uv.x, uv.y * 0.5625);
+            var sway = 7.238917;
+            if (seeded) { q = (q + vec2<f32>(1280.0, 720.0)) * far_by; sway = r4.w; } else { q = q * far_by + 7.0; }
+            q = q + vec2<f32>(q.y * (width * fract(fi * sway) - width * 0.5), -t / (1.0 + fi * depth * 0.03));
+            var r = vec2<f32>(0.0);
+            if (seeded) {
+                // O sorteio do shader do mod, com os números dele.
+                let n = vec3<f32>(floor(q), r2.w + fi);
+                let m = floor(n) * 0.00001 + fract(n);
+                let v = r2.xyz * m.x + r3.xyz * m.y + r4.xyz * m.z;
+                r = fract((r3.w + m) / fract(v)).xy;
+            } else {
+                r = hash22(floor(q) + fi * 3.17);
+            }
+            let s = abs(fract(q) - 0.5 + 0.9 * r - 0.45) + 0.01 * abs(2.0 * fract(10.0 * q.yx) - 1.0);
             let far = 0.6 * max(s.x - s.y, s.x + s.y) + max(s.x, s.y) - 0.01;
-            let edge = 0.005 + 0.05 * min(0.5 * abs(fi - 5.0), 1.0);
-            light = light + (1.0 - smoothstep(-edge, edge, far)) * r.x / (1.0 + 0.02 * fi * 0.6);
+            let edge = 0.005 + 0.05 * min(0.5 * abs(fi - 5.0 - dof), 1.0);
+            light = light + (1.0 - smoothstep(-edge, edge, far)) * r.x / (1.0 + 0.02 * fi * depth);
         }
         return min(d + light, vec3<f32>(1.0));
     }
-    // Vaga-lumes: seis pequenos (1), três maiores (2) ou os dois (3).
-    let t = wide / 100.0;
-    let q = (uv * 2.0 - 1.0) * vec2<f32>(1.7777778, 1.0);
-    var glow = 0.0;
-    for (var i = 0; i < 6; i = i + 1) {
-        let fi = f32(i);
-        let r = hash22(vec2<f32>(fi, fi * 2.0));
-        let to = distance(q, vec2<f32>(cos(t * r.x + fi) * 2.0, sin(t * r.y + fi)));
-        var size_of = 0.0;
-        if (b.a != 2.0) { size_of = 0.003; }
-        if (b.a >= 2.0 && i < 3) { size_of = size_of + 0.01; }
-        glow = glow + size_of / max(to, 0.001) * (sin(t + fi) / 2.5 + 0.7);
+    if (mode == 23u) {
+        // Vaga-lumes: seis pequenos (1), três maiores (2) ou os dois (3), no pano que o mod lhes deu.
+        let q = ((uv - r1.xy) / r1.zw * 2.0 - 1.0) * vec2<f32>(r2.x, 1.0);
+        var glow = 0.0;
+        for (var i = 0; i < 6; i = i + 1) {
+            let fi = f32(i);
+            let r = route(vec2<f32>(fi, fi * 2.0));
+            let to = distance(q, vec2<f32>(cos(t * r.x + fi) * 2.0, sin(t * r.y + fi)));
+            var size_of = 0.0;
+            if (abs(r0.z - 2.0) > 0.5) { size_of = 0.003; }
+            if (r0.z > 1.5 && i < 3) { size_of = size_of + 0.01; }
+            glow = glow + size_of / max(to, 0.001) * (sin(t + fi) / 2.5 + 0.7);
+        }
+        return min(d + glow * r0.y * vec3<f32>(0.5, 0.6, 0.2), vec3<f32>(1.0));
     }
-    return min(d + glow * b.b / 255.0 * vec3<f32>(0.5, 0.6, 0.2), vec3<f32>(1.0));
+    if (mode == 26u) {
+        // O vidro: quanto mais perto de um canto, mais longe se busca a imagem. Fora dela não há luz.
+        let c2 = uv * 2.0 - 1.0;
+        let p = c2 * (1.0 + r0.x * c2.yx * c2.yx * vec2<f32>(1.0, 1.3)) * 0.5 + 0.5;
+        let rim = smoothstep(vec2<f32>(0.0), vec2<f32>(0.006), p) * smoothstep(vec2<f32>(0.0), vec2<f32>(0.006), 1.0 - p);
+        let row = p.y * 720.0;
+        var line = 1.0;
+        if (row - floor(row / 4.0) * 4.0 < 2.0) { line = 1.0 - r0.y; }
+        return fetch(at + (p - uv) * size) * (rim.x * rim.y * line);
+    }
+    let k = wide / 65535.0;
+    if (mode == 24u) {
+        // Quanto mais longe do meio, mais cada cor é puxada para ele.
+        let st = uv - 0.5;
+        let o = -st * dot(st, st) * k * size;
+        return vec3<f32>(fetch(at + o).r, fetch(at + o * 0.5).g, fetch(at + o * 0.25).b);
+    }
+    // Os dois tons mais perto; quase empatados, eles se alternam em xadrez.
+    var first = tone(0);
+    var second = first;
+    var at1 = 0;
+    var at2 = 0;
+    var d1 = 9.0;
+    var d2 = 9.0;
+    for (var i = 0; i < 4; i = i + 1) {
+        let c4 = tone(i);
+        let e = distance(d, c4);
+        if (e <= d1) {
+            second = first; at2 = at1; d2 = d1;
+            first = c4; at1 = i; d1 = e;
+        } else if (e <= d2) {
+            second = c4; at2 = i; d2 = e;
+        }
+    }
+    if (b.b > 0.5 && d2 - d1 <= 0.125) {
+        let cell = vec2<i32>(floor(uv * vec2<f32>(640.0, 360.0)));
+        let light = (cell.x + cell.y) % 2 != 0;
+        if (light != (at1 > at2)) { first = second; }
+    }
+    return mix(d, first, k);
 }
 
 // ---- Blend::Shaded: o shader de um sprite só. Mantenha igual ao `FRAG_SPRITE` de `gfx/mq.rs`. ----
@@ -316,8 +404,15 @@ fn fs_sprite(i: BOut) -> @location(0) vec4<f32> {
         let force = f32((i.mode >> 8u) & 1023u) / 1023.0 * 4.0;
         c = pre(uv + vec2<f32>(0.05 * force * sin(phase + uv.y * f32(i.mode & 255u)), 0.0)).rgb;
     } else if (kind == 2u) {
-        let off = vec2<f32>(f32(i.mode & 65535u) / 65535.0 * 0.05, 0.0);
-        c = vec3<f32>(pre(uv - off).r, c.g, pre(uv + off).b);
+        let force = f32(i.mode & 65535u) / 65535.0;
+        if ((i.mode & 65536u) != 0u) {
+            let st = uv - 0.5;
+            let o = -st * dot(st, st) * force;
+            c = vec3<f32>(pre(uv + o).r, pre(uv + o * 0.5).g, pre(uv + o * 0.25).b);
+        } else {
+            let off = vec2<f32>(force * 0.05, 0.0);
+            c = vec3<f32>(pre(uv - off).r, c.g, pre(uv + off).b);
+        }
     } else {
         let seed = f32((i.mode >> 19u) & 2047u) / 15.0;
         let root = f32((i.mode >> 9u) & 1023u) / 1023.0;
@@ -361,8 +456,14 @@ fn fs_back(i: BOut) -> @location(0) vec4<f32> {
         return vec4<f32>(r, d.g, b, 1.0);
     }
     if (i.mode == 16u) { return vec4<f32>(adjust(d, c), 1.0); }
-    if (i.mode > 17u) { return vec4<f32>(effect(i.mode, i.pos.xy, i.uv, d, i.color), 1.0); }
     return vec4<f32>(mix(d, blend_fn(i.mode, d, c.rgb), c.a), 1.0);
+}
+
+// À parte: uma placa que recuse os efeitos continua com os modos de mistura.
+@fragment
+fn fs_effect(i: BOut) -> @location(0) vec4<f32> {
+    let d = textureLoad(back, vec2<i32>(i.pos.xy), 0).rgb;
+    return vec4<f32>(effect(i.mode, i.pos.xy, i.uv, d, i.color), 1.0);
 }
 
 // Quadro montado fora da tela -> swapchain (mesmo tamanho, 1:1).
@@ -480,12 +581,13 @@ impl Pipe {
             Self::Text => 3,
             Self::Masked => 4,
             Self::Silhouette => 5,
+            Self::Backdrop(f) if f.is_screen_fx() => 8,
             Self::Backdrop(_) => 6,
             Self::Shaded(_) => 7,
         }
     }
 
-    /// Índice de instância do desenho (= modo do `fs_back`, valores do `fs_sprite`; os outros shaders ignoram).
+    /// Índice de instância do desenho (= modo do `fs_back` e do `fs_effect`, valores do `fs_sprite`; os outros shaders ignoram).
     fn instance(self) -> u32 {
         match self {
             Self::Backdrop(f) => u32::from(f as u8),
@@ -685,7 +787,7 @@ pub struct WgpuPainter {
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
-    pipes: [wgpu::RenderPipeline; 8],
+    pipes: [wgpu::RenderPipeline; 9],
     blit: wgpu::RenderPipeline,
     back_layout: wgpu::BindGroupLayout,
     offscreen: Option<Offscreen>,
@@ -695,6 +797,9 @@ pub struct WgpuPainter {
     uniform: wgpu::Buffer,
     uniform_bind: wgpu::BindGroup,
     uniform_val: (f32, f32),
+    /// Os números dos efeitos de tela deste quadro, e quantos são.
+    fx: [FxRows; FX_SETS],
+    fx_len: usize,
     vbuf: wgpu::Buffer,
     vbuf_verts: u64,
     ibuf: wgpu::Buffer,
@@ -1178,7 +1283,7 @@ impl WgpuPainter {
             label: Some("uniform"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
                 count: None,
             }],
@@ -1279,6 +1384,13 @@ impl WgpuPainter {
             },
             alpha: keep_alpha,
         };
+        let backdrop = pipeline("backdrop", &layout_back, "vs_back", "fs_back", &quads, Some(replace));
+        // Recusado, ninguém mais pede estes efeitos ([`crate::gfx::screen_fx_ok`]); o lugar dele fica com um que nunca é usado assim.
+        let effects = checked(&device, || pipeline("effects", &layout_back, "vs_back", "fs_effect", &quads, Some(replace)));
+        let effects = effects.unwrap_or_else(|e| {
+            crate::gfx::refuse_screen_fx(&e);
+            backdrop.clone()
+        });
         // Ordem = `Pipe::index`.
         let pipes = [
             make("alpha", "fs_main", alpha),
@@ -1287,8 +1399,9 @@ impl WgpuPainter {
             make("text", "fs_text", alpha),
             make("masked", "fs_main", masked),
             make("silhouette", "fs_sil", alpha),
-            pipeline("backdrop", &layout_back, "vs_back", "fs_back", &quads, Some(replace)),
+            backdrop,
             pipeline("sprite", &layout, "vs_back", "fs_sprite", &quads, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING)),
+            effects,
         ];
         let blit = pipeline("blit", &layout_back, "vs_blit", "fs_blit", &[], None);
 
@@ -1301,7 +1414,7 @@ impl WgpuPainter {
         let sampler_nearest = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("nearest"), ..Default::default() });
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("uniform"),
-            size: 16,
+            size: UNIFORM_BYTES,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1355,6 +1468,8 @@ impl WgpuPainter {
             uniform,
             uniform_bind,
             uniform_val: (0.0, 0.0),
+            fx: Default::default(),
+            fx_len: 0,
             vbuf,
             vbuf_verts,
             ibuf,
@@ -1594,6 +1709,13 @@ impl WgpuPainter {
             u[0..4].copy_from_slice(&self.logical.0.to_ne_bytes());
             u[4..8].copy_from_slice(&self.logical.1.to_ne_bytes());
             self.queue.write_buffer(&self.uniform, 0, &u);
+        }
+        if self.fx_len > 0 {
+            let mut bytes = [0u8; FX_ROWS * FX_SETS * 16];
+            for (to, v) in bytes.chunks_exact_mut(4).zip(self.fx[..self.fx_len].iter().flatten().flatten()) {
+                to.copy_from_slice(&v.to_ne_bytes());
+            }
+            self.queue.write_buffer(&self.uniform, 16, &bytes[..self.fx_len * FX_ROWS * 16]);
         }
 
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -2148,6 +2270,16 @@ impl Painter2D for WgpuPainter {
         self.clear = wgpu::Color::BLACK;
         let l = list.logical();
         self.logical = (l[0], l[1]);
+        self.fx_len = list.fx_sets().len();
+        self.fx[..self.fx_len].copy_from_slice(list.fx_sets());
+        self.submit_over(list);
+    }
+}
+
+impl WgpuPainter {
+    /// Soma `list` ao quadro que já foi entregue, por cima dele (do Select ou do contrato). Sem efeitos de faixa e sem
+    /// mudar a cor de fundo a não ser que `list` limpe.
+    pub fn submit_over(&mut self, list: &RenderList) {
         self.pending.skipped += list.skipped();
         let vcr = (self.font_origin == FontOrigin::File).then_some(&self.font);
         let fonts = batch::Fonts { ui: &self.ui_font, vcr, mods: self.mod_fonts.each_ref().map(|f| f.as_ref().map(|f| &f.0)) };
@@ -2461,5 +2593,16 @@ mod tests {
         // Fora da janela: cortado na borda, e nunca negativo.
         assert_eq!(scissor_of([-50.0, 700.0, 5000.0, 9000.0], 1.0, [0.0, 0.0], (1280, 720)), [0, 700, 1280, 20]);
         assert_eq!(scissor_of([50.0, 50.0, 10.0, 10.0], 1.0, [0.0, 0.0], (1280, 720))[2..], [0, 0]);
+    }
+
+    /// Um erro no WGSL só apareceria com uma janela aberta: tudo preto.
+    #[test]
+    fn the_shader_parses_and_validates() {
+        use wgpu::naga::{front::wgsl, valid};
+        let module = wgsl::parse_str(SHADER).unwrap_or_else(|e| panic!("{}", e.emit_to_string(SHADER)));
+        let mut v = valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty());
+        if let Err(e) = v.validate(&module) {
+            panic!("{}", e.emit_to_string(SHADER));
+        }
     }
 }

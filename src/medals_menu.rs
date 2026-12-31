@@ -11,6 +11,8 @@ use crate::menu::{c32, text_outlined, wrap_index, MenuContext, MenuInput};
 use crate::mods_menu::fit;
 use crate::newgrounds::{self, MedalRow, MedalState, MedalView};
 use crate::render::{VIRTUAL_H, VIRTUAL_W};
+use crate::i18n::phrase;
+use crate::settings::tr;
 use macroquad::prelude::*;
 use std::path::PathBuf;
 
@@ -87,11 +89,11 @@ impl MedalsScreen {
 
     fn refresh_texts(&mut self) {
         let done = self.view.rows.iter().filter(|r| r.state == MedalState::Unlocked).count();
-        self.title = format!("{done} de {}", self.view.rows.len());
+        self.title = format!("{done} {} {}", tr("de", "of"), self.view.rows.len());
         self.points.clear();
         if let Some(r) = self.view.rows.get(self.selected) {
             if r.points > 0 {
-                self.points = format!("{} pontos", r.points);
+                self.points = format!("{} {}", r.points, tr("pontos", "points"));
             }
             if newgrounds::debug() {
                 self.points = format!("ID {} {}", r.id, self.points);
@@ -135,25 +137,25 @@ impl MedalsScreen {
 
     /// O fundo é do Options.
     pub fn render(&self, ctx: &MenuContext, art: &MedalArt, out: &mut RenderList, m: &dyn TextMetrics) {
-        ctx.alphabet.draw(out, m, "MEDALHAS", 60.0, 18.0, 56.0, WHITE, 0.0);
+        ctx.alphabet.draw(out, m, tr("MEDALHAS", "MEDALS"), 60.0, 18.0, 56.0, WHITE, 0.0);
         text_outlined(out, &self.title, VIRTUAL_W - 60.0, 62.0, 40.0, WHITE, 1.0);
 
         out.rect(PANEL_X, PANEL_Y, PANEL_W, PANEL_H, 0x0000_00A6);
         self.render_grid(ctx, art, out);
         self.render_scrollbar(out);
         if self.view.rows.is_empty() {
-            let text = "Nenhuma medalha para mostrar";
+            let text = tr("Nenhuma medalha para mostrar", "No medals to show");
             text_outlined(out, text, VIRTUAL_W / 2.0, PANEL_Y + PANEL_H / 2.0, fit(m, text, 44.0, PANEL_W - 40.0), WHITE, 0.5);
         }
         self.render_info(out, m);
 
         out.rect(0.0, VIRTUAL_H - FOOTER_H, VIRTUAL_W, FOOTER_H, 0x0000_0099);
-        let status = &self.view.status;
+        let status = &*phrase(&self.view.status);
         text_outlined(out, status, VIRTUAL_W / 2.0, VIRTUAL_H - 50.0, fit(m, status, 28.0, VIRTUAL_W - 80.0), WHITE, 0.5);
         let keys = if newgrounds::debug() {
-            "Setas: escolher | Enter: desbloquear agora (debug) | Tab: atualizar | Esc: voltar"
+            tr("Setas: escolher | Enter: desbloquear agora (debug) | Tab: atualizar | Esc: voltar", "Arrows: choose | Enter: unlock now (debug) | Tab: refresh | Esc: back")
         } else {
-            "Setas: escolher | Tab: atualizar | Esc: voltar"
+            tr("Setas: escolher | Tab: atualizar | Esc: voltar", "Arrows: choose | Tab: refresh | Esc: back")
         };
         text_outlined(out, keys, VIRTUAL_W / 2.0, VIRTUAL_H - 14.0, 22.0, LIGHTGRAY, 0.5);
     }
@@ -201,15 +203,16 @@ impl MedalsScreen {
         out.rect(x, INFO_Y, INFO_W, INFO_H, 0x0000_00A6);
         let Some(row) = self.view.rows.get(self.selected) else { return };
         let (label, color) = match row.state {
-            MedalState::Unlocked => ("DESBLOQUEADA", Color::new(0.55, 1.0, 0.55, 1.0)),
-            MedalState::Sending => ("ENVIANDO", Color::new(1.0, 0.9, 0.45, 1.0)),
-            MedalState::Locked => ("BLOQUEADA", Color::new(1.0, 0.55, 0.55, 1.0)),
+            MedalState::Unlocked => (tr("DESBLOQUEADA", "UNLOCKED"), Color::new(0.55, 1.0, 0.55, 1.0)),
+            MedalState::Sending => (tr("ENVIANDO", "SENDING"), Color::new(1.0, 0.9, 0.45, 1.0)),
+            MedalState::Locked => (tr("BLOQUEADA", "LOCKED"), Color::new(1.0, 0.55, 0.55, 1.0)),
         };
         let y = INFO_Y + 38.0;
         text_outlined(out, &self.points, x + 18.0, y, 24.0, LIGHTGRAY, 0.0);
         text_outlined(out, label, x + INFO_W - 18.0, y, 24.0, color, 1.0);
-        text_outlined(out, &row.name, cx, y, fit(m, &row.name, 42.0, INFO_W - 400.0), WHITE, 0.5);
-        let (a, b, size) = two_lines(m, &row.description, 26.0, INFO_W - 60.0);
+        let (name, about) = (phrase(&row.name), phrase(&row.description));
+        text_outlined(out, &name, cx, y, fit(m, &name, 42.0, INFO_W - 400.0), WHITE, 0.5);
+        let (a, b, size) = two_lines(m, &about, 26.0, INFO_W - 60.0);
         let gray = Color::new(0.85, 0.85, 0.9, 1.0);
         text_outlined(out, a, cx, INFO_Y + if b.is_empty() { 78.0 } else { 67.0 }, size, gray, 0.5);
         text_outlined(out, b, cx, INFO_Y + 92.0, size, gray, 0.5);

@@ -8,6 +8,7 @@
 //! - Músicas sem pasta em `assets/songs/` são puladas (aparecem em cinza);
 //!   semana sem nenhuma música fica trancada. Qualquer imagem ausente cai em
 //!   texto do Alphabet ou retângulos.
+//! - Q e E trocam o personagem, só nas semanas em que o mod oferece mais de um ([`crate::story_mix`]).
 
 use crate::assets;
 use crate::audio::MenuSfx;
@@ -16,6 +17,8 @@ use crate::menu::{c32, text_outlined, wrap_index, MenuContext, MenuInput, Transi
 use crate::render::{VIRTUAL_H, VIRTUAL_W};
 use crate::settings::SaveData;
 use crate::song::{week_sort_key, Difficulty};
+use crate::scene::Ease;
+use crate::story_mix::{self, Badge, WeekPlayers};
 use crate::sparrow::{load_tex, try_load_sparrow_2d, Sprite2D};
 use macroquad::prelude::*;
 use std::collections::HashMap;
@@ -30,7 +33,8 @@ pub const STORY_DIFFICULTY_ENV: &str = "MOONLUA_STORY_DIFFICULTY";
 /// Monta a semana `week_id` a partir das semanas carregadas (só músicas existentes). `None` se não existir
 /// ou não tiver nenhuma música em disco.
 pub fn story_run_for(weeks: &[WeekEntry], week_id: &str, difficulty: Difficulty) -> Option<StoryRun> {
-    let w = weeks.iter().find(|w| w.week.id == week_id)?;
+    let w = weeks.iter().flat_map(|w| std::iter::once(w).chain(&w.mixes)).find(|w| w.week.id == week_id)?;
+    story_mix::choose(&w.playable_songs(), w.variation.as_deref());
     StoryRun::new(w.week.id.clone(), w.playable_songs(), difficulty)
 }
 
@@ -73,6 +77,8 @@ pub struct StoryWeek {
     pub background: Color,
     pub songs: Vec<String>,
     pub props: Vec<PropData>,
+    /// Com quem ela pode ser jogada, se o mod deixa escolher.
+    pub players: WeekPlayers,
 }
 
 /// `"#F9CF51"` / `"F9CF51"` / `"#FFF9CF51"` (ARGB) -> cor.
@@ -90,18 +96,16 @@ pub fn parse_story_week(id: &str, text: &str) -> Option<StoryWeek> {
     story_week_from_value(id, &crate::json::from_str(text.trim_start_matches('\u{feff}')).ok()?)
 }
 
-fn story_week_from_value(id: &str, v: &serde_json::Value) -> Option<StoryWeek> {
-    let songs: Vec<String> =
-        v.get("songs")?.as_array()?.iter().filter_map(|s| s.as_str().map(str::to_lowercase)).collect();
-    let str_of = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
-    let props = v
+/// Os personagens da faixa (`props`).
+pub(crate) fn parse_props(v: &serde_json::Value) -> Vec<PropData> {
+    let num = |x: &serde_json::Value| x.as_f64().map(|f| f as f32);
+    v
         .get("props")
         .and_then(|p| p.as_array())
         .map(|arr| {
             arr.iter()
                 .filter_map(|p| {
                     let asset = p.get("assetPath")?.as_str()?.to_string();
-                    let num = |x: &serde_json::Value| x.as_f64().map(|f| f as f32);
                     let offsets = p
                         .get("offsets")
                         .and_then(|o| o.as_array())
@@ -131,7 +135,14 @@ fn story_week_from_value(id: &str, v: &serde_json::Value) -> Option<StoryWeek> {
                 })
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+fn story_week_from_value(id: &str, v: &serde_json::Value) -> Option<StoryWeek> {
+    let songs: Vec<String> =
+        v.get("songs")?.as_array()?.iter().filter_map(|s| s.as_str().map(str::to_lowercase)).collect();
+    let str_of = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
+    let props = parse_props(v);
     Some(StoryWeek {
         id: id.to_string(),
         name: str_of("name").unwrap_or_else(|| id.to_uppercase()),
@@ -139,6 +150,7 @@ fn story_week_from_value(id: &str, v: &serde_json::Value) -> Option<StoryWeek> {
         background: str_of("background").as_deref().and_then(parse_hex_color).unwrap_or(DEFAULT_BG),
         songs,
         props,
+        players: WeekPlayers::default(),
     })
 }
 
@@ -174,7 +186,8 @@ pub fn load_story_weeks_in(levels_dirs: &[PathBuf]) -> Vec<StoryWeek> {
 
 /// Semanas em uso ([`crate::assets::levels`]: mods, `assets/` e as expostas de `dependencies/`), já ordenadas.
 pub fn active_story_weeks() -> Vec<StoryWeek> {
-    let mut weeks: Vec<StoryWeek> = assets::levels()
+    let levels = assets::levels();
+    let mut weeks: Vec<StoryWeek> = levels
         .iter()
         .filter_map(|(id, v)| {
             let w = story_week_from_value(id, v);
@@ -185,7 +198,9 @@ pub fn active_story_weeks() -> Vec<StoryWeek> {
         })
         .filter(|w| !w.songs.is_empty())
         .collect();
+    story_mix::attach(&mut weeks);
     weeks.sort_by_key(|w| week_sort_key(&w.id));
+    crate::week_order::arrange(&mut weeks, &levels, |w| &w.id);
     weeks
 }
 
@@ -222,17 +237,54 @@ pub struct WeekEntry {
     /// Pasta de cada música (`None` = não existe em `assets/songs/`).
     pub song_dirs: Vec<Option<PathBuf>>,
     pub track_labels: Vec<String>,
+    /// Em que variação as músicas tocam. `None` = a comum.
+    pub variation: Option<String>,
+    /// A mesma semana com cada personagem que o mod oferece, o da música comum primeiro. Vazia = não há escolha.
+    pub mixes: Vec<WeekEntry>,
 }
 
 impl WeekEntry {
     pub fn new(week: StoryWeek, songs_dir: &Path) -> Self {
-        let song_dirs = week
+        let song_dirs: Vec<Option<PathBuf>> = week
             .songs
             .iter()
             .map(|s| Some(crate::assets::find_song_dir(songs_dir, s)).filter(|p| p.is_dir()))
             .collect();
-        let track_labels = week.songs.iter().map(|s| track_label(s)).collect();
-        Self { week, song_dirs, track_labels }
+        let track_labels: Vec<String> = week.songs.iter().map(|s| track_label(s)).collect();
+        let mixes = week.players.all.iter().map(|p| Self::mix(&week, p, &song_dirs, &track_labels)).collect();
+        Self { week, song_dirs, track_labels, variation: None, mixes }
+    }
+
+    /// A semana `week` jogada por `p`: a música que ele não tem fica trancada no lugar dela.
+    fn mix(week: &StoryWeek, p: &story_mix::WeekPlayer, dirs: &[Option<PathBuf>], labels: &[String]) -> Self {
+        let own = |i: usize| p.songs.contains(&week.songs[i]);
+        let label = |i: usize| {
+            let Some(v) = p.variation.as_deref() else { return labels[i].clone() };
+            if !own(i) {
+                return "LOCKED".to_owned();
+            }
+            let [name, common] = [Some(v), None].map(|v| story_mix::song_name(&week.songs[i], v));
+            match name.filter(|n| Some(n) != common.as_ref()) {
+                Some(n) => n.to_uppercase(),
+                None => format!("{} ({} MIX)", labels[i], p.label.to_uppercase()),
+            }
+        };
+        let id = p.variation.as_ref().map_or_else(|| week.id.clone(), |v| format!("{}{}", week.id, v.to_lowercase()));
+        Self {
+            song_dirs: (0..dirs.len()).map(|i| dirs[i].clone().filter(|_| own(i))).collect(),
+            track_labels: (0..dirs.len()).map(label).collect(),
+            variation: p.variation.clone(),
+            mixes: Vec::new(),
+            week: StoryWeek {
+                id,
+                name: p.level_name.clone().unwrap_or_else(|| week.name.clone()),
+                title_asset: p.title.as_ref().map_or_else(|| week.title_asset.clone(), |t| Some(t.asset.clone())),
+                background: p.color.unwrap_or(week.background),
+                songs: week.songs.clone(),
+                props: p.props.clone(),
+                players: WeekPlayers::default(),
+            },
+        }
     }
 
     pub fn playable_songs(&self) -> Vec<PathBuf> {
@@ -270,6 +322,25 @@ impl Prop {
     }
 }
 
+/// O que a escolha de personagem mostra.
+struct Chooser {
+    /// Folha das setas, com os quadros parado e apertado.
+    arrows: Option<(Sprite2D, [usize; 2])>,
+    /// A placa com o nome de cada um.
+    tags: Vec<Option<Tex>>,
+}
+
+/// Onde a escolha fica, contado das setas de dificuldade como nos mods: a esquerda 100 px abaixo da de lá, a direita 30 px para dentro, e a
+/// placa 381 px antes dela.
+const CHOOSER_ARROWS: [f32; 2] = [868.0, 1200.0];
+const CHOOSER_Y: f32 = 576.0;
+const TAG_AT: Vec2 = Vec2::new(819.0, 534.0);
+/// A placa nova desce estes pixels, neste tempo.
+const TAG_DROP: f32 = 20.0;
+const TAG_SECS: f32 = 0.07;
+/// Tempo em que a cor da faixa muda.
+const TINT_SECS: f32 = 1.0;
+
 pub struct StoryMenuState {
     pub weeks: Vec<WeekEntry>,
     pub selected: usize,
@@ -279,7 +350,20 @@ pub struct StoryMenuState {
     titles: Vec<Option<Tex>>,
     /// Ver [`title_tops`]; calculado uma vez, junto com `titles`.
     title_tops: Vec<f32>,
-    props: Vec<Vec<Prop>>,
+    /// Os títulos com cada personagem ([`WeekEntry::mixes`]).
+    mix_titles: Vec<Vec<Option<Tex>>>,
+    /// O personagem escolhido na semana em foco.
+    pub mix: usize,
+    choosers: Vec<Option<Chooser>>,
+    /// Seta apertada (-1/+1) e quanto falta para ela voltar.
+    mix_flash: (i32, f32),
+    /// Segundos desde a última troca de personagem, e a cor que a faixa tinha.
+    mix_time: f32,
+    old_color: Color,
+    /// A semana com o nome do mix que está tocando, e como ela se chama.
+    worn: Option<(usize, String, String)>,
+    /// Por semana, e nela por personagem (sem escolha, uma lista só).
+    props: Vec<Vec<Vec<Prop>>>,
     difficulties: [Option<Tex>; 3],
     arrows: Option<Sprite2D>,
     /// Quadros de leftIdle, leftConfirm, rightIdle, rightConfirm.
@@ -287,6 +371,8 @@ pub struct StoryMenuState {
     lock: Option<Tex>,
     /// Segundos restantes até começar a semana.
     confirming: Option<f32>,
+    /// A semana confirmada, à espera dos adesivos.
+    gate: crate::stickers::Gate<Transition>,
     /// Pontuação mostrada (sobe aos poucos, como no FNF).
     shown_score: f64,
     score_text: String,
@@ -302,10 +388,10 @@ impl StoryMenuState {
     pub fn new(weeks: Vec<StoryWeek>, songs_dir: PathBuf) -> Self {
         let weeks: Vec<WeekEntry> = weeks.into_iter().map(|w| WeekEntry::new(w, &songs_dir)).collect();
         let n = weeks.len();
-        let props = weeks
-            .iter()
-            .map(|w| w.week.props.iter().map(|d| Prop { data: d.clone(), sprite: None, dance_left: false }).collect())
-            .collect();
+        let props_of = |w: &WeekEntry| w.week.props.iter().map(|d| Prop { data: d.clone(), sprite: None, dance_left: false }).collect::<Vec<_>>();
+        let props = weeks.iter().map(|w| if w.mixes.is_empty() { vec![props_of(w)] } else { w.mixes.iter().map(props_of).collect() }).collect();
+        let mix_titles = weeks.iter().map(|w| vec![None; w.mixes.len()]).collect();
+        let choosers = weeks.iter().map(|w| (!w.mixes.is_empty()).then(|| Chooser { arrows: None, tags: vec![None; w.mixes.len()] })).collect();
         Self {
             weeks,
             selected: 0,
@@ -314,12 +400,20 @@ impl StoryMenuState {
             lerp_selected: 0.0,
             titles: vec![None; n],
             title_tops: title_tops(&vec![None; n]),
+            mix_titles,
+            mix: 0,
+            choosers,
+            mix_flash: (0, 0.0),
+            mix_time: f32::MAX,
+            old_color: DEFAULT_BG,
+            worn: None,
             props,
             difficulties: [None, None, None],
             arrows: None,
             arrow_frames: [None; 4],
             lock: None,
             confirming: None,
+            gate: Default::default(),
             shown_score: 0.0,
             score_text: String::new(),
             score_shown_int: None,
@@ -348,6 +442,14 @@ impl StoryMenuState {
             .map(|w| image(w.week.title_asset.as_deref().unwrap_or(&format!("storymenu/titles/{}", w.week.id))))
             .collect();
         s.title_tops = title_tops(&s.titles);
+        s.mix_titles = s.weeks.iter().zip(&s.titles).map(|(w, common)| {
+            // Quem não tem um título próprio usa o da semana.
+            w.mixes.iter().map(|m| if m.week.title_asset == w.week.title_asset { *common } else { m.week.title_asset.as_deref().and_then(&mut image) }).collect()
+        }).collect();
+        for (w, c) in s.weeks.iter().zip(&mut s.choosers) {
+            let Some(c) = c else { continue };
+            c.tags = w.week.players.all.iter().map(|p| p.nametag.as_ref().and_then(|t| image(&t.asset))).collect();
+        }
         s.difficulties = Difficulty::ALL.map(|d| image(&format!("storymenu/difficulties/{}", d.as_str())));
         s.lock = image("storymenu/ui/lock");
         s.arrows = {
@@ -358,10 +460,19 @@ impl StoryMenuState {
             s.arrow_frames =
                 ["leftIdle", "leftConfirm", "rightIdle", "rightConfirm"].map(|n| a.atlas.frames_with_prefix(n).first().copied());
         }
+        for (w, c) in s.weeks.iter().zip(&mut s.choosers) {
+            let (Some(c), Some(a)) = (c, &w.week.players.arrows) else { continue };
+            let (png, xml) = assets::find_sparrow(&a.asset);
+            c.arrows = try_load_sparrow_2d(store, png, xml).and_then(|sp| {
+                let first = |n: &str| sp.atlas.frames_with_prefix(n).first().copied();
+                let frames = [first(&a.idle)?, first(&a.press).or(first(&a.idle))?];
+                Some((sp, frames))
+            });
+        }
         // Sprites compartilhados entre semanas (bf/gf aparecem em todas).
         let mut cache: HashMap<String, Option<Sprite2D>> = HashMap::new();
         for props in &mut s.props {
-            for prop in props.iter_mut() {
+            for prop in props.iter_mut().flatten() {
                 let base = cache
                     .entry(prop.data.asset.clone())
                     .or_insert_with(|| {
@@ -389,19 +500,65 @@ impl StoryMenuState {
         s
     }
 
+    /// A semana em foco, com o personagem escolhido.
     pub fn current(&self) -> Option<&WeekEntry> {
-        self.weeks.get(self.selected)
+        let w = self.weeks.get(self.selected)?;
+        Some(w.mixes.get(self.mix).unwrap_or(w))
+    }
+
+    /// Dá para escolher com quem jogar a semana em foco?
+    pub fn can_choose(&self) -> bool {
+        self.weeks.get(self.selected).is_some_and(|w| w.mixes.len() > 1)
+    }
+
+    fn current_props(&mut self) -> Option<&mut Vec<Prop>> {
+        self.props.get_mut(self.selected)?.get_mut(self.mix)
+    }
+
+    /// Passa para o personagem `to` da semana em foco.
+    fn change_mix(&mut self, to: usize) {
+        self.old_color = self.band_color();
+        (self.mix, self.mix_time) = (to, 0.0);
+        let mut titles = self.titles.clone();
+        if let (Some(t), Some(new)) = (titles.get_mut(self.selected), self.mix_titles.get(self.selected).and_then(|m| m.get(to))) {
+            *t = *new;
+        }
+        self.title_tops = title_tops(&titles);
+    }
+
+    /// A cor da faixa agora: a do personagem chega aos poucos.
+    fn band_color(&self) -> Color {
+        let to = self.current().map_or(DEFAULT_BG, |w| w.week.background);
+        if self.mix_time >= TINT_SECS {
+            return to;
+        }
+        let k = Ease::parse("quartOut", "").apply(self.mix_time / TINT_SECS);
+        let (a, b) = (self.old_color, to);
+        Color::new(a.r + (b.r - a.r) * k, a.g + (b.g - a.g) * k, a.b + (b.b - a.b) * k, 1.0)
+    }
+
+    /// Os Resultados e o recorde procuram a semana pelo id: enquanto um mix toca, ela atende pelo nome dele.
+    fn wear_mix(&mut self) {
+        let Some(m) = self.current().map(|w| (w.week.id.clone(), w.week.name.clone())) else { return };
+        if let Some(w) = self.weeks.get_mut(self.selected).filter(|w| w.week.id != m.0) {
+            self.worn = Some((self.selected, std::mem::replace(&mut w.week.id, m.0), std::mem::replace(&mut w.week.name, m.1)));
+        }
     }
 
     pub fn on_enter(&mut self, ctx: &mut MenuContext) {
         self.confirming = None;
         self.message = None;
+        if let Some((i, id, name)) = self.worn.take()
+            && let Some(w) = self.weeks.get_mut(i)
+        {
+            (w.week.id, w.week.name) = (id, name);
+        }
         // Relê o que existe em `assets/songs/` (músicas novas destrancam semanas).
         for w in &mut self.weeks {
             *w = WeekEntry::new(w.week.clone(), &self.songs_dir);
         }
         for props in &mut self.props {
-            for p in props.iter_mut() {
+            for p in props.iter_mut().flatten() {
                 if let Some(sp) = p.sprite.as_mut() {
                     let first = if sp.player.has("idle") { "idle" } else { "danceLeft" };
                     sp.play(first, true);
@@ -412,6 +569,12 @@ impl StoryMenuState {
     }
 
     pub fn update(&mut self, input: &MenuInput, dt: f32, ctx: &mut MenuContext, beat_hit: bool, save: &SaveData) -> Transition {
+        if let Some(go) = self.gate.poll() {
+            return go.unwrap_or(Transition::Stay);
+        }
+        if crate::mod_hub::trip::turn_back() {
+            return Transition::Mods;
+        }
         self.time += dt;
         self.lerp_selected += (self.selected as f32 - self.lerp_selected) * (dt * 9.6).min(1.0);
         let target = self.current().map_or(0, |w| save.week_score(&w.week.id, self.difficulty)) as f64;
@@ -431,7 +594,9 @@ impl StoryMenuState {
         }
         self.message = self.message.filter(|(_, t)| *t > 0.0);
 
-        if let Some(props) = self.props.get_mut(self.selected) {
+        self.mix_time += dt;
+        self.mix_flash.1 = (self.mix_flash.1 - dt).max(0.0);
+        if let Some(props) = self.current_props() {
             for p in props.iter_mut() {
                 if beat_hit {
                     p.dance();
@@ -447,11 +612,19 @@ impl StoryMenuState {
             if *t <= 0.0 {
                 self.confirming = None;
                 if let Some(w) = self.current() {
-                    return Transition::StartWeek {
+                    let go = Transition::StartWeek {
                         week_id: w.week.id.clone(),
                         songs: w.playable_songs(),
                         difficulty: self.difficulty,
                     };
+                    if let Transition::StartWeek { songs, .. } = &go {
+                        story_mix::choose(songs, w.variation.as_deref());
+                        if let Some(first) = songs.first() {
+                            crate::stickers::about_dir(first, &story_mix::pick_for(first));
+                        }
+                    }
+                    self.wear_mix();
+                    return self.gate.hold(go).unwrap_or(Transition::Stay);
                 }
             }
             return Transition::Stay;
@@ -463,7 +636,18 @@ impl StoryMenuState {
         }
         let v = input.vertical();
         if v != 0 && !self.weeks.is_empty() {
+            if self.mix != 0 {
+                self.change_mix(0);
+            }
             self.selected = wrap_index(self.selected, v, self.weeks.len());
+            self.mix_time = f32::MAX;
+            ctx.audio.play(MenuSfx::Scroll);
+        }
+        let o = i32::from(input.other[1]) - i32::from(input.other[0]);
+        if o != 0 && self.can_choose() {
+            let n = self.weeks[self.selected].mixes.len();
+            self.change_mix(wrap_index(self.mix, o, n));
+            self.mix_flash = (o, 0.125);
             ctx.audio.play(MenuSfx::Scroll);
         }
         let h = input.horizontal();
@@ -476,11 +660,13 @@ impl StoryMenuState {
             match self.current() {
                 Some(w) if !w.is_locked() => {
                     ctx.audio.play(MenuSfx::Confirm);
-                    if let Some(first) = w.playable_songs().first() {
-                        crate::play::prepare(first, Some(self.difficulty.as_str()), &Default::default());
+                    let songs = w.playable_songs();
+                    story_mix::choose(&songs, w.variation.as_deref());
+                    if let Some(first) = songs.first() {
+                        crate::play::prepare(first, Some(self.difficulty.as_str()), &story_mix::pick_for(first));
                     }
                     self.confirming = Some(STORY_CONFIRM_DELAY);
-                    if let Some(props) = self.props.get_mut(self.selected) {
+                    if let Some(props) = self.current_props() {
                         for p in props.iter_mut().filter(|p| p.has("confirm")) {
                             if let Some(sp) = p.sprite.as_mut() {
                                 sp.play("confirm", true);
@@ -514,7 +700,9 @@ impl StoryMenuState {
         let scroll = title_scroll(&self.title_tops, self.lerp_selected);
         for (i, (entry, top)) in self.weeks.iter().zip(&self.title_tops).enumerate() {
             let y = TITLE_Y + top - scroll;
-            let height = self.titles.get(i).copied().flatten().map_or(TITLE_GAP, |t| t.h.max(TITLE_GAP));
+            let title = if i == self.selected { self.mix_titles.get(i).and_then(|m| m.get(self.mix)).copied() } else { None };
+            let title = title.or(self.titles.get(i).copied()).flatten();
+            let height = title.map_or(TITLE_GAP, |t| t.h.max(TITLE_GAP));
             // Todo atrás da faixa, ou começando na linha de ajuda.
             if y + height <= BAND_Y + BAND_H || y >= TITLE_FADE_END {
                 continue;
@@ -530,7 +718,7 @@ impl StoryMenuState {
             }
             let fade = ((TITLE_FADE_END - y) / TITLE_FADE).min(1.0);
             color.a *= fade;
-            let right = match self.titles.get(i).copied().flatten() {
+            let right = match title {
                 Some(tex) => {
                     out.sprite(tex, VIRTUAL_W / 2.0 - tex.w / 2.0, y, c32(color), &Default::default(), crate::gfx::Blend::Alpha);
                     VIRTUAL_W / 2.0 + tex.w / 2.0
@@ -550,9 +738,8 @@ impl StoryMenuState {
 
         // Faixa colorida + personagens.
         out.rect(0.0, 0.0, VIRTUAL_W, BAND_Y, 0x0000_00FF);
-        let bg = week.map_or(DEFAULT_BG, |w| w.week.background);
-        out.rect(0.0, BAND_Y, VIRTUAL_W, BAND_H, c32(bg));
-        if let Some(props) = self.props.get(self.selected) {
+        out.rect(0.0, BAND_Y, VIRTUAL_W, BAND_H, c32(self.band_color()));
+        if let Some(props) = self.props.get(self.selected).and_then(|p| p.get(self.mix)) {
             for (i, p) in props.iter().enumerate() {
                 if let Some(sp) = &p.sprite {
                     // `LevelProp` escala sem `updateHitbox`: o quadro encolhe em torno do próprio meio, não do canto.
@@ -603,6 +790,8 @@ impl StoryMenuState {
             None => ctx.alphabet.draw(out, m, self.difficulty.label(), dcx, dcy - 30.0, 60.0, WHITE, 0.5),
         }
 
+        self.render_chooser(ctx, out, m);
+
         if self.weeks.is_empty() {
             text_outlined(out, "Nenhuma semana em data/levels/", VIRTUAL_W / 2.0, BAND_Y + BAND_H / 2.0, 36.0, WHITE, 0.5);
         }
@@ -613,6 +802,36 @@ impl StoryMenuState {
         }
         text_outlined(out, "Cima/Baixo: semana | Esq/Dir: dificuldade | Enter: jogar | Esc: voltar",
             VIRTUAL_W / 2.0, VIRTUAL_H - 10.0, 22.0, LIGHTGRAY, 0.5);
+    }
+}
+
+impl StoryMenuState {
+    /// As setas, a placa com o nome e as teclas. Só nas semanas com mais de um personagem.
+    fn render_chooser(&self, ctx: &MenuContext, out: &mut RenderList, m: &dyn TextMetrics) {
+        let Some((c, w)) = self.choosers.get(self.selected).and_then(Option::as_ref).zip(self.weeks.get(self.selected)).filter(|_| self.can_choose()) else { return };
+        for (i, x) in CHOOSER_ARROWS.into_iter().enumerate() {
+            let pressed = self.mix_flash.1 > 0.0 && self.mix_flash.0 == [-1, 1][i];
+            match &c.arrows {
+                Some((sp, frames)) => sp.draw_frame(out, frames[usize::from(pressed)], vec2(x, CHOOSER_Y), 1.0, 0xFFFF_FFFF, i == 1),
+                None => text_outlined(out, ["<", ">"][i], x + 38.0, CHOOSER_Y + 60.0, 56.0, WHITE, 0.5),
+            }
+        }
+        let k = (self.mix_time / TAG_SECS).clamp(0.0, 1.0);
+        let (drop, color) = ((k - 1.0) * TAG_DROP, Color::new(1.0, 1.0, 1.0, k));
+        let Some(player) = w.week.players.all.get(self.mix) else { return };
+        match (c.tags.get(self.mix).copied().flatten(), &player.nametag) {
+            (Some(tex), Some(Badge { scale, offset, .. })) => {
+                let size = vec2(tex.w, tex.h);
+                // Encolhe em volta do meio da imagem.
+                let at = TAG_AT - *offset + size * (Vec2::ONE - *scale) / 2.0 + vec2(0.0, drop);
+                let p = crate::gfx::SpriteParams { dest_size: Some((size * *scale).into()), ..Default::default() };
+                out.sprite(tex, at.x, at.y, c32(color), &p, crate::gfx::Blend::Alpha);
+            }
+            _ => ctx.alphabet.draw(out, m, &player.label, (CHOOSER_ARROWS[0] + CHOOSER_ARROWS[1] + 76.0) / 2.0, CHOOSER_Y + 20.0 + drop, 50.0, color, 0.5),
+        }
+        let pulse = 0.3 + 0.4 * (((self.time * 2.0).sin() + 1.0) / 2.0);
+        let hint = crate::settings::tr("Use [Q] e [E] para trocar", "Use [Q] and [E] to switch");
+        out.text(crate::gfx::FontId::Vcr, hint, VIRTUAL_W / 2.0, 36.0, 28.0, c32(Color::new(1.0, 1.0, 1.0, pulse)), crate::gfx::Align::Center);
     }
 }
 

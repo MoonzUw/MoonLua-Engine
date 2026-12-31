@@ -24,6 +24,8 @@ impl WindowMode {
 
     /// Chame 1×/frame: só mexe na janela quando a preferência mudou.
     pub fn sync(&mut self, want: bool) {
+        // A pausa da partida também a muda.
+        let want = crate::settings::wanted_fullscreen(want);
         if want == self.on {
             self.asked = None;
             return;

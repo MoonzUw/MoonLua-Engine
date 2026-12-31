@@ -34,12 +34,13 @@ fn folders_dropped_in_mods_just_work() {
     std::fs::create_dir_all(&root).expect("pasta");
     std::env::set_current_dir(&root).expect("cwd");
 
-    // 1. `data/songData/<música>/`, com uma dificuldade fora do comum, um chart de outro nome e um script.
+    // 1. `data/songData/<música>/`, com uma dificuldade fora do comum, uma sobra do autor, um chart de outro nome e um script.
     for (song, title) in [("its-a-me", "Its a me"), ("unbeatable", "Unbeatable")] {
         write(&format!("mods/madness/songs/{song}/Inst.ogg"), "x");
         write(&format!("mods/madness/data/songData/{song}/{song}.json"), &chart(title));
     }
     write("mods/madness/data/songData/unbeatable/unbeatable-oldchart.json", &chart("Unbeatable"));
+    write("mods/madness/data/songData/unbeatable/unbeatable-insane.json", &chart("Unbeatable"));
     write("mods/madness/data/songData/unbeatable/events.json", r#"{"song":{"events":[],"notes":[]}}"#);
     write("mods/madness/data/songData/its-a-me/script.lua", "function onCreate() end");
     write("mods/madness/songs/somari/Inst.ogg", "x");
@@ -65,7 +66,7 @@ fn folders_dropped_in_mods_just_work() {
     let all = ["Funda!", "its-a-me", "semana", "somari", "unbeatable"];
     assert_eq!(names(), all);
     assert_eq!((plays("its-a-me"), plays("somari"), plays("Funda!"), plays("semana")), ("Its a me".into(), "Somari".into(), "Funda!".into(), "Semana".into()));
-    assert_eq!(available_difficulties(&song_dir("unbeatable")), ["normal", "oldchart"]);
+    assert_eq!(available_difficulties(&song_dir("unbeatable")), ["normal", "insane"]);
     let scripts = LuaScripts::discover(&load_song_pick(&song_dir("its-a-me"), None, &SongPick::default()).chart, &[]);
     assert!(scripts.iter().any(|p| p.ends_with("songData/its-a-me/script.lua")), "{scripts:?}");
     for image in ["fundo2", "extra", "q"] {
@@ -87,7 +88,7 @@ fn folders_dropped_in_mods_just_work() {
 
     // A importação conta e conserta os charts agrupados.
     let r = normalize_songs(Path::new("mods/madness"), Origin::PsychOld).expect("normaliza");
-    assert_eq!((r.songs, r.charts), (4, 4), "{r:?}");
+    assert_eq!((r.songs, r.charts), (4, 5), "{r:?}");
 
     let _ = std::env::set_current_dir(std::env::temp_dir());
     let _ = std::fs::remove_dir_all(&root);

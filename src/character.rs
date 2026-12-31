@@ -72,6 +72,11 @@ fn default_bar() -> [u8; 3] {
     [161, 161, 161]
 }
 
+/// Uma animação que só a tela de derrota toca, com ou sem sufixo.
+fn is_death(anim: &str) -> bool {
+    crate::stage_setup::DEATH_ANIMS.iter().chain(&["fakeoutDeath"]).any(|d| anim.starts_with(d))
+}
+
 /// Uma animação do JSON (Psych).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct AnimDef {
@@ -656,6 +661,18 @@ impl CharSprite {
         }
     }
 
+    fn set_looped(&mut self, on: bool) {
+        match self {
+            Self::Sparrow(sp) => sp.player.set_looped(on),
+            Self::Animate(at) => at.player.set_looped(on),
+            Self::Multi(m) => {
+                if let Some((_, sp)) = m.sheets.get_mut(m.active) {
+                    sp.set_looped(on);
+                }
+            }
+        }
+    }
+
     /// Quadro da animação atual, e pular para um (dá a volta se passar do fim).
     fn cursor(&self) -> usize {
         match self {
@@ -764,6 +781,8 @@ pub struct Character {
     pub kind: PlaceholderKind,
     /// Dança a cada N beats (2 para idle, 1 para danceLeft/danceRight).
     pub dance_every: i64,
+    /// Dança a cada N steps, por ordem do evento de velocidade: vence `dance_every`. 0 = não dança.
+    bop_steps: Option<i64>,
     available: HashSet<String>,
     anim: String,
     /// Buffer reaproveitado para montar `<anim>-hold` no `update` (sem alocar por frame).
@@ -779,6 +798,9 @@ pub struct Character {
     pub still: bool,
     /// O que fazer em cada tipo de nota ([`crate::note_anims`]).
     note_anims: Vec<(String, NoteAnim)>,
+    /// As poses de nota que nenhuma outra interrompe, e se uma delas é a de agora.
+    note_holds: Vec<String>,
+    posing: bool,
     /// Nomes prontos das danças e poses de canto com sufixo ([`set_suffix`](Self::set_suffix)). `None` = os comuns.
     dance_names: Option<[String; 3]>,
     sing_names: Option<[String; 4]>,
@@ -786,6 +808,8 @@ pub struct Character {
     voice: Voice,
     own_voice: Voice,
     step: usize,
+    /// Desenhado para o lado do jogador: as poses já estão do lado certo ([`crate::skins::online::is_for_player`]).
+    for_player: bool,
 }
 
 /// Duração que um boneco de fallback considera uma animação "terminada".
@@ -814,6 +838,7 @@ impl Character {
             is_player,
             kind,
             dance_every: 2,
+            bop_steps: None,
             available,
             anim: String::new(),
             scratch: String::new(),
@@ -825,11 +850,14 @@ impl Character {
             tint: [1.0; 3],
             still: false,
             note_anims: Vec::new(),
+            note_holds: Vec::new(),
+            posing: false,
             dance_names: None,
             sing_names: None,
             voice: Voice::default(),
             own_voice: Voice::default(),
             step: 0,
+            for_player: is_player && crate::skins::online::is_for_player(name),
         };
         c.finish_setup();
         c
@@ -855,10 +883,13 @@ impl Character {
         let _scope = crate::preload::scope(format!("char:{name}"));
         // JSON do próprio personagem sem o gráfico: o ícone que ele pede continua valendo.
         let mut own_icon = None;
+        // Um ícone só deste personagem em `data/icons.json` vence o nome que o JSON dele dá, que vários podem dividir.
+        let listed = crate::healthicon::listed(name).map(|_| name.to_owned());
         for candidate in variant_chain(name) {
             let json = CharacterData::find_json(candidate);
             if candidate == name {
                 own_icon = json.as_ref().map(|d| d.healthicon.clone()).filter(|i| !i.is_empty());
+                own_icon = listed.clone().or(own_icon);
             }
             for mut data in json.into_iter().chain(CharacterData::builtin(candidate)) {
                 if let Some(icon) = &own_icon {
@@ -1028,6 +1059,12 @@ impl Character {
                 }
             }
             // Só faz falta a que ninguém define direito: numa repetida (a esquiva do BF em Despair), vale a que carregou.
+            // Muitos personagens herdam a lista de outro sem ter a folha da derrota: o Game Over escolhe outra ([`crate::game_over`]).
+            let (death, lost): (Vec<&AnimDef>, Vec<_>) = lost.into_iter().partition(|a| is_death(&a.anim) && !loaded.iter().any(|b| b.anim == a.anim));
+            if !death.is_empty() {
+                let names: Vec<&str> = death.iter().map(|a| a.anim.as_str()).collect();
+                crate::song::warn_once(format!("[character] {name}: sem {} na folha ação=\"o Game Over usa outra folha ou, sem nenhuma, só o fundo e o som\"", names.join(", ")));
+            }
             for a in lost {
                 if loaded.iter().any(|b| b.anim == a.anim) {
                     eprintln!("[character] {name}: `{}` repetida, a do prefixo `{}` não está na folha: vale a outra", a.anim, a.name);
@@ -1063,6 +1100,7 @@ impl Character {
                     NoteAnim::Play(anim) => c.available.contains(anim),
                     NoteAnim::Suffix(_) => true,
                 });
+                c.note_holds = crate::note_anims::held_by(name);
                 c.own_voice = crate::stage_setup::voice_named(name, is_player);
                 c.set_voice(None);
                 c.finish_setup();
@@ -1135,7 +1173,7 @@ impl Character {
         self.data.flip_x != self.is_player
     }
 
-    fn anim_finished(&self) -> bool {
+    pub fn anim_finished(&self) -> bool {
         match &self.sprite {
             Some(sp) => sp.is_finished(),
             None => self.anim_time >= PLACEHOLDER_ANIM_TIME,
@@ -1167,6 +1205,7 @@ impl Character {
         self.draw_box = self.anim_boxes.get(anim).copied().unwrap_or(self.bounds);
         self.anim_time = 0.0;
         self.miss_tint = false;
+        self.posing = false;
         if let Some(sp) = self.sprite.as_mut() {
             let next = sp.cursor() + 1;
             sp.play(anim);
@@ -1261,6 +1300,7 @@ impl Character {
     pub fn rest(&mut self) {
         self.set_suffix("", true, true);
         self.set_voice(None);
+        self.bop_steps = None;
         self.dance_every = self.own_dance_every();
         self.dance();
     }
@@ -1282,10 +1322,25 @@ impl Character {
         self.supports().for_each(|s| s.tint = rgb);
     }
 
+    /// O script dele tem uma pose ou um sufixo para este tipo de nota.
+    pub fn knows_kind(&self, kind: &str) -> bool {
+        self.note_anims.iter().any(|a| a.0 == kind)
+    }
+
+    /// Uma pose de nota que segura as outras (o `hey`) ainda não acabou.
+    fn is_posing(&self) -> bool {
+        // Uma que dá voltas não seguraria as notas para sempre.
+        const LONGEST: f32 = 4.0;
+        self.posing && self.anim_time < LONGEST && !self.anim_finished()
+    }
+
     /// Canta uma nota do tipo `kind`, do jeito que o script do personagem manda. `false` = nada de especial: cante normal.
     pub fn sing_kind(&mut self, dir: Direction, kind: &str) -> bool {
         // Tipos que valem para qualquer personagem.
         if matches!(kind, "noanim" | "No Animation") {
+            return true;
+        }
+        if self.is_posing() && !self.note_anims.iter().any(|(k, a)| k == kind && matches!(a, NoteAnim::Play(p) if self.note_holds.contains(p))) {
             return true;
         }
         let list = std::mem::take(&mut self.note_anims);
@@ -1295,11 +1350,13 @@ impl Character {
             None if kind == "Alt Animation" => self.play_sing_suffix(dir, "alt"),
             None => false,
         };
-        self.note_anims = list;
         if done {
-            self.singing = true;
+            self.posing = list.iter().any(|(k, a)| k == kind && matches!(a, NoteAnim::Play(p) if self.note_holds.contains(p)));
+            // Uma pose vai até o fim dela; o tempo de canto é só das outras.
+            self.singing = !self.posing;
             self.hold_timer = 0.0;
         }
+        self.note_anims = list;
         done
     }
 
@@ -1317,24 +1374,62 @@ impl Character {
     /// Chamado a cada beat da música.
     pub fn on_beat(&mut self, beat: i64) {
         // `danceEvery` 0: um script o deixou parado na última pose.
-        if self.singing || self.still || self.dance_every <= 0 {
-            return;
+        if self.bop_steps.is_none() && self.dance_every > 0 && beat.rem_euclid(self.dance_every.max(1)) == 0 {
+            self.bop(false);
         }
+    }
+
+    /// Chamado a cada step da música: só dança por aqui quem teve a velocidade mudada ([`set_bop`](Self::set_bop)).
+    pub fn on_step(&mut self, step: i64) {
+        if self.bop_steps.is_some_and(|n| n > 0 && step.rem_euclid(n) == 0) {
+            self.bop(false);
+        }
+    }
+
+    /// `danceEvery` do V-Slice, em beats, com frações: 0,25 é um step. 0 = para na pose.
+    pub fn set_bop(&mut self, beats: f64) {
+        self.bop_steps = beats.is_finite().then(|| (beats * 4.0).round().clamp(0.0, 1e6) as i64);
+    }
+
+    /// Dança, se nada mais importante estiver tocando; com `force`, sempre.
+    pub fn bop(&mut self, force: bool) {
         // Animação especial (hey, sad, cheer) tocando: deixa terminar.
-        if !self.is_dance_anim() && !self.anim_finished() {
-            return;
-        }
-        if beat.rem_euclid(self.dance_every.max(1)) == 0 {
+        if force || !(self.singing || self.still) && (self.is_dance_anim() || self.anim_finished()) {
             self.dance();
+        }
+    }
+
+    /// Uma pose pedida por um script. As de canto voltam a dançar depois do tempo delas; as outras ficam até o próximo pedido.
+    pub fn pose(&mut self, anim: &str, restart: bool) -> bool {
+        let ok = self.play_anim(anim, restart);
+        if ok {
+            self.singing = anim.starts_with("sing");
+            self.hold_timer = 0.0;
+        }
+        ok
+    }
+
+    /// Conta de novo o tempo da pose de canto.
+    pub fn keep_pose(&mut self) {
+        self.hold_timer = 0.0;
+    }
+
+    /// A animação atual passa a dar a volta, ou a parar no fim.
+    pub fn set_looped(&mut self, on: bool) {
+        if let Some(sp) = &mut self.sprite {
+            sp.set_looped(on);
         }
     }
 
     /// Canta numa direção (com ou sem miss). Sem animação de miss, usa a
     /// normal com tinta roxa (como a Psych). Só na Psych/embutido o jogador que não é um `bf*` troca esquerda/direita.
     pub fn sing(&mut self, dir: Direction, miss: bool) {
+        if self.is_posing() {
+            return;
+        }
         let swaps = match self.data.codename {
             Some(c) => c.for_player != self.is_player,
-            None => self.is_player && !self.data.vslice && self.kind != PlaceholderKind::Boyfriend && !self.name.starts_with("bf"),
+            None => self.is_player && !self.for_player && !self.data.vslice && self.kind != PlaceholderKind::Boyfriend && !self.name.starts_with("bf"),
         };
         let dir = if swaps {
             match dir {
@@ -2034,6 +2129,30 @@ mod tests {
         gf.on_beat(4);
         assert!(gf.current_anim().starts_with("dance"));
         assert!(!gf.special("hey"));
+    }
+
+    #[test]
+    fn the_dance_speed_can_be_a_fraction_of_a_beat() {
+        let mut gf = Character::placeholder("gf", CharacterData::builtin("gf").unwrap(), false);
+        // Quantas vezes dança em 4 beats (16 steps), com o beat e o step chegando juntos.
+        let mut dances = |beats: Option<f64>| {
+            gf.rest();
+            if let Some(b) = beats {
+                gf.set_bop(b);
+            }
+            let mut last = gf.current_anim().to_string();
+            (1..=16).filter(|&step| {
+                gf.on_step(step);
+                if step % 4 == 0 {
+                    gf.on_beat(step / 4);
+                }
+                std::mem::replace(&mut last, gf.current_anim().to_string()) != gf.current_anim()
+            }).count()
+        };
+        assert_eq!([None, Some(1.0), Some(0.5), Some(0.25), Some(2.0), Some(0.0), None].map(&mut dances), [4, 4, 8, 16, 2, 0, 4]);
+        for bad in [f64::NAN, f64::INFINITY, -1.0, 1e300] {
+            dances(Some(bad));
+        }
     }
 
     #[test]

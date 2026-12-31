@@ -59,6 +59,71 @@ impl Difficulty {
     }
 }
 
+/// As dificuldades de toda música, na ordem em que aparecem. Fora delas, só o que o mod ou o chart declarar ([`available_difficulties`]).
+pub const STANDARD: [&str; 5] = ["easy", "normal", "hard", "erect", "nightmare"];
+
+/// O nome por que uma dificuldade é conhecida: minúsculas, sem espaços nas pontas, e `night` é a `nightmare`.
+pub fn canonical(difficulty: &str) -> String {
+    let d = difficulty.trim().to_lowercase();
+    if d == "night" { STANDARD[4].to_owned() } else { d }
+}
+
+/// Lugar de uma dificuldade na lista; as que não são de toda música empatam no fim.
+pub fn difficulty_rank(difficulty: &str) -> usize {
+    let d = canonical(difficulty);
+    STANDARD.iter().position(|s| *s == d).unwrap_or(STANDARD.len())
+}
+
+/// Como ela se escreve na tela.
+pub fn difficulty_label(difficulty: &str) -> String {
+    match canonical(difficulty) {
+        d if d == STANDARD[4] => "NIGHT".to_owned(),
+        d => d.replace(['-', '_'], " ").to_uppercase(),
+    }
+}
+
+/// Sobra de quem fez o mod, e não uma dificuldade: `hard copy`, `hard (2)`, `hard-backup`.
+fn is_leftover(d: &str) -> bool {
+    const WORDS: [&str; 15] = ["copy", "copia", "cópia", "copie", "kopie", "backup", "bak", "old", "oldchart", "unused", "temp", "tmp", "wip", "test", "autosave"];
+    let numbered = d.strip_suffix(')').and_then(|r| r.rsplit_once('(')).is_some_and(|(_, n)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+    numbered || d.ends_with('~') || d.split(|c: char| !c.is_alphanumeric()).any(|w| WORDS.contains(&w))
+}
+
+/// Uma dificuldade achada nos arquivos da música.
+struct Found {
+    name: String,
+    /// Está escrita no chart ou em algum arquivo do mod que diz quais são as dificuldades. Sem isto, só um nome de arquivo fala dela.
+    declared: bool,
+}
+
+/// Fica com as de toda música que existem e as que alguém declarou. `lists`: o mod diz, em algum lugar, quais são as desta música? Só
+/// quando não diz é que o nome de um arquivo basta. Uma música que ficaria sem nenhuma mantém o que tem.
+fn settle_difficulties(found: Vec<Found>, lists: impl FnOnce() -> Option<Vec<String>>) -> Vec<String> {
+    let mut all: Vec<Found> = Vec::new();
+    for f in found {
+        let name = canonical(&f.name);
+        if name.is_empty() {
+            continue;
+        }
+        match all.iter_mut().find(|a| a.name == name) {
+            Some(a) => a.declared |= f.declared,
+            None => all.push(Found { name, ..f }),
+        }
+    }
+    let standard = |f: &Found| difficulty_rank(&f.name) < STANDARD.len();
+    if all.iter().any(|f| !f.declared && !standard(f)) {
+        let listed = lists();
+        for f in all.iter_mut().filter(|f| !f.declared) {
+            f.declared = listed.as_ref().map_or_else(|| !is_leftover(&f.name), |l| l.iter().any(|d| canonical(d) == f.name));
+        }
+    }
+    if all.iter().any(|f| f.declared || standard(f)) {
+        all.retain(|f| f.declared || standard(f));
+    }
+    all.sort_by_key(|f| difficulty_rank(&f.name));
+    all.into_iter().map(|f| f.name).collect()
+}
+
 /// `<musica>.json` para normal, `<musica>-<dif>.json` para o resto.
 pub fn chart_file_name(song: &str, difficulty: Option<&str>) -> String {
     let song = song.to_lowercase();
@@ -104,7 +169,11 @@ fn chart_dirs(song_dir: &Path) -> Vec<PathBuf> {
         // O que a engine guardou para o mod vence o que veio nele.
         let bases = crate::mods::overlay_of(root).filter(|o| o.is_dir()).into_iter().chain([root.to_path_buf()]);
         for base in bases {
-            for id in song_ids(&name.to_string_lossy()) {
+            let ids = song_ids(&name.to_string_lossy());
+            if let Some(d) = data_alias(&base, &ids).map(|a| base.join("data").join(a)).filter(|d| !dirs.contains(d)) {
+                dirs.push(d);
+            }
+            for id in ids {
                 for d in [base.join("data").join(&id), base.join("preload/data/songs").join(&id), base.join("data/songs").join(&id)] {
                     if !dirs.contains(&d) {
                         dirs.push(d);
@@ -141,8 +210,34 @@ pub fn song_data_dirs(root: &Path, id: &str) -> Vec<PathBuf> {
     out
 }
 
+/// Os ids por que os arquivos da música podem ser chamados: os do nome da pasta e o da pasta de dados que só difere dele na pontuação.
 fn dir_ids(song_dir: &Path) -> Vec<String> {
-    song_dir.file_name().map(|n| song_ids(&n.to_string_lossy())).unwrap_or_default()
+    let Some(name) = song_dir.file_name().map(|n| n.to_string_lossy().into_owned()) else { return Vec::new() };
+    let mut ids = song_ids(&name);
+    if let Some(root) = song_dir.parent().and_then(Path::parent) {
+        ids.extend(data_alias(root, &ids).map(|a| a.to_lowercase()));
+    }
+    ids
+}
+
+/// Só as letras e os algarismos, em minúsculas: `Dad-Battle` e `dadbattle` são a mesma música.
+fn squash(name: &str) -> String {
+    name.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+/// A pasta de `data/` da música quando o nome dela não é nenhum de `ids` (`songs/dadbattle/` com `data/dad-battle/`, comum nos jogos
+/// antigos). Só vale se for a única parecida, tiver um `.json` e não for de outra música de `songs/`.
+fn data_alias(root: &Path, ids: &[String]) -> Option<String> {
+    let want = squash(ids.first()?);
+    let data = root.join("data");
+    let dirs = crate::assets::sub_dirs(&data);
+    if want.is_empty() || dirs.iter().any(|d| ids.iter().any(|i| i.eq_ignore_ascii_case(d))) {
+        return None;
+    }
+    let mut close = dirs.into_iter().filter(|d| squash(d) == want);
+    let found = close.next().filter(|_| close.next().is_none())?;
+    let taken = crate::assets::sub_dirs(&root.join("songs")).iter().any(|s| s.eq_ignore_ascii_case(&found));
+    (!taken && crate::assets::holds_json(&data.join(&found))).then_some(found)
 }
 
 /// Charts v0.8 da música com a metadata ao lado: o padrão (`<id>-chart.json`)
@@ -199,7 +294,7 @@ pub fn vslice_meta(chart: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
         .map(|r| format!("{}/{name}", r.to_string_lossy().replace('\\', "/")))
         .filter(|r| r.starts_with("data/"));
     let found = rel.as_deref().and_then(crate::assets::find_asset).or_else(|| file_in(dir, &name))?;
-    let merges = rel.map(|r| crate::assets::mods().merge_files(&r)).unwrap_or_default();
+    let merges = rel.map(|r| crate::assets::installed_mods().merge_files(&r)).unwrap_or_default();
     Some((found, merges))
 }
 
@@ -218,14 +313,72 @@ fn song_sites(song_dir: &Path) -> Vec<PathBuf> {
     roots.iter().map(|r| crate::assets::find_case_insensitive(r, &rel).unwrap_or_else(|| r.join(&rel))).collect()
 }
 
+/// Subpastas da música que podem guardar o áudio: `song/` (Codename) e `audio/` (NightmareVision).
+const AUDIO_DIRS: [&str; 2] = ["song", "audio"];
+
+/// O áudio `file` da música: `(pasta em que ele está, arquivo)`. Em cada lugar, a pasta da música e depois [`AUDIO_DIRS`].
+fn find_sound<'a>(sites: impl IntoIterator<Item = &'a PathBuf>, file: &str) -> Option<(PathBuf, PathBuf)> {
+    sites.into_iter().find_map(|d| {
+        let dirs = std::iter::once(d.clone()).chain(AUDIO_DIRS.iter().filter_map(|s| sub_dir(d, s)));
+        dirs.into_iter().find_map(|d| crate::assets::find_song_sound(&d, file).map(|f| (d, f)))
+    })
+}
+
 /// Pasta do áudio: a de maior prioridade com o `Inst` da variação, senão a do `Inst.ogg` comum, senão `song_dir`.
 fn audio_site(sites: &[PathBuf], song_dir: &Path, variation: Option<&str>) -> PathBuf {
-    let with = |file: String| sites.iter().find(|d| file_in(d, &file).is_some());
-    variation
-        .and_then(|v| with(format!("Inst-{v}.ogg")))
-        .or_else(|| with("Inst.ogg".into()))
-        .cloned()
-        .unwrap_or_else(|| song_dir.to_path_buf())
+    let with = |file: String| find_sound(sites, &file).map(|(dir, _)| dir);
+    variation.and_then(|v| with(format!("Inst-{v}.ogg"))).or_else(|| with("Inst.ogg".into())).unwrap_or_else(|| song_dir.to_path_buf())
+}
+
+/// A pasta da música a partir da do áudio dela, que pode ser uma de [`AUDIO_DIRS`].
+pub fn folder_of_audio(audio_dir: &Path) -> Option<String> {
+    let inner = AUDIO_DIRS.contains(&&*lower_name(audio_dir)) && audio_dir.parent().and_then(Path::parent).is_some_and(|p| lower_name(p) == "songs");
+    let dir = if inner { audio_dir.parent()? } else { audio_dir };
+    Some(dir.file_name()?.to_string_lossy().into_owned())
+}
+
+/// `None` = a música `song_dir` tem um `Inst` em algum mod ativo ou no jogo. Senão, o aviso com cada pasta procurada e, se houver, os
+/// sons de outro nome que estão nelas.
+pub fn missing_inst(song_dir: &Path) -> Option<String> {
+    let sites = song_sites(song_dir);
+    // `Inst` ou `Inst-<variação>`: um `InstNoSFX.ogg` ao lado não é a música.
+    let named = |p: &PathBuf| p.file_stem().map(|s| s.to_string_lossy().to_lowercase()).is_some_and(|s| s == "inst" || s.starts_with("inst-"));
+    let is_sound = |p: &PathBuf| crate::assets::SOUND_TYPES.iter().any(|e| crate::compat::has_ext(p, e));
+    let inst = |d: &Path| sorted_entries(d).iter().any(|p| named(p) && is_sound(p));
+    let all: Vec<PathBuf> = sites.iter().flat_map(|d| std::iter::once(d.clone()).chain(AUDIO_DIRS.iter().map(|s| d.join(s)))).collect();
+    if all.iter().any(|d| inst(d)) {
+        return None;
+    }
+    let (there, absent): (Vec<&PathBuf>, Vec<&PathBuf>) = sites.iter().partition(|d| d.is_dir());
+    let show = |list: &[&PathBuf], end: &str| list.iter().map(|d| format!("{}/{end}", d.display())).collect::<Vec<_>>().join("; ");
+    let mut msg = format!(
+        "[audio] WARN música=\"{}\" falta=\"Inst\" procurado=\"{}\"",
+        song_dir.file_name().unwrap_or_default().to_string_lossy(),
+        show(&there, &format!("{{,{}/}}Inst.{{{}}}", AUDIO_DIRS.join("/,"), crate::assets::SOUND_TYPES.join(",")))
+    );
+    if !absent.is_empty() {
+        msg += &format!(" pasta_ausente=\"{}\"", show(&absent, ""));
+    }
+    let mut others: Vec<String> = all.iter().flat_map(|d| sorted_entries(d)).filter(is_sound).map(|p| p.display().to_string()).collect();
+    if !others.is_empty() {
+        others.truncate(6);
+        msg += &format!(" outros_sons=\"{}\"", others.join("; "));
+    }
+    Some(msg + " ação=\"sem som; nenhuma outra música entra no lugar\"")
+}
+
+/// Onde um chart de `song_dir` foi procurado, para o aviso de quem não achou nenhum.
+pub fn chart_places(song_dir: &Path) -> String {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for d in song_sites(song_dir).iter().filter(|d| d.is_dir()).flat_map(|d| chart_dirs(d)) {
+        if !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
+    let more = dirs.len().saturating_sub(12);
+    dirs.truncate(12);
+    let list = dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join("; ");
+    if list.is_empty() { song_dir.display().to_string() } else if more > 0 { format!("{list}; e mais {more}") } else { list }
 }
 
 /// Uma variação v0.8 pronta para tocar.
@@ -253,7 +406,7 @@ fn mix_inst(sites: &[PathBuf], chart: &Path, v: &str) -> Option<String> {
     let named = read_meta(chart).and_then(|m| Some(m["playData"]["characters"]["instrumental"].as_str()?.trim().to_owned()));
     let suffix = named.filter(|s| !s.contains('/')).unwrap_or_else(|| v.to_owned());
     let file = if suffix.is_empty() { "Inst.ogg".to_owned() } else { format!("Inst-{suffix}.ogg") };
-    sites.iter().any(|d| file_in(d, &file).is_some()).then_some(suffix)
+    find_sound(sites, &file).map(|_| suffix)
 }
 
 /// Variações v0.8 (`erect`, `pico`, `nene`...) da música com áudio, juntando mods e jogo. Sem o áudio dela a variação
@@ -294,8 +447,8 @@ pub fn difficulty_inst(song_dir: &Path, difficulty: &str) -> Option<(PathBuf, St
     let names = [Some(difficulty), (difficulty == "nightmare").then_some("erect")];
     let sites = song_sites(song_dir);
     names.into_iter().flatten().filter(|n| Difficulty::parse(n).is_none()).find_map(|n| {
-        let dir = sites.iter().find(|d| file_in(d, &format!("Inst-{n}.ogg")).is_some())?;
-        Some((dir.clone(), n.to_owned()))
+        let (dir, _) = find_sound(&sites, &format!("Inst-{n}.ogg"))?;
+        Some((dir, n.to_owned()))
     })
 }
 
@@ -332,7 +485,7 @@ pub fn find_song(arg: &Path, difficulty: Option<&str>, variation: Option<&str>) 
         if let Some(chart) = sites.iter().flat_map(|d| vslice_charts(d)).find(named) {
             let inst = mix_inst(&sites, &chart, v);
             // Chart de uma variação por cima da música comum ficaria fora de tempo.
-            let common = || common_chart(&sites).is_some() && sites.iter().any(|d| file_in(d, "Inst.ogg").is_some());
+            let common = || common_chart(&sites).is_some() && find_sound(&sites, "Inst.ogg").is_some();
             if inst.is_some() || !common() {
                 let inst = inst.as_deref().unwrap_or(v);
                 return Some((chart, audio_site(&sites, arg, Some(inst).filter(|i| !i.is_empty()))));
@@ -414,12 +567,22 @@ fn json_stems(dir: &Path) -> Vec<(String, PathBuf)> {
         .collect()
 }
 
+/// A dificuldade de um chart em `charts/`: o nome do arquivo, sem o da música na frente.
+fn chart_id(stem: &str, songs: &[String]) -> String {
+    let own = songs.iter().find_map(|id| stem.strip_prefix(id.as_str())?.strip_prefix(['-', ' ', '_'])).map(str::trim).filter(|d| !d.is_empty());
+    own.unwrap_or(stem).to_owned()
+}
+
 /// Charts da Codename em `<musica>/charts/`: `(id da dificuldade, arquivo)`, sem ids repetidos.
 /// Primeiro os de `charts/` (na ordem do `difficulties` do `meta.json`, o resto em ordem
 /// alfabética), depois os das variantes.
 pub fn codename_charts(song_dir: &Path) -> Vec<(String, PathBuf)> {
     let Some(charts) = sub_dir(song_dir, "charts") else { return Vec::new() };
+    // `<música>-hard.json` é a Hard; se houver também `hard.json`, vale este.
+    let ids = dir_ids(song_dir);
     let mut out = json_stems(&charts);
+    out.sort_by_key(|(d, _)| chart_id(d, &ids) != *d);
+    out.iter_mut().for_each(|(d, _)| *d = chart_id(d, &ids));
     if out.len() > 1 {
         let order: Vec<String> = codename_meta(song_dir, None, None)
             .map(|m| m.difficulties.iter().map(|d| d.trim().to_lowercase()).collect())
@@ -474,10 +637,10 @@ impl CodenameSite {
         Some(Self { song_dir: charts.parent()?.to_path_buf(), variant: Some(variant), difficulty })
     }
 
-    /// A pasta da música tem mesmo a cara da Codename (`song/` ou `meta.json`), e não é só um
-    /// chart de outra engine guardado numa pasta chamada `charts`.
+    /// A pasta da música tem mesmo a cara da Codename (`song/` ou `meta.json`) ou do NightmareVision de agora, que usa as mesmas
+    /// pastas (`charts/` com `audio/`), e não é só um chart de outra engine guardado numa pasta chamada `charts`.
     pub fn is_confirmed(&self) -> bool {
-        sub_dir(&self.song_dir, "song").is_some() || file_in(&self.song_dir, crate::mods::CODENAME_META).is_some()
+        AUDIO_DIRS.iter().any(|d| sub_dir(&self.song_dir, d).is_some()) || file_in(&self.song_dir, crate::mods::CODENAME_META).is_some()
     }
 
     /// Nome da pasta da música.
@@ -505,7 +668,8 @@ pub fn codename_meta(song_dir: &Path, variant: Option<&str>, difficulty: Option<
     }
     names.extend(difficulty.map(|d| format!("meta-{d}.json")));
     names.push(crate::mods::CODENAME_META.to_string());
-    names.iter().filter_map(|n| file_in(song_dir, n)).find_map(|p| {
+    // O NightmareVision guarda o `meta.json` em `data/`.
+    names.iter().filter_map(|n| file_in(song_dir, n).or_else(|| file_in(&sub_dir(song_dir, "data")?, n))).find_map(|p| {
         let v = crate::assets::read_text(&p)
             .ok()
             .and_then(|t| crate::json::from_str::<serde_json::Value>(t.trim_start_matches('\u{feff}')).ok())
@@ -517,21 +681,22 @@ pub fn codename_meta(song_dir: &Path, variant: Option<&str>, difficulty: Option<
     })
 }
 
-/// Algum `<prefix>*.ogg` em `dir`.
-fn has_ogg(dir: &Path, prefix: &str) -> bool {
+/// Algum som `<prefix>*` em `dir`.
+fn has_sound(dir: &Path, prefix: &str) -> bool {
     std::fs::read_dir(dir).is_ok_and(|rd| {
         rd.flatten().any(|e| {
             let n = e.file_name().to_string_lossy().to_lowercase();
-            n.starts_with(prefix) && n.ends_with(".ogg")
+            n.starts_with(prefix) && n.rsplit_once('.').is_some_and(|(_, e)| crate::assets::SOUND_TYPES.contains(&e))
         })
     })
 }
 
-/// Pasta do áudio de uma música da Codename: `<musica>/song/`; sem `Inst` lá, a própria pasta da
+/// Pasta do áudio de uma música da Codename: `<musica>/song/` (ou `audio/`, no NightmareVision); sem `Inst` lá, a própria pasta da
 /// música, se o tiver.
 pub fn codename_audio_dir(song_dir: &Path) -> PathBuf {
-    match sub_dir(song_dir, "song") {
-        Some(s) if has_ogg(&s, "inst") || !has_ogg(song_dir, "inst") => s,
+    let own: Vec<PathBuf> = AUDIO_DIRS.iter().filter_map(|d| sub_dir(song_dir, d)).collect();
+    match own.iter().find(|d| has_sound(d, "inst")).or(own.first()) {
+        Some(s) if has_sound(s, "inst") || !has_sound(song_dir, "inst") => s.clone(),
         _ => song_dir.to_path_buf(),
     }
 }
@@ -544,7 +709,7 @@ pub fn codename_audio_variation(audio_dir: &Path, meta: &crate::mods::SongMeta, 
         let s = suffix.as_deref().unwrap_or("").trim();
         [format!("{s}-{difficulty}"), s.to_string()].into_iter().filter_map(|v| v.strip_prefix('-').map(str::to_string)).filter(|v| !v.is_empty())
     };
-    let exists = |file: String| file_in(audio_dir, &file).is_some();
+    let exists = |file: String| crate::assets::find_song_sound(audio_dir, &file).is_some();
     candidates(&meta.inst_suffix).find(|v| exists(format!("Inst-{v}.ogg"))).or_else(|| {
         candidates(&meta.vocals_suffix)
             .find(|v| exists(format!("Voices-{v}.ogg")) || stems.iter().any(|s| exists(format!("Voices-{s}-{v}.ogg"))))
@@ -601,7 +766,7 @@ pub fn exact_chart(song_dir: &Path, difficulty: Option<&str>) -> Option<PathBuf>
 /// O chart que [`find_song`] abre para `difficulty` (qualquer nome: `erect`, `insane`...) é mesmo dela? `false` quando ele
 /// cairia em outra dificuldade ou quando o arquivo de nome parecido não é um chart (`<id>-dialogue.json`).
 pub fn has_difficulty(song_dir: &Path, difficulty: &str, variation: Option<&str>) -> bool {
-    let want = difficulty.trim().to_lowercase();
+    let want = on_disk(song_dir, difficulty);
     let Some((chart, _)) = find_song(song_dir, Some(&want), variation) else { return false };
     let file = lower_name(&chart);
     if crate::chart::vslice_meta_name(&file).is_some() {
@@ -612,16 +777,15 @@ pub fn has_difficulty(song_dir: &Path, difficulty: &str, variation: Option<&str>
     named && crate::chart::Chart::from_file_difficulty(&chart, Some(&want)).is_ok_and(|c| !c.notes.is_empty())
 }
 
-/// Todas as dificuldades da música: easy/normal/hard primeiro (se houver),
-/// depois as extras (Psych `<id>-insane.json`, v0.8 `erect`, `nightmare`...).
+/// As dificuldades da música: primeiro as de [`STANDARD`] que ela tem, depois as que o mod ou o chart declara (`insane`, `mx-hard`...),
+/// sem repetir e sem as sobras (`missingno-hard copy.json`).
+///
+/// Quem declara: o próprio chart do v0.8, o `meta.json` e as variantes da Codename, os papéis de `gimmicks.json` e o `difficulties` da
+/// semana da Psych (vazio = as três comuns, como lá). Um mod que não diz nada sobre a música é lido pelos nomes dos arquivos.
 pub fn available_difficulties(song_dir: &Path) -> Vec<String> {
     let ids = dir_ids(song_dir);
-    let mut found: Vec<String> = Vec::new();
-    let mut push = |d: String| {
-        if !d.is_empty() && !found.contains(&d) {
-            found.push(d);
-        }
-    };
+    let mut found: Vec<Found> = Vec::new();
+    let mut push = |name: String, declared: bool| found.push(Found { name, declared });
     for dir in chart_dirs(song_dir) {
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         let mut names: Vec<String> = rd.flatten().map(|e| e.file_name().to_string_lossy().to_lowercase()).collect();
@@ -630,10 +794,10 @@ pub fn available_difficulties(song_dir: &Path) -> Vec<String> {
             let Some(stem) = n.strip_suffix(".json") else { continue };
             for id in &ids {
                 if stem == id {
-                    push("normal".into());
+                    push("normal".into(), false);
                 } else if let Some(d) = stem.strip_prefix(id.as_str()).and_then(|r| r.strip_prefix('-')) {
                     if !d.starts_with("chart") && !d.starts_with("metadata") && !d.contains('-') && d != "events" {
-                        push(d.to_string());
+                        push(d.to_string(), false);
                     }
                 }
             }
@@ -641,16 +805,75 @@ pub fn available_difficulties(song_dir: &Path) -> Vec<String> {
     }
     for v in vslice_charts(song_dir) {
         for d in vslice_difficulties(&v) {
-            push(d);
+            push(d, true);
         }
     }
-    for (d, _) in codename_charts(song_dir) {
-        push(d);
+    let codename = codename_charts(song_dir);
+    for (d, _) in &codename {
+        push(d.clone(), false);
     }
-    let rank = |d: &str| Difficulty::parse(d).map_or(3, Difficulty::index);
-    let mut out: Vec<(usize, usize, String)> = found.into_iter().enumerate().map(|(i, d)| (rank(&d), i, d)).collect();
-    out.sort();
-    out.into_iter().map(|(_, _, d)| d).collect()
+    settle_difficulties(found, || {
+        if codename.is_empty() {
+            return week_difficulties(song_dir);
+        }
+        let own = codename_meta(song_dir, None, None).map(|m| m.difficulties).filter(|d| !d.is_empty())?;
+        // As variantes e os papéis são declarados pelo lugar em que estão.
+        let base = sub_dir(song_dir, "charts").map(|c| json_stems(&c)).unwrap_or_default();
+        let placed = codename.iter().map(|c| c.0.clone()).filter(|d| !is_leftover(d) && base.iter().all(|(b, _)| chart_id(b, &ids) != *d));
+        Some(own.into_iter().chain(placed).collect())
+    })
+}
+
+/// As dificuldades para onde se pode ir a partir da variação `variation` da música: `(dificuldade, variação)`. No v0.8, as de outra variação
+/// também contam quando ela é do mesmo personagem (`erect` e `nightmare` costumam ser uma à parte).
+pub fn difficulty_choices(song_dir: &Path, variation: Option<&str>) -> Vec<(String, Option<String>)> {
+    let own = variation.map(str::trim).filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("default"));
+    let charts: Vec<PathBuf> = song_sites(song_dir).iter().flat_map(|d| vslice_charts(d)).collect();
+    if charts.is_empty() {
+        return available_difficulties(song_dir).into_iter().map(|d| (d, variation.map(str::to_owned))).collect();
+    }
+    let player = |c: &PathBuf| read_meta(c).and_then(|m| m["playData"]["characters"]["player"].as_str().map(str::to_owned)).unwrap_or_else(|| "bf".to_owned());
+    let playable: Vec<String> = mixes(song_dir).into_iter().map(|m| m.variation).collect();
+    let mut sides: Vec<(Option<String>, &PathBuf)> = Vec::new();
+    for c in &charts {
+        let v = variation_of(c);
+        let ready = v.as_ref().is_none_or(|v| playable.contains(v));
+        if ready && !sides.iter().any(|(o, _)| *o == v) {
+            sides.push((v, c));
+        }
+    }
+    let Some(here) = sides.iter().position(|(v, _)| v.as_deref() == own) else { return Vec::new() };
+    // A de agora primeiro: no empate, fica-se nela.
+    sides[..=here].rotate_right(1);
+    let who = player(sides[0].1);
+    let mut out: Vec<(String, Option<String>)> = Vec::new();
+    for (v, c) in &sides {
+        if player(c) != who {
+            continue;
+        }
+        for d in settle_difficulties(vslice_difficulties(c).into_iter().map(|name| Found { name, declared: true }).collect(), || None) {
+            if !out.iter().any(|(o, _)| *o == d) {
+                out.push((d, Some(v.clone().unwrap_or_else(|| "default".to_owned()))));
+            }
+        }
+    }
+    out.sort_by_key(|(d, _)| difficulty_rank(d));
+    out
+}
+
+/// O `difficulties` da semana da Psych que tem a música, no mesmo mod. Sem o campo, as três comuns. `None` = nenhuma semana a cita.
+fn week_difficulties(song_dir: &Path) -> Option<Vec<String>> {
+    let (name, root) = (song_dir.file_name()?.to_string_lossy(), song_dir.parent()?.parent()?);
+    let dirs: Vec<PathBuf> = crate::mods::overlay_of(root).into_iter().chain([root.to_path_buf()]).flat_map(|r| WEEK_DIRS.map(|w| r.join(w))).filter(|d| d.is_dir()).collect();
+    let week = psych_weeks_in(&dirs).into_iter().find(|w| w.song(&name).is_some())?;
+    Some(if week.difficulties.is_empty() { Difficulty::ALL.map(|d| d.as_str().to_owned()).into() } else { week.difficulties })
+}
+
+/// O nome com que `difficulty` está nos arquivos da música: só difere na `nightmare` que o mod chama de `night`.
+pub fn on_disk(song_dir: &Path, difficulty: &str) -> String {
+    let want = canonical(difficulty);
+    let night = want == STANDARD[4] && song_dir.is_dir() && exact_chart(song_dir, Some(&want)).is_none() && exact_chart(song_dir, Some("night")).is_some();
+    if night { "night".to_owned() } else { want }
 }
 
 /// Procura o chart no layout base (`songs/<musica>/<musica>[-dif].json`) e no
@@ -663,9 +886,9 @@ pub fn find_chart(arg: &Path, difficulty: Option<&str>) -> Option<(PathBuf, Path
         let parent = arg.parent()?;
         // Áudio ao lado do chart vence; senão, o `song/` do layout da Codename.
         let audio = CodenameSite::of(arg)
-            .filter(|_| !has_ogg(parent, "inst"))
+            .filter(|_| !has_sound(parent, "inst"))
             .map(|s| codename_audio_dir(&s.song_dir))
-            .filter(|d| has_ogg(d, "inst"));
+            .filter(|d| has_sound(d, "inst"));
         return Some((arg.to_path_buf(), audio.unwrap_or_else(|| parent.to_path_buf())));
     }
     if let Some(path) = exact_chart(arg, difficulty) {
@@ -719,14 +942,14 @@ impl SongEntry {
             || loose_charts(dir).iter().any(own);
         let any_json = codename.is_some() || vslice_chart(dir).is_some() || !loose_charts(dir).is_empty();
         // `Voices.ogg` ou as vozes separadas do v0.8/Psych 1.0 (`Voices-bf.ogg`...).
-        let has_voices = has_ogg(dir, "voices") || codename.as_ref().is_some_and(|d| has_ogg(d, "voices"));
+        let has_voices = has_sound(dir, "voices") || codename.as_ref().is_some_and(|d| has_sound(d, "voices"));
         Some(Self {
             name,
             dir: dir.to_path_buf(),
             charts,
             any_json,
             default_chart,
-            has_inst: file_in(dir, "Inst.ogg").is_some() || codename.as_ref().is_some_and(|d| has_ogg(d, "inst")),
+            has_inst: find_sound([&dir.to_path_buf()], "Inst.ogg").is_some() || codename.as_ref().is_some_and(|d| has_sound(d, "inst")),
             has_voices,
             extra_difficulties,
             week: None,
@@ -806,10 +1029,26 @@ pub fn discover_songs_with_mods(songs_dir: &Path) -> Vec<SongEntry> {
 
 /// Semanas em uso ([`crate::assets::levels`]), já ordenadas; depois delas, as da Psych (`weeks/*.json`).
 pub fn active_weeks() -> Vec<Week> {
-    let mut weeks: Vec<Week> = crate::assets::levels().iter().filter_map(|(id, v)| week_from_value(id, v)).collect();
+    let levels = crate::assets::levels();
+    let mut weeks: Vec<Week> = levels.iter().filter_map(|(id, v)| week_from_value(id, v)).collect();
     weeks.sort_by_key(|w| week_sort_key(&w.id));
-    weeks.extend(psych_weeks_in(&crate::assets::find_all("weeks")).into_iter().map(|w| w.week));
+    crate::week_order::arrange(&mut weeks, &levels, |w| &w.id);
+    weeks.extend(psych_weeks_in(&psych_week_dirs(&crate::assets::default_roots())).into_iter().map(|w| w.week));
     weeks
+}
+
+/// Onde ficam as semanas em JSON com a forma da Psych: `weeks/`, e `data/weeks/` no NightmareVision de agora.
+const WEEK_DIRS: [&str; 2] = ["weeks", "data/weeks"];
+
+/// As pastas de semanas ([`WEEK_DIRS`]) de `roots`, na ordem delas.
+pub fn psych_week_dirs(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for d in roots.iter().flat_map(|r| WEEK_DIRS.iter().filter_map(|w| crate::assets::find_case_insensitive(r, w))) {
+        if d.is_dir() && !out.contains(&d) {
+            out.push(d);
+        }
+    }
+    out
 }
 
 /// Uma semana da Psych (`weeks/<id>.json`).
@@ -817,6 +1056,8 @@ pub fn active_weeks() -> Vec<Week> {
 pub struct PsychWeek {
     pub week: Week,
     pub songs: Vec<PsychSong>,
+    /// `"difficulties": "Easy, Normal, Insane"` ou uma lista. Vazio = as três comuns.
+    pub difficulties: Vec<String>,
 }
 
 /// Uma linha de `songs` da semana: `["Dad Battle", "dad", [146, 113, 253]]`.
@@ -838,7 +1079,12 @@ impl PsychWeek {
             .collect();
         let name = text(v.get("storyName")).or_else(|| text(v.get("weekName"))).unwrap_or_else(|| id.to_owned());
         let week = Week { id: id.into(), name, songs: songs.iter().flat_map(|s| song_ids(&s.title)).collect() };
-        (!songs.is_empty()).then_some(Self { week, songs })
+        let listed = match v.get("difficulties") {
+            Some(serde_json::Value::Array(a)) => a.iter().filter_map(|d| d.as_str()).collect::<Vec<_>>().join(","),
+            d => text(d).unwrap_or_default(),
+        };
+        let difficulties = listed.split(',').map(canonical).filter(|d| !d.is_empty()).collect();
+        (!songs.is_empty()).then_some(Self { week, songs, difficulties })
     }
 
     /// A linha da música da pasta `folder` (`dad-battle` ou `Dad Battle`).
@@ -1070,11 +1316,62 @@ mod tests {
         std::fs::write(data.join("x.json"), psych).unwrap();
         std::fs::write(data.join("x-insane.json"), psych).unwrap();
         std::fs::write(data.join("x-dialogue.json"), r#"{"dialogue":[]}"#).unwrap();
+        // Um mod que chama a Nightmare de Night.
+        std::fs::write(data.join("x-night.json"), psych).unwrap();
+        assert!(has_difficulty(&song, "nightmare", None) && has_difficulty(&song, " Night", None));
         assert!(has_difficulty(&song, "Insane", Some("default")));
         for no in ["dialogue", "erect", "x"] {
             assert!(!has_difficulty(&song, no, None), "{no}");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_the_usual_difficulties_and_the_declared_ones_are_offered() {
+        let of = |names: &[(&str, bool)], lists: Option<&[&str]>| {
+            let found = names.iter().map(|(n, declared)| Found { name: (*n).into(), declared: *declared }).collect();
+            settle_difficulties(found, || lists.map(|l| l.iter().map(|d| d.to_string()).collect()))
+        };
+        // Sem repetir, na ordem de sempre, e a Night é uma só.
+        assert_eq!(of(&[("night", false), ("Hard ", false), ("nightmare", true), ("easy", false), ("hard", false), ("erect", true)], None), ["easy", "hard", "erect", "nightmare"]);
+        // Sobras não contam; um nome de verdade, sem ninguém para o declarar, conta.
+        assert_eq!(of(&[("hard", false), ("hard copy", false), ("hard (2)", false), ("old", false), ("cópia de hard", false), ("insane", false)], None), ["hard", "insane"]);
+        // O mod diz quais são: o resto fica de fora, e o que ele declara entra mesmo com nome estranho.
+        assert_eq!(of(&[("hard", false), ("insane", false), ("b-side", false)], Some(&["Hard", "B-Side"])), ["hard", "b-side"]);
+        assert_eq!(of(&[("hard", false), ("insane", true)], Some(&["hard"])), ["hard", "insane"], "o próprio chart declara");
+        // Nunca fica sem nenhuma.
+        assert_eq!(of(&[("hard copy", false)], None), ["hard copy"]);
+        assert!(of(&[], None).is_empty());
+        assert_eq!(["nightmare", "NIGHT", "hard", "mx-hard"].map(difficulty_label), ["NIGHT", "NIGHT", "HARD", "MX HARD"]);
+    }
+
+    #[test]
+    fn a_psych_week_says_which_difficulties_its_songs_have() {
+        let root = temp_root("weekdiffs");
+        let song = root.join("songs/big-fight");
+        touch(&root, &["songs/big-fight/Inst.ogg", "data/big-fight/big-fight.json", "data/big-fight/big-fight-insane.json", "data/big-fight/big-fight-hard.json"]);
+        let week = |d: &str| {
+            std::fs::create_dir_all(root.join("weeks")).unwrap();
+            std::fs::write(root.join("weeks/w.json"), format!(r#"{{"songs": [["Big Fight", "x", [1, 2, 3]]]{d}}}"#)).unwrap();
+            crate::assets::clear_listing_cache();
+            available_difficulties(&song)
+        };
+        assert_eq!(available_difficulties(&song), ["normal", "hard", "insane"], "sem semana");
+        assert_eq!(week(""), ["normal", "hard"]);
+        assert_eq!(week(r#", "difficulties": " Normal, Insane ""#), ["normal", "hard", "insane"]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_copy_of_a_codename_chart_is_not_a_difficulty() {
+        let root = temp_root("cnecopy");
+        let song = root.join("songs/ghost");
+        touch(&song, &["charts/hard.json", "charts/ghost-hard copy.json", "charts/ghost-easy.json", "charts/draft.json", "charts/pico/hard.json", "song/Inst.ogg"]);
+        std::fs::write(song.join("meta.json"), r#"{"difficulties": ["hard"]}"#).unwrap();
+        assert_eq!(available_difficulties(&song), ["easy", "hard", "pico-hard"]);
+        assert_eq!(find_chart(&song, Some("easy")).unwrap().0, song.join("charts/ghost-easy.json"));
+        assert_eq!(find_chart(&song, Some("hard")).unwrap().0, song.join("charts/hard.json"));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -1123,10 +1420,10 @@ mod tests {
         assert!(exact_chart(&song, Some("nightmare")).unwrap().ends_with("dad battle-chart-erect.json"));
         // Sem metadata ao lado: a variação pico não conta.
         assert_eq!(vslice_charts(&song).len(), 1);
-        assert_eq!(available_difficulties(&song), ["normal", "insane", "erect", "nightmare"]);
+        assert_eq!(available_difficulties(&song), ["normal", "erect", "nightmare", "insane"]);
         let e = SongEntry::scan(&song).unwrap();
         assert_eq!(e.charts, [false, true, false]);
-        assert_eq!(e.extra_difficulties, ["insane", "erect", "nightmare"]);
+        assert_eq!(e.extra_difficulties, ["erect", "nightmare", "insane"]);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1168,12 +1465,12 @@ mod tests {
         std::fs::write(song.join("meta.json"), r#"{"difficulties": ["very hard", "hard"]}"#).unwrap();
         let ids: Vec<_> = codename_charts(&song).into_iter().map(|(d, _)| d).collect();
         assert_eq!(ids, ["very hard", "hard", "easy", "erect", "erect-hard"]);
-        assert_eq!(available_difficulties(&song), ["easy", "hard", "very hard", "erect", "erect-hard"]);
+        assert_eq!(available_difficulties(&song), ["easy", "hard", "erect", "very hard", "erect-hard"]);
 
         let e = SongEntry::scan(&song).unwrap();
         assert_eq!(e.charts, [true, false, true], "a variante não passa por dificuldade normal");
         assert!(e.has_inst && e.has_voices && e.has_any_chart());
-        assert_eq!(e.extra_difficulties, ["very hard", "erect", "erect-hard"]);
+        assert_eq!(e.extra_difficulties, ["erect", "very hard", "erect-hard"]);
 
         let find = |d: Option<&str>| find_chart(&song, d).unwrap();
         assert_eq!(find(Some("HARD")), (song.join("Charts/Hard.json"), song.join("Song")));

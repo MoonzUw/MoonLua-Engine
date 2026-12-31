@@ -187,6 +187,10 @@ fn finish(project: &Path, dir: &Path, mods: &[PathBuf], o: &Outcome, sink: &Sink
     for (src, dst) in installer::new_overlays(&project.join("packaging").join(installer::OVERLAYS), &dir.join(installer::OVERLAYS)) {
         installer::copy_for_package(project, &src, &dst, l, sink)?;
     }
+    let packs = project.join(installer::TRANSLATIONS);
+    if packs.is_dir() {
+        installer::copy_for_package(project, &packs, &dir.join(installer::TRANSLATIONS), l, sink)?;
+    }
     for m in mods {
         let Some(name) = m.file_name() else { continue };
         installer::copy_for_package(project, m, &mods_out.join(name), l, sink)?;

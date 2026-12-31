@@ -42,6 +42,26 @@ impl Track {
         self.running.clear();
     }
 
+    /// Outro passa a mandar no alvo de `change`: o que o levava para outro lugar para.
+    pub fn let_go(&mut self, cues: &[Cue], change: &Change) {
+        self.running.retain(|r| !same_target(&cues[r.cue].change, change));
+    }
+
+    /// A música voltou para `now`: o que começou antes dali já terminou, e o resto acontece de novo.
+    pub fn come_back(&mut self, cues: &[Cue], now: f64, on: &mut impl Target) {
+        self.rewind();
+        while let Some(cue) = cues.get(self.next).filter(|c| c.at_ms < now) {
+            self.next += 1;
+            if let Some(from) = on.start(cue) {
+                on.set(&cue.change, from, if cue.repeat == Repeat::Once { 1.0 } else { cue.progress(now) });
+                if cue.repeat != Repeat::Once {
+                    self.running.retain(|r| !same_target(&cues[r.cue].change, &cue.change));
+                    self.running.push(Running { cue: self.next - 1, from });
+                }
+            }
+        }
+    }
+
     pub fn follow(&mut self, cues: &[Cue], now: f64, on: &mut impl Target) {
         while let Some(cue) = cues.get(self.next).filter(|c| c.at_ms <= now) {
             // O que ainda anda chega até este instante: é daqui que a mudança nova parte.
@@ -95,7 +115,7 @@ fn same_place(a: &Change, b: &Change) -> bool {
 }
 
 /// As duas mudanças mexem na mesma coisa?
-fn same_target(a: &Change, b: &Change) -> bool {
+pub(crate) fn same_target(a: &Change, b: &Change) -> bool {
     match (a, b) {
         (Change::Zoom(_), Change::Zoom(_)) | (Change::Hud(_), Change::Hud(_)) => true,
         (Change::CharAlpha(a, _), Change::CharAlpha(b, _)) | (Change::Hop(a, _), Change::Hop(b, _)) => a == b,

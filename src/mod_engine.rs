@@ -25,6 +25,30 @@ pub enum ModEngine {
 }
 
 impl ModEngine {
+    /// A engine que um manifesto diz: `"NightmareVision"`, `"nightmare-vision"`, `"NMV"`, `"Psych Engine 0.7.3"`... Outra palavra: `None`.
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        let letters: String = tag.chars().filter(|c| c.is_ascii_alphabetic()).map(|c| c.to_ascii_lowercase()).collect();
+        let name = letters.strip_suffix("engine").unwrap_or(&letters);
+        Some(match name {
+            "nightmarevision" | "nmv" => Self::NightmareVision,
+            "vslice" => Self::VSlice,
+            "psych" | "pslice" => Self::Psych,
+            "codename" | "cne" => Self::Codename,
+            _ => return None,
+        })
+    }
+
+    /// Chave do perfil de efeitos dela ([`crate::note_fx`]).
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::VSlice => "vslice",
+            Self::Codename => "codename",
+            Self::Psych => "psych",
+            Self::NightmareVision => "nightmarevision",
+            Self::Unknown => "",
+        }
+    }
+
     /// Texto do selo no menu de mods.
     pub fn label(self) -> &'static str {
         match self {
@@ -32,7 +56,7 @@ impl ModEngine {
             Self::Codename => "Codename",
             Self::Psych => "Psych",
             Self::NightmareVision => "NightmareVision",
-            Self::Unknown => "Desconhecida",
+            Self::Unknown => crate::settings::tr("Desconhecida", "Unknown"),
         }
     }
 
@@ -61,9 +85,57 @@ const MAX_JSON_BYTES: u64 = 256 * 1024;
 /// Profundidade da procura de scripts (`scripts/songs/x/y.hxc`).
 const SCRIPT_DEPTH: usize = 3;
 
-/// Engine do mod `info`.
+/// O que o manifesto de um mod declara (campos opcionais; ver [`Tags::read`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Tags {
+    /// `engine`: vence o que a pasta sugere.
+    pub engine: Option<ModEngine>,
+    /// `compat` e `tags`: as engines com que ele também combina.
+    pub compat: Vec<ModEngine>,
+    /// `dependencies`, `optionalDependencies` (Polymod) e `patches`: os mods que ele existe para mudar.
+    pub patches: Vec<String>,
+}
+
+impl Tags {
+    /// Texto, lista de textos ou objeto (valem as chaves). O que não se entende é ignorado: uma etiqueta qualquer não é um erro.
+    fn words(v: &serde_json::Value) -> Vec<&str> {
+        match v {
+            serde_json::Value::String(s) => s.split(',').map(str::trim).filter(|s| !s.is_empty()).collect(),
+            serde_json::Value::Array(a) => a.iter().filter_map(|x| x.as_str().or_else(|| x["name"].as_str())).map(str::trim).filter(|s| !s.is_empty()).collect(),
+            serde_json::Value::Object(o) => o.keys().map(String::as_str).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Junta o que `v` (um manifesto) diz. O que já estava vence.
+    pub fn read(&mut self, v: &serde_json::Value) {
+        let engine = v["engine"].as_str().or_else(|| v["engine"]["name"].as_str()).and_then(ModEngine::from_tag);
+        // A importação viu o jogo inteiro; na pasta que ela monta, um mod do NightmareVision é igual a um da Psych.
+        let seen = || v["detected_engine"].as_str().and_then(ModEngine::from_tag).filter(|e| *e == ModEngine::NightmareVision);
+        self.engine = self.engine.or(engine).or_else(seen);
+        for e in [&v["compat"], &v["tags"]].into_iter().flat_map(Self::words).filter_map(ModEngine::from_tag) {
+            if !self.compat.contains(&e) {
+                self.compat.push(e);
+            }
+        }
+        for p in [&v["dependencies"], &v["optionalDependencies"], &v["patches"]].into_iter().flat_map(Self::words) {
+            if !self.patches.iter().any(|o| o == p) {
+                self.patches.push(p.to_owned());
+            }
+        }
+    }
+}
+
+/// Engine do mod `info`: a que o manifesto declara, ou a que a pasta sugere.
 pub fn detect(info: &ModInfo) -> ModEngine {
-    pick(&scores(&info.path, info.content))
+    info.tags.engine.unwrap_or_else(|| pick(&scores(&info.path, info.content)))
+}
+
+/// Todas as engines de `info`: a dele primeiro, e as que ele declara em `compat`/`tags`.
+pub fn all(info: &ModInfo) -> Vec<ModEngine> {
+    let mut out = vec![detect(info)];
+    out.extend(info.tags.compat.iter().filter(|e| **e != out[0]).copied().collect::<Vec<_>>());
+    out
 }
 
 /// Como [`detect`], por pasta. `in_content` = o mod está em `content/` (layout do NightmareVision).
@@ -85,13 +157,19 @@ pub fn scores(dir: &Path, in_content: bool) -> [(ModEngine, u32); 4] {
     // `preload/` e `shared/` do mod contam como a raiz dele, igual à resolução de assets.
     let roots: Vec<PathBuf> =
         std::iter::once(dir.to_path_buf()).chain(["preload", "shared"].iter().filter_map(|l| sub(dir, l))).collect();
-    let nmv = if in_content { 5 } else { 0 };
     [
         (ModEngine::VSlice, vslice(dir, &roots)),
         (ModEngine::Codename, codename(dir, &roots)),
-        (ModEngine::Psych, psych(dir, &roots)),
-        (ModEngine::NightmareVision, nmv),
+        // O NightmareVision nasceu da Psych e usa as mesmas pastas: em `content/`, elas não dizem que o mod é da Psych.
+        (ModEngine::Psych, if in_content { 0 } else { psych(dir, &roots) }),
+        (ModEngine::NightmareVision, pts(in_content, 5) + nightmarevision(&roots)),
     ]
+}
+
+/// O layout próprio da versão atual: `songs/<x>/charts` com `audio/`, e semanas em JSON dentro de `data/`.
+fn nightmarevision(roots: &[PathBuf]) -> u32 {
+    let own = |d: &PathBuf| sub(d, "audio").is_some() && sub(d, "charts").is_some_and(|c| !entries(&c).is_empty());
+    pts(any(roots, |r| song_dirs(r, "songs").iter().any(own)), 9) + pts(any(roots, |r| json_in(r, "data/weeks", |v| v.get("songs").is_some_and(|x| x.is_array()))), 3)
 }
 
 /// Polymod + `data/` do FNF v0.5+.
@@ -330,6 +408,25 @@ mod tests {
         let t = Tmp::with("nmv", &[("a/custom_events/a.lua", ""), ("b/_polymod_meta.json", "{}")]);
         assert_eq!(detect_dir(&t.0.join("a"), true), ModEngine::NightmareVision);
         assert_eq!(detect_dir(&t.0.join("b"), true), ModEngine::VSlice);
+    }
+
+    #[test]
+    fn a_manifest_tag_is_read_in_any_shape_and_junk_is_ignored() {
+        let read = |v: serde_json::Value| {
+            let mut t = Tags::default();
+            t.read(&v);
+            t
+        };
+        let nmv = Some(ModEngine::NightmareVision);
+        for v in [serde_json::json!("NightmareVision"), "nightmare-vision".into(), "Nightmare Vision Engine 1.0".into(), "NMV".into(), serde_json::json!({"name": "nmv"})] {
+            assert_eq!(read(serde_json::json!({"engine": v.clone()})).engine, nmv, "{v}");
+        }
+        for v in [serde_json::json!("NightmareVision, horror"), serde_json::json!(["horror", "NMV", 3, "nmv"]), serde_json::json!({"nightmarevision": "*"})] {
+            assert_eq!(read(serde_json::json!({"compat": v.clone()})).compat, [ModEngine::NightmareVision], "{v}");
+            assert_eq!(read(serde_json::json!({"tags": v.clone()})).compat, [ModEngine::NightmareVision], "{v}");
+        }
+        assert_eq!(read(serde_json::json!({"engine": 7, "tags": null, "compat": [[]], "dependencies": 1})), Tags::default());
+        assert_eq!(read(serde_json::json!({"dependencies": {"base": "1.0"}, "patches": ["base", "Outro"]})).patches, ["base", "Outro"]);
     }
 
     #[test]

@@ -10,6 +10,8 @@ pub struct IconArt {
     /// Prefixos das animações `idle` e `losing` na folha. Os dois `None` = a imagem inteira.
     pub idle: Option<String>,
     pub losing: Option<String>,
+    /// Só este retângulo `[x, y, largura, altura]` de cada quadro.
+    pub clip: Option<[f32; 4]>,
 }
 
 /// O ícone que `initHealthIcon` monta: `PlayState.instance.iconP1.frames = ...` (jogador) ou `iconP2` (oponente).
@@ -29,7 +31,7 @@ pub fn icon(script: &str, player: bool, art: &dyn Art) -> Option<IconArt> {
     w.call_script(who, "initHealthIcon", vec![Value::Bool(!player)]);
     let s = w.sprite_of(icons[usize::from(!player)])?;
     let prefix = |n: &str| s.anims.iter().find(|a| &*a.0 == n).map(|a| a.1.prefix.clone());
-    (!s.image.is_empty()).then(|| IconArt { image: s.image.clone(), idle: prefix("idle"), losing: prefix("losing") })
+    (!s.image.is_empty()).then(|| IconArt { image: s.image.clone(), idle: prefix("idle"), losing: prefix("losing"), clip: None })
 }
 
 /// Momentos do Game Over em que o script é chamado.

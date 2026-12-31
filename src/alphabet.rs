@@ -162,7 +162,11 @@ impl Alphabet {
     /// `text` fica inteiro nas letras bold: só letras com desenho e pontuação leve (que, sem desenho, sai na fonte de
     /// fallback sem destoar). Algarismos ficam de fora: os do FNF não têm versão bold (são pretos).
     pub fn covers(&self, text: &str) -> bool {
-        let has = |c: char| c.is_ascii_alphabetic() && self.glyphs.contains_key(&c.to_ascii_uppercase());
+        let has = |c: char| {
+            // A letra com acento é a letra e o traço dele.
+            let c = split_mark(c).0;
+            c.is_ascii_alphabetic() && self.glyphs.contains_key(&c.to_ascii_uppercase())
+        };
         self.sprite.is_some() && text.chars().all(|c| has(c) || " .,'-!?&".contains(c))
     }
 
@@ -278,6 +282,7 @@ mod tests {
         let tex = crate::gfx::Tex { id: crate::gfx::TexId(1), w: 10.0, h: 10.0 };
         let a = Alphabet { sprite: Some(Sprite2D::new(atlas, tex)), glyphs, time: 0.0 };
         assert!(a.covers("Vs. V-S!"));
+        assert!(!a.covers("Vés") && !a.covers("V/S"));
         for no in ["VS 2", "VSX", "V (S)", "VÇ"] {
             assert!(!a.covers(no), "{no}");
         }

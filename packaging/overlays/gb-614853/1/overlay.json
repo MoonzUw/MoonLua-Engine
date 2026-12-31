@@ -2,17 +2,22 @@
   "gb_id": 614853,
   "folder": "codename-lullaby-v1-0",
   "name": "codename-lullaby-v1-0",
-  "saved_at": 1798524098,
+  "saved_at": 1798593643,
   "files": [
     {
       "path": "data/gimmicks.json",
-      "size": 3232,
-      "sum": "832f04612490245d"
+      "size": 3440,
+      "sum": "9d07cb9424486e7d"
     },
     {
       "path": "data/hud.json",
       "size": 161,
       "sum": "f2e90bd1a94fa421"
+    },
+    {
+      "path": "data/notefx.json",
+      "size": 900,
+      "sum": "b1be9ea4c627b94d"
     },
     {
       "path": "data/notekinds.json",
@@ -21,8 +26,8 @@
     },
     {
       "path": "data/screens.json",
-      "size": 1846,
-      "sum": "160bc24d628fbae3"
+      "size": 3769,
+      "sum": "d898844c65d15dbe"
     }
   ]
 }

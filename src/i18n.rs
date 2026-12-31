@@ -14,6 +14,34 @@ const TABLE: &[(&str, &str)] = &[
     // Menu principal e a lista simples de músicas.
     ("Setas/WASD: navegar | Enter: escolher | Esc: voltar", "Arrows/WASD: move | Enter: select | Esc: back"),
     ("Aperte ENTER para começar", "Press ENTER to Begin"),
+    ("medalhas no", "medals on"),
+    ("feito em rust", "made in rust"),
+    ("sem garbage collector", "no garbage collector"),
+    ("agora nativo", "now native"),
+    ("agora com lua", "now with lua"),
+    // Story Mode.
+    ("Nenhuma semana em data/levels/", "No weeks in data/levels/"),
+    ("Nenhuma musica desta semana em assets/songs/", "None of this week's songs are in assets/songs/"),
+    ("Cima/Baixo: semana | Esq/Dir: dificuldade | Enter: jogar | Esc: voltar", "Up/Down: week | Left/Right: difficulty | Enter: play | Esc: back"),
+    // Conta e medalhas do Newgrounds.
+    ("Newgrounds desligado: entre por LOGIN IN NG, no Options.", "Newgrounds is off: sign in with LOGIN IN NG, in Options."),
+    ("Voce ainda nao entrou no Newgrounds (Options).", "You have not signed in to Newgrounds yet (Options)."),
+    ("Conectando ao Newgrounds...", "Connecting to Newgrounds..."),
+    ("Aguardando login no navegador...", "Waiting for the browser sign-in..."),
+    ("Voce saiu do Newgrounds.", "You signed out of Newgrounds."),
+    ("O navegador nao abriu: use o link mostrado no terminal.", "The browser did not open: use the link shown in the terminal."),
+    ("Login falhou: resposta inesperada do site.", "Sign-in failed: unexpected answer from the site."),
+    ("Login cancelado no site.", "Sign-in cancelled on the site."),
+    ("O login nao foi feito a tempo.", "The sign-in took too long."),
+    ("A sessao terminou: entre de novo.", "The session ended: sign in again."),
+    ("Sem conexao com o Newgrounds: tentando de novo.", "No connection to Newgrounds: trying again."),
+    ("Este ID nao existe no projeto do Newgrounds.", "This ID does not exist in the Newgrounds project."),
+    ("Sem detalhes do site ainda.", "No details from the site yet."),
+    ("o servidor do jogo nao assinou o pedido", "the game server did not sign the request"),
+    ("o servidor do jogo ainda nao assina medalhas", "the game server does not sign medals yet"),
+    ("resposta inesperada", "unexpected answer"),
+    ("fila cheia", "queue full"),
+    ("erro sem mensagem", "error without a message"),
     ("SEM MUSICAS", "NO SONGS"),
     ("sem easy: usa outro .json", "no easy: uses another .json"),
     ("sem normal: usa outro .json", "no normal: uses another .json"),
@@ -23,8 +51,6 @@ const TABLE: &[(&str, &str)] = &[
     ("sem audio: relogio de fallback", "no audio: fallback clock"),
     ("Cima/Baixo: musica | Esq/Dir: dificuldade | Enter: jogar | F5: recarregar | Esc: voltar", "Up/Down: song | Left/Right: difficulty | Enter: play | F5: reload | Esc: back"),
     // Partida.
-    ("Pausado", "Paused"),
-    ("Enter para continuar | Esc para voltar", "Enter to resume | Esc to quit"),
     ("R para tentar de novo | Esc para voltar", "R to retry | Esc to quit"),
     ("Enter: continuar | R: pular", "Enter: continue | R: skip"),
     ("ATAQUE", "ATTACK"),
@@ -50,10 +76,13 @@ const TABLE: &[(&str, &str)] = &[
     ("Menus do mod (M)", "Mod menus (M)"),
     ("Ative o mod para abrir os menus dele.", "Turn the mod on to open its menus."),
     ("Os menus deste mod nao abriram (o motivo esta no terminal). As musicas estao no Freeplay.", "This mod's menus did not open (the reason is in the terminal). The songs are in Freeplay."),
+    ("Nao foi possivel abrir o navegador.", "Could not open the browser."),
     ("Nao foi possivel gravar o progresso (o motivo esta no terminal).", "Could not save the progress (the reason is in the terminal)."),
     ("As musicas desta semana nao estao na pasta do mod.", "This week's songs are not in the mod folder."),
     ("Musica trancada: termine a semana dela ou compre na loja.", "Locked: finish its week or buy it in the shop."),
     ("Esta musica nao esta na pasta do mod.", "This song is not in the mod folder."),
+    ("Nao ha nada aqui agora.", "There is nothing here right now."),
+    ("So se vende o que foi comprado aqui.", "Only items bought here can be sold."),
     ("Termine a musica deste personagem para ver a ficha.", "Finish this character's song to see the entry."),
     ("Nenhum mod encontrado", "No mods found"),
     ("Aperte Tab para baixar, ou coloque cada mod numa pasta em mods/", "Press Tab to download, or put each mod in a folder inside mods/"),
@@ -321,6 +350,15 @@ const PATTERNS: &[(&str, &str)] = &[
     ("Sala {} criada.", "Room {} created."),
     ("Sua copia de {} e diferente da usada na sala.", "Your copy of {} is different from the one used in the room."),
     ("Voce entrou na sala de {}.", "You joined the room of {}."),
+    // Newgrounds.
+    ("Conectando como @{}...", "Connecting as @{}..."),
+    ("Conectado como @{}", "Connected as @{}"),
+    ("Login falhou: {t}", "Sign-in failed: {t}"),
+    ("A medalha {} nao foi aceita: {t}", "Medal {} was not accepted: {t}"),
+    ("Nao foi possivel ler as medalhas: {t}", "Could not read the medals: {t}"),
+    ("{t}; desisti depois de {} tentativas", "{t}; gave up after {} tries"),
+    ("{t} (codigo {})", "{t} (code {})"),
+    ("Medalha {}", "Medal {}"),
     // Downloads.
     ("Falha de rede: {t}.", "Network error: {t}."),
     ("a conexao falhou ({})", "the connection failed ({})"),
@@ -435,9 +473,9 @@ mod tests {
             assert!(!pt.trim().is_empty() && !en.trim().is_empty() && pt != en && seen.insert(pt), "{pt}");
         }
         Language::English.apply();
-        assert_eq!((t("Pausado"), t("Bopeebo"), t("")), ("Paused", "Bopeebo", ""));
+        assert_eq!((t("ATAQUE"), t("Bopeebo"), t("")), ("ATTACK", "Bopeebo", ""));
         Language::Portuguese.apply();
-        assert_eq!(t("Pausado"), "Pausado");
+        assert_eq!(t("ATAQUE"), "ATAQUE");
     }
 
     fn sources(files: &[&str]) -> String {
@@ -453,7 +491,7 @@ mod tests {
     /// Uma chave que o código não escreve mais é uma tradução que nunca aparece.
     #[test]
     fn the_keys_are_the_texts_in_the_code() {
-        let mut files: Vec<String> = ["menu", "play", "dialogue", "mechanics", "mods_menu", "mods_browser", "mod_hub"].iter().map(|f| format!("src/{f}.rs")).collect();
+        let mut files: Vec<String> = ["menu", "play", "dialogue", "mechanics", "mods_menu", "mods_browser", "mod_hub", "story", "medals_menu", "newgrounds/mod", "newgrounds/worker", "newgrounds/medals"].iter().map(|f| format!("src/{f}.rs")).collect();
         files.extend(DOWNLOADS.iter().map(|f| format!("src/mod_download/{f}.rs")));
         files.extend(ONLINE.iter().map(|f| f.to_string()));
         let src = sources(&files.iter().map(String::as_str).collect::<Vec<_>>());

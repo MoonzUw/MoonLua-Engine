@@ -181,6 +181,17 @@ pub struct SongRules {
     /// Com quem se joga: cada papel é uma dificuldade a mais no Freeplay (`<papel>-<dificuldade>`). `"default"` é o da música como
     /// ela é.
     pub roles: BTreeMap<String, Role>,
+    /// O script do mod faz a música recomeçar sozinha (`Conductor.songPosition = 0`).
+    #[serde(rename = "loop")]
+    pub looping: Option<Looping>,
+}
+
+/// Música que recomeça sozinha. Sem isto, vale o que o script pedir, sempre.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Looping {
+    /// Quantas vezes ela pode recomeçar; depois disso, acaba como as outras. Ausente = sempre.
+    pub times: Option<u32>,
 }
 
 /// Um personagem que se pode escolher antes da música.
@@ -218,6 +229,10 @@ pub struct GimmickFile {
     pub still: BTreeSet<String>,
     /// Com que nomes os scripts do mod chamam as peças do HUD, quando ele troca as da Codename pelas dele.
     pub hud: HudNames,
+    /// Funções de biblioteca nativa (`.ndll`) que não fazem falta, e o que acontece no lugar delas. As outras dão um aviso.
+    pub native: BTreeMap<String, String>,
+    /// Acertos de um shader do mod, pelo nome dele.
+    pub shaders: BTreeMap<String, crate::screen_fx::ShaderRule>,
 }
 
 /// Peças do HUD que o mod criou no lugar das da Codename: mexer nelas mexe na peça da engine que faz o papel.

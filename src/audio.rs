@@ -149,13 +149,9 @@ pub fn voice_groups(player: Option<&str>, opponent: Option<&str>, variation: Opt
     groups
 }
 
-/// `dir/file` exato ou ignorando maiúsculas.
+/// `dir/file` exato ou ignorando maiúsculas, em Ogg ou noutro formato de som.
 pub(crate) fn audio_file(dir: &Path, file: &str) -> Option<std::path::PathBuf> {
-    let p = dir.join(file);
-    if p.is_file() {
-        return Some(p);
-    }
-    crate::assets::find_case_insensitive(dir, file).filter(|p| p.is_file())
+    crate::assets::find_song_sound(dir, file)
 }
 
 /// Arquivos de voz a procurar: `(arquivo, é do jogador?)`, em grupos; o
@@ -456,15 +452,20 @@ impl SongAudio {
         groups.iter().map(files).find(|f| !f.is_empty()).unwrap_or_default()
     }
 
-    /// Começa a decodificar o que [`load_stems`](Self::load_stems) vai pedir com os mesmos dados.
-    pub fn preload_stems(dir: &Path, needs_voices: bool, stems: &Stems) {
+    /// Os arquivos que [`load_stems`](Self::load_stems) vai abrir com os mesmos dados: `(Inst, vozes)`.
+    pub fn stem_files(dir: &Path, needs_voices: bool, stems: &Stems) -> (Option<PathBuf>, Vec<PathBuf>) {
         let clean = |s: Option<&str>| s.map(str::trim).filter(|v| !v.is_empty() && !v.contains('/')).map(str::to_owned);
         let (inst, voices) = (clean(stems.inst), clean(stems.voices));
         let stems = Stems { inst: inst.as_deref(), voices: voices.as_deref(), ..*stems };
         let own = stems.inst.and_then(|v| audio_file(dir, &format!("Inst-{v}.ogg")));
         let found_own = own.is_some();
-        let mut wanted: Vec<PathBuf> = own.or_else(|| audio_file(dir, "Inst.ogg")).into_iter().collect();
-        wanted.extend(Self::voice_files(dir, needs_voices, &stems, found_own));
+        (own.or_else(|| audio_file(dir, "Inst.ogg")), Self::voice_files(dir, needs_voices, &stems, found_own))
+    }
+
+    /// Começa a decodificar o que [`load_stems`](Self::load_stems) vai pedir com os mesmos dados.
+    pub fn preload_stems(dir: &Path, needs_voices: bool, stems: &Stems) {
+        let (inst, voices) = Self::stem_files(dir, needs_voices, stems);
+        let wanted: Vec<PathBuf> = inst.into_iter().chain(voices).collect();
         crate::preload::want_sounds(&wanted);
     }
 
@@ -540,10 +541,42 @@ impl SongAudio {
     /// Começa com uma contagem de `lead_in_ms` (tempo negativo), como o
     /// countdown "3, 2, 1, Go!" do FNF.
     pub fn start(&mut self, lead_in_ms: f64) {
+        self.paused_at_ms = None;
         self.smoothed_ms = -lead_in_ms;
         self.phase = Phase::CountIn { started: Instant::now(), lead_in_ms };
         if lead_in_ms <= 0.0 {
             self.begin_playback();
+        }
+    }
+
+    /// Volta a tocar a partir de `to_ms`, sem decodificar nada de novo nem contagem. Uma pausa acaba.
+    pub fn rewind(&mut self, to_ms: f64) {
+        let to_ms = if to_ms.is_finite() { to_ms.clamp(0.0, self.length_ms) } else { 0.0 };
+        if let Some(t) = self.tracks.as_mut() {
+            let now = Tween { duration: Duration::from_millis(5), ..Default::default() };
+            if let Some(mut h) = t.inst.take() {
+                h.stop(now);
+            }
+            t.voices.drain(..).for_each(|(mut h, _)| h.stop(now));
+        }
+        (self.paused_at_ms, self.voices_muted, self.fallback_start) = (None, false, None);
+        self.smoothed_ms = 0.0;
+        self.begin_playback();
+        if to_ms <= 0.0 {
+            return;
+        }
+        self.smoothed_ms = to_ms;
+        self.clock = SmoothClock::new(to_ms, Instant::now());
+        match self.tracks.as_mut() {
+            Some(t) => {
+                t.inst.iter_mut().for_each(|h| h.seek_to(to_ms / 1000.0));
+                for ((h, _), len) in t.voices.iter_mut().zip(&t.voice_lens) {
+                    if let Some(p) = stem_seek_target(to_ms / 1000.0, *len) {
+                        h.seek_to(p);
+                    }
+                }
+            }
+            None => self.fallback_start = Instant::now().checked_sub(Duration::from_secs_f64(to_ms / 1000.0)),
         }
     }
 
@@ -605,6 +638,7 @@ impl SongAudio {
         let now = Instant::now();
         match self.phase {
             Phase::Idle | Phase::Finished => {}
+            Phase::CountIn { .. } if self.paused_at_ms.is_some() => {}
             Phase::CountIn { started, lead_in_ms } => {
                 let t = now.duration_since(started).as_secs_f64() * 1000.0 - lead_in_ms;
                 self.smoothed_ms = t.min(0.0);
@@ -745,6 +779,14 @@ impl SongAudio {
     }
 
     pub fn toggle_pause(&mut self) {
+        if let Phase::CountIn { started, lead_in_ms } = &mut self.phase {
+            // A contagem é só o relógio: ao voltar, ela segue de onde estava.
+            match self.paused_at_ms.take() {
+                None => self.paused_at_ms = Some(self.smoothed_ms),
+                Some(at) => *started = Instant::now().checked_sub(Duration::from_secs_f64((at + *lead_in_ms).max(0.0) / 1000.0)).unwrap_or(*started),
+            }
+            return;
+        }
         if !matches!(self.phase, Phase::Playing) {
             return;
         }
@@ -901,6 +943,8 @@ pub struct MenuAudio {
     music_data: Option<StaticSoundData>,
     music: Option<StaticSoundHandle>,
     music_paused: bool,
+    /// A música de uma tela, no lugar da dos menus enquanto ela está aberta.
+    theme: Option<StaticSoundHandle>,
     warnings: Vec<String>,
     volume: f32,
     /// Músicas saindo (tela de resultados): handle + segundos desde o início do fade.
@@ -924,6 +968,7 @@ impl MenuAudio {
             music_data: None,
             music: None,
             music_paused: false,
+            theme: None,
             warnings: Vec::new(),
             volume: 1.0,
             leaving: Vec::new(),
@@ -1044,6 +1089,20 @@ impl MenuAudio {
         }
     }
 
+    /// Para a música dos menus e toca `data` no lugar dela, do começo.
+    pub fn start_theme(&mut self, data: StaticSoundData) {
+        self.stop_theme(0.0);
+        self.pause_music();
+        self.theme = self.play_data(data);
+    }
+
+    /// A de [`start_theme`](Self::start_theme) some em `secs`. A dos menus só volta com [`resume_music`](Self::resume_music).
+    pub fn stop_theme(&mut self, secs: f32) {
+        if let Some(mut h) = self.theme.take() {
+            h.stop(Tween { duration: Duration::from_secs_f32(secs.max(0.0)), ..Default::default() });
+        }
+    }
+
     /// Toca o som de um vídeo, no volume dos menus.
     pub fn play_clip(&mut self, data: StaticSoundData) -> Option<StaticSoundHandle> {
         if !self.ensure_manager() {
@@ -1067,10 +1126,10 @@ impl MenuAudio {
     }
 
     /// Abaixa pitch e volume da música do menu (Character Select ao confirmar:
-    /// `FlxTween` do pitch/volume). `pitch` e `volume` são os valores finais.
+    /// `FlxTween` do pitch/volume). `pitch` e `volume` são os valores finais. Com a música de uma tela tocando, é a dela.
     pub fn duck_music(&mut self, pitch: f32, volume: f32, pitch_secs: f32, volume_secs: f32) {
         let tw = |secs: f32| Tween { duration: Duration::from_secs_f32(secs.max(0.0)), ..Default::default() };
-        if let Some(h) = self.music.as_mut() {
+        if let Some(h) = self.theme.as_mut().or(self.music.as_mut()) {
             h.set_playback_rate(pitch.max(0.05) as f64, tw(pitch_secs));
             h.set_volume(linear_to_db(volume), tw(volume_secs));
         }

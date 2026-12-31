@@ -4,7 +4,7 @@
 //! 1. Acha a raiz do jogo, mesmo aninhada: a pasta com `assets/` (e talvez `mods/`).
 //! 2. Diz de que engine veio ([`Origin`]).
 //! 3. Junta as camadas do jogo numa só, da de menor para a de maior prioridade: bibliotecas de semana, `preload/`, `assets/`,
-//!    `shared/`, `mods/` e os pacotes ativos de `mods/`.
+//!    `shared/`, `mods/` e os pacotes ativos de `mods/`; no NightmareVision, `content/` e os pacotes dela.
 //! 4. Só passa o que está na [`WHITELIST`]. Executável, biblioteca e runtime nunca saem do pacote, nem com a extensão trocada.
 //! 5. Arruma nomes, charts e personagens ([`crate::compat`]) e grava o `meta.json`.
 //!
@@ -18,8 +18,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Extensões que entram num mod importado.
-pub const WHITELIST: [&str; 16] =
-    ["json", "png", "xml", "txt", "ogg", "wav", "mp4", "webm", "lua", "hx", "hxc", "frag", "vert", "ttf", "otf", "hscript"];
+pub const WHITELIST: [&str; 18] =
+    ["json", "png", "xml", "txt", "ogg", "wav", "mp3", "mp4", "webm", "lua", "hx", "hxc", "hxs", "frag", "vert", "ttf", "otf", "hscript"];
 /// Extensões que nenhum mod, importado ou não, leva para o disco.
 const BINARIES: [&str; 22] = [
     "exe", "dll", "ndll", "so", "dylib", "pdb", "bat", "cmd", "com", "msi", "scr", "ps1", "vbs", "jar", "apk", "ipa", "dmg", "appimage", "hdll", "lib",
@@ -85,13 +85,21 @@ fn is_content(name: &str) -> bool {
     CONTENT.contains(&name) || ["preload", "shared"].contains(&name)
 }
 
-/// `dir` é a pasta de um jogo? Precisa de `assets/` com conteúdo, ou de um executável ao lado de `mods/`. `program`: a extração já
+/// Pastas de pacotes de um jogo: a da Psych e a do NightmareVision.
+const PACK_DIRS: [&str; 2] = [crate::mods::MODS_DIR, crate::mods::CONTENT_DIR];
+
+/// `p` é um pacote dentro de uma de [`PACK_DIRS`]?
+pub(crate) fn is_pack(p: &Path) -> bool {
+    p.is_dir() && !is_content(&lower(p)) && entries(p).iter().any(|c| c.is_dir() && is_content(&lower(c)))
+}
+
+/// `dir` é a pasta de um jogo? Precisa de `assets/` com conteúdo, ou de um executável ao lado de uma de [`PACK_DIRS`]. `program`: a extração já
 /// deixou um executável de fora.
 fn is_game(dir: &Path, program: bool) -> bool {
     let list = entries(dir);
     let assets = list.iter().any(|p| lower(p) == "assets" && entries(p).iter().any(|c| c.is_dir() && is_content(&lower(c))));
     let program = || program || list.iter().any(|p| p.is_file() && (ext_of(p) == "exe" || looks_executable(p)));
-    assets || (list.iter().any(|p| lower(p) == "mods" && p.is_dir()) && program())
+    assets || (list.iter().any(|p| PACK_DIRS.contains(&&*lower(p)) && p.is_dir()) && program())
 }
 
 /// A pasta do jogo dentro de `dir`, a mais rasa. Pasta de mod comum (sem `assets/` nem executável) = `None`.
@@ -117,10 +125,10 @@ fn sub(dir: &Path, name: &str) -> Option<PathBuf> {
     entries(dir).into_iter().find(|p| p.is_dir() && lower(p) == name)
 }
 
-/// Pacotes de `mods/` em uso, do de menor para o de maior prioridade. `modsList.txt` diz a ordem (o primeiro vence) e quem está
+/// Pacotes de `mods/` (ou `content/`) em uso, do de menor para o de maior prioridade. `modsList.txt` diz a ordem (o primeiro vence) e quem está
 /// desligado.
 fn packs(game: &Path, mods: &Path) -> Vec<PathBuf> {
-    let mut found: Vec<PathBuf> = entries(mods).into_iter().filter(|p| p.is_dir() && !is_content(&lower(p)) && entries(p).iter().any(|c| c.is_dir() && is_content(&lower(c)))).collect();
+    let mut found: Vec<PathBuf> = entries(mods).into_iter().filter(|p| is_pack(p)).collect();
     let list = [game.join(crate::mods::MODS_LIST), mods.join(crate::mods::MODS_LIST)].iter().find_map(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
     let order: Vec<(String, bool)> = list.lines().filter_map(|l| l.trim().rsplit_once('|')).map(|(n, on)| (n.to_lowercase(), on.trim() != "0")).collect();
     let place = |p: &PathBuf| order.iter().position(|(n, _)| *n == lower(p));
@@ -157,7 +165,7 @@ fn layers(game: &Path) -> Vec<Layer> {
             push(p, true);
         }
     }
-    if let Some(mods) = sub(game, "mods") {
+    for mods in PACK_DIRS.iter().filter_map(|d| sub(game, d)) {
         push(mods.clone(), true);
         for p in packs(game, &mods) {
             push(p, false);
@@ -170,7 +178,7 @@ fn layers(game: &Path) -> Vec<Layer> {
 /// baixo)`, da de maior para a de menor prioridade.
 pub fn extra_layers(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut above = Vec::new();
-    if let Some(mods) = sub(root, "mods") {
+    for mods in PACK_DIRS.iter().rev().filter_map(|d| sub(root, d)) {
         above.extend(packs(root, &mods).into_iter().rev());
         above.push(mods);
     }
@@ -302,6 +310,9 @@ pub(super) fn finish(target: &Path, source: &Source, r: &mut ImportReport) -> Re
     }
     if !r.characters.is_empty() {
         eprintln!("[import] WARN: personagens deduzidos da folha (confira os offsets): {}", r.characters.join(", "));
+    }
+    if r.songs.songs == 0 {
+        eprintln!("[import] WARN: {}: nenhuma música veio no pacote (procurado em songs/ de assets/, mods/ e content/)", source.name);
     }
     eprintln!(
         "[import] {}: {} arquivos, {} músicas, {} charts ({} consertados), {} descartados, {} iguais aos do jogo; origem {}",

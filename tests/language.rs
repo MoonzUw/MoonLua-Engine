@@ -3,6 +3,7 @@
 
 use moonlua_engine::audio::MenuAudio;
 use moonlua_engine::gfx::{FontId, RenderCmd, RenderList, TextMetrics};
+use moonlua_engine::medals_menu::{MedalArt, MedalsScreen};
 use moonlua_engine::menu::{MenuContext, MenuInput};
 use moonlua_engine::mod_download::DlError;
 use moonlua_engine::mods::ModManager;
@@ -68,6 +69,23 @@ fn the_language_reaches_every_screen() {
     for t in &en {
         let left = ["Enter: digitar", "Sala", "Musica", "Semana", "Modo", "partida", "Convidado", "servidor", "Ninguem", "Voce", "Nenhuma", "Cima"].iter().find(|w| t.contains(*w));
         assert!(left.is_none(), "em português: {t}");
+    }
+    // Medalhas e Story Mode, a linha da conta em Opções, e as mecânicas.
+    let medals = MedalsScreen::open();
+    let art = MedalArt::default();
+    let en = texts(|out| medals.render(&ctx, &art, out, &Mono));
+    ["No medals to show", "Arrows: choose | Tab: refresh | Esc: back"].iter().for_each(|w| has(&en, w));
+    for t in &en {
+        assert!(!["Setas", "Newgrounds desligado", " de ", "medalha"].iter().any(|w| t.contains(w)), "em português: {t}");
+    }
+    assert_eq!(moonlua_engine::modifiers::Mechanics::Off.label(), "OFF");
+    assert_eq!(moonlua_engine::mod_engine::ModEngine::Unknown.label(), "Unknown");
+    for (pt, en) in [
+        ("Conectado como @moonz", "Connected as @moonz"),
+        ("Login falhou: Falha de rede: a conexao falhou (x).", "Sign-in failed: Network error: the connection failed (x)."),
+        ("A medalha 7 nao foi aceita: resposta inesperada; desisti depois de 5 tentativas", "Medal 7 was not accepted: unexpected answer; gave up after 5 tries"),
+    ] {
+        assert_eq!(moonlua_engine::i18n::phrase(pt), en);
     }
     Language::Portuguese.apply();
     let pt = online(&mut ctx);

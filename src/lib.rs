@@ -25,6 +25,7 @@
 //! - [`button_text`]: botões "MODS" e "ONLINE" do menu principal, montados com as letras dos botões oficiais.
 //! - [`menu`]: telas `Title`, `MainMenu` e `Freeplay`.
 //! - [`story`]: Story Mode (semanas de `data/levels`, recordes por semana).
+//!   [`story_mix`]: com quem se joga cada semana, quando o mod deixa escolher.
 //! - [`options`]: tela de opções; [`settings`]: preferências e recordes em JSON.
 //! - [`alphabet`]: texto com a fonte Sparrow do FNF (`images/alphabet`).
 //! - [`character`]: personagens (JSON da Psych ou embutidos), idle/sing/miss.
@@ -32,8 +33,12 @@
 //! - [`healthicon`]: ícones de vida (`images/icons/icon-<id>.png`).
 //! - [`stage_script`]: comportamentos nativos de stage (tabela `NATIVE`) + scripts do mod.
 //! - [`merge`]: pasta `_merge/` dos mods (JSON Patch do Polymod) por cima de um JSON da base ou de outro mod.
+//! - [`dialogue_lang`]: o idioma das falas dos mods e os pacotes de tradução (`translations/`).
+//! - [`week_order`]: o lugar que um mod pede para a semana dele no Story e no Freeplay.
+//! - [`cutscene`]: cenas que o `.hxc` da música monta no cenário antes e depois dela (falas, câmera, sons).
 //! - [`script_entry`]: entrypoint de scripts (`.lua` = hook, `.hx`/`.hxc` = no-op + log).
 //! - [`lua_runtime`]: scripts `.lua` da Psych em sandbox (mlua), com limites de memória/tempo.
+//! - [`skins`]: skins escolhidas pelo jogador (`data/skins.json` dos mods e a pasta `skins/`).
 //! - [`spectrum`]: espectro leve do `Inst` (FFT própria) ou da batida; [`visualizer`]: barras de áudio presas ao apoio de um
 //!   personagem ([`support`]).
 //! - [`scene`]: stage + BF + GF + oponente ligados aos eventos do gameplay.
@@ -55,7 +60,7 @@
 /// A versão que o jogo mostra e grava: a da release, e não a do `Cargo.toml`, que fica em `0.1.0`. Trocar a cada release.
 macro_rules! version {
     () => {
-        "0.1.6-alpha"
+        "0.1.7-alpha"
     };
 }
 pub(crate) use version;
@@ -67,6 +72,7 @@ pub mod assets;
 pub mod audio;
 pub mod cast_plan;
 pub mod character;
+pub mod branding;
 pub mod button_text;
 pub mod cans;
 pub mod chart;
@@ -74,7 +80,9 @@ pub mod codename_xml;
 pub mod compat;
 pub mod drift;
 pub mod color_adjust;
+pub mod cutscene;
 pub mod dialogue;
+pub mod dialogue_lang;
 pub mod fight;
 pub mod frame_log;
 pub mod encounter;
@@ -108,6 +116,7 @@ pub mod mods;
 pub mod mods_browser;
 pub mod mods_menu;
 pub mod note_anims;
+pub mod note_fx;
 pub mod note_kinds;
 pub mod newgrounds;
 pub mod noteskin;
@@ -115,6 +124,7 @@ pub mod online;
 pub mod overlay_store;
 pub mod online_menu;
 pub mod options;
+pub mod pause;
 pub mod play;
 pub mod preload;
 pub mod prop_rain;
@@ -130,14 +140,18 @@ pub mod save;
 pub mod session;
 pub mod settings;
 pub mod storage;
+pub mod skins;
+pub mod skins_menu;
 pub mod song;
 pub mod song_cast;
 pub mod song_fx;
 pub mod sparrow;
 pub mod stage;
+pub mod stickers;
 pub mod stage_script;
 pub mod startup;
 pub mod story;
+pub mod story_mix;
 pub mod spectrum;
 pub mod stage_look;
 pub mod stage_motion;
@@ -146,7 +160,36 @@ pub mod support;
 pub mod temp_clean;
 pub mod video;
 pub mod visualizer;
+pub mod week_order;
 pub mod window_mode;
 /// Backend winit + wgpu no binário principal (só com `--features wgpu-backend`).
 #[cfg(feature = "wgpu-backend")]
 pub mod wgpu_host;
+
+/// Pastas de mentira dos testes.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::path::PathBuf;
+
+    pub struct Tmp(pub PathBuf);
+
+    impl Tmp {
+        pub fn new(tag: &str, files: &[(&str, &str)]) -> Self {
+            let p = std::env::temp_dir().join(format!("moonlua-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).expect("pasta");
+            for (rel, body) in files {
+                let f = p.join(rel);
+                std::fs::create_dir_all(f.parent().expect("pai")).expect("pasta");
+                std::fs::write(f, body).expect("arquivo");
+            }
+            Self(p)
+        }
+    }
+
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}

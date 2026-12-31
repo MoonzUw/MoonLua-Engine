@@ -226,6 +226,18 @@ pub(crate) fn song_script_for(song: &str, variation: Option<&str>) -> Option<Str
         .or_else(|| song_script(song).filter(|t| registered_as(t, song).is_none_or(|r| r.is_none())))
 }
 
+/// O arquivo que [`song_script_for`] lê.
+pub(crate) fn song_script_path(song: &str, variation: Option<&str>) -> Option<PathBuf> {
+    let text = song_script_for(song, variation)?;
+    let named = assets::find_asset(&format!("scripts/songs/{song}.hxc"));
+    named.into_iter().chain(scripts_in("scripts/songs")).find(|p| read_script(p).is_some_and(|t| t == text))
+}
+
+/// O arquivo do script de um cenário.
+pub(crate) fn stage_script_file(stage: &str) -> Option<PathBuf> {
+    stage_script_path(stage).map(|p| p.0)
+}
+
 /// `super('<song>'[, {variation: '<x>'}])`: `Some(variação)` se o script é desta música.
 fn registered_as<'a>(script: &'a str, song: &str) -> Option<Option<&'a str>> {
     script.match_indices("super(").find_map(|(i, call)| {
@@ -331,7 +343,9 @@ pub fn codename_scene(chart: &crate::chart::Chart, stage: &str, mechanics: bool,
     let crowd = api.is_none_or(|v| v < 4);
     for (library, function) in global.iter().flat_map(|g| native_calls(g)) {
         let of = root.as_ref().and_then(|r| r.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        crate::song::warn_once(format!("[mods] WARN mod=\"{of}\" biblioteca nativa=\"{library}\" função=\"{function}\" onde=\"data/global.hx\" motivo=\"código de máquina de terceiros não é executado\" ação=\"a música segue sem ela\""));
+        // O que o mod disse que não faz falta não é um problema a mostrar: fica só a nota.
+        let (mark, instead) = rules.native.get(&function).map_or((" WARN", "a música segue sem ela"), |i| ("", i));
+        crate::song::warn_once(format!("[mods]{mark} mod=\"{of}\" biblioteca nativa=\"{library}\" função=\"{function}\" onde=\"data/global.hx\" motivo=\"código de máquina de terceiros não é executado\" ação=\"{instead}\""));
     }
     let screens = root.as_ref().map(|r| own_states(r)).unwrap_or_default();
     let own = root.as_ref().is_some_and(|r| crate::mod_hub::exists(r));
@@ -355,9 +369,11 @@ pub fn codename_scene(chart: &crate::chart::Chart, stage: &str, mechanics: bool,
         replaced: rules.replaces.clone(),
         hud: rules.hud.clone(),
         still: rules.still.clone(),
+        shaders: rules.shaders.clone(),
         statics: info.statics.clone(),
         keys,
         own,
+        night: false,
     };
     // Avaliar é recursivo: pilha de sobra, e um script estragado não derruba o jogo.
     let follow = |frames: bool| {
@@ -381,6 +397,115 @@ pub fn codename_scene(chart: &crate::chart::Chart, stage: &str, mechanics: bool,
         o.pause = own_screen(&pack, "PauseSubState", false).map(|s| s.0);
     }
     out.map(|o| (o, Arc::new(pack)))
+}
+
+/// A folha de setas de um `noteskins/<nome>.hx` do NightmareVision: o que o `bfSkin()` dele devolve. As duas metades do campo usam a
+/// mesma, porque a engine tem um jogo de setas por música.
+pub fn noteskin_sheet(name: &str) -> Option<String> {
+    let path = safe_name(name).then(|| ["hx", "hxs"].iter().find_map(|x| assets::find_asset(&format!("noteskins/{name}.{x}")))).flatten()?;
+    let text = read_script(&path)?;
+    let script = crate::hx_read::Script::parse(&text);
+    let given = |f: &str| Some(quoted(script.body(f)?.split_once("return")?.1.trim_start())?.0.to_owned());
+    let own = given("bfSkin").or_else(|| given("dadSkin"))?;
+    if given("dadSkin").is_some_and(|d| d != own) {
+        crate::song::warn_once(format!("[noteskin] WARN script=\"{}\" motivo=\"cada lado pede uma folha\" ação=\"as do jogador valem nos dois\"", path.display()));
+    }
+    Some(own)
+}
+
+/// O script que monta o cenário `stage` à maneira do NightmareVision: `stages/<cenário>.hxs`, ou um `.hx` com `onLoad()`.
+pub fn nightmare_stage(stage: &str) -> Option<PathBuf> {
+    if !safe_name(stage) {
+        return None;
+    }
+    assets::find_asset(&format!("stages/{stage}.hxs")).or_else(|| {
+        let p = assets::find_asset(&format!("stages/{stage}.hx"))?;
+        read_script(&p)?.contains("function onLoad(").then_some(p)
+    })
+}
+
+/// A música do NightmareVision percorrida com os scripts do mod do cenário ([`crate::stage_setup::codename::nightmare`]).
+/// `None` = o cenário não é dele.
+///
+/// Na ordem dele: os de `scripts/`, os da música, o do cenário e os dos eventos.
+pub fn nightmare_scene(chart: &crate::chart::Chart, stage: &str, mechanics: bool, rules: &crate::gimmicks::GimmickFile) -> Option<(crate::stage_setup::codename::Output, Arc<Pack>)> {
+    use crate::chart::{CodenameInfo, Strumline};
+    use crate::stage_setup::{GIRLFRIEND, OPPONENT, PLAYER};
+    let main = nightmare_stage(stage)?;
+    let mut data = crate::stage::StageData::find_json(stage).unwrap_or_else(|| {
+        crate::song::warn_once(format!("[nmv] WARN música=\"{}\" cenário=\"{stage}\" falta=\"lugares do cenário\" pedido=\"stages/{stage}.json\" procurado=\"{}\" ação=\"valem os lugares de sempre\"", chart.name, assets::searched(&format!("stages/{stage}.json"))));
+        crate::stage::StageData { layers: Vec::new(), ..crate::stage::StageData::builtin_stage() }
+    });
+    data.night_slots();
+    let root = main.parent().and_then(Path::parent).map(Path::to_path_buf)?;
+    let script = |p: &Path| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("hxs") || e.eq_ignore_ascii_case("hx"));
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut folder = |dir: PathBuf| {
+        let mut found: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| script(p)).collect();
+        found.sort();
+        files.extend(found);
+    };
+    folder(root.join("scripts"));
+    if let Some(song) = chart.files.song.as_deref().filter(|s| safe_name(s)) {
+        folder(root.join("data").join(song));
+        folder(root.join("songs").join(song));
+    }
+    files.push(main);
+    let kinds: std::collections::BTreeSet<&str> = chart.events.iter().map(|e| e.value.get("psych").and_then(|v| v.as_str()).unwrap_or(&e.kind)).collect();
+    let named = |dir: &str, name: &str| safe_name(name).then(|| ["hxs", "hx"].iter().find_map(|x| assets::find_asset(&format!("{dir}/{name}.{x}")))).flatten();
+    files.extend(kinds.into_iter().filter_map(|k| named("custom_events", k).or_else(|| named("events", k))));
+    files.iter().for_each(|p| log_once(p, || format!("[nmv] {}: acompanhado na carga", p.display())));
+    let label = |p: &Path| p.strip_prefix(&root).unwrap_or(p).to_string_lossy().replace('\\', "/");
+    let scripts: Vec<(String, String)> = files.iter().filter_map(|p| Some((label(p), read_script(p)?))).collect();
+    let (bf, dad, gf, _) = crate::scene::scene_names(chart);
+    let line = |seat: usize, id: String, player: bool| Strumline { seat, spot: seat, characters: vec![id], across: if player { 0.75 } else { 0.25 }, player, notes: Vec::new() };
+    let mut lines = vec![line(OPPONENT, dad, false), line(PLAYER, bf, true)];
+    if chart.has_girlfriend() && !data.hide_girlfriend {
+        lines.push(line(GIRLFRIEND, gf, false));
+    }
+    let folder = chart.files.song.clone().unwrap_or_else(|| chart.name.clone());
+    // Sem mecânicas a música é percorrida como se todas as notas fossem acertadas, e ninguém a acompanha.
+    let (mut keys, mut own) = (Vec::new(), Vec::new());
+    if mechanics {
+        keys = scripts_by_keys(&chart.name, &scripts, rules, None).0;
+        for (path, text) in &scripts {
+            let keyed = keys.iter().any(|k| k.0 == *path);
+            own.extend(crate::script_keys::hooks_of_night(text, keyed).into_iter().map(|h| (path.clone(), h)));
+        }
+    }
+    let started = std::time::Instant::now();
+    let pack = Pack {
+        chart: crate::chart::Chart { codename: Some(CodenameInfo { folder, lines, ..Default::default() }), ..chart.clone() },
+        stage_name: stage.to_owned(),
+        stage: data,
+        scripts,
+        global: None,
+        library: |_| None,
+        shader: |name| safe_name(name).then(|| assets::find_asset(&format!("shaders/{name}.frag"))).flatten().and_then(|p| read_script(&p)),
+        character: crate::character::CharacterData::find_json,
+        mechanics,
+        crowd: false,
+        replaced: rules.replaces.clone(),
+        hud: rules.hud.clone(),
+        still: rules.still.clone(),
+        shaders: rules.shaders.clone(),
+        statics: Vec::new(),
+        keys,
+        own,
+        night: true,
+    };
+    let follow = |frames: bool| {
+        let run = || crate::stage_setup::codename::run(&pack.input(frames), &crate::stage_setup::disk_art());
+        std::thread::scope(|s| std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(s, run).ok()?.join().ok()?)
+    };
+    let out = follow(true).or_else(|| follow(false));
+    let Some(mut out) = out else {
+        crate::song::warn_once(format!("[nmv] WARN música=\"{}\" cenário=\"{stage}\" motivo=\"o script não pôde ser acompanhado\" ação=\"fica sem as camadas\"", chart.name));
+        return None;
+    };
+    eprintln!("[nmv] música=\"{}\" cenário=\"{stage}\": {} props, {} mudanças, em {:.0} ms", chart.name, out.setup.props.len(), out.setup.cues.len(), started.elapsed().as_secs_f64() * 1000.0);
+    out.live = mechanics && pack.follows_match();
+    Some((out, Arc::new(pack)))
 }
 
 /// A tela que algum script troca com `<classe>.script = "caminho"`, percorrida até ficar parada.
@@ -437,7 +562,7 @@ fn scripts_by_keys(title: &str, scripts: &[(String, String)], rules: &crate::gim
     (keys, own)
 }
 
-fn read_script(path: &Path) -> Option<String> {
+pub(crate) fn read_script(path: &Path) -> Option<String> {
     let small = std::fs::metadata(path).ok()?.len() <= MAX_SCRIPT_BYTES;
     small.then(|| std::fs::read_to_string(path).ok()).flatten()
 }

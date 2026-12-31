@@ -7,6 +7,8 @@ use std::collections::HashMap;
 
 /// A música inteira, contagem e fim incluídos.
 pub const ALWAYS: Span = (f64::NEG_INFINITY, f64::INFINITY);
+/// A hora de uma troca que depende de quem joga.
+pub const ANY_TIME: f64 = f64::INFINITY;
 /// Opacidade que ainda pinta alguma coisa (1 de 255 arredonda para zero abaixo disto).
 const SEEN: f32 = 0.5 / 255.0;
 
@@ -48,9 +50,9 @@ pub fn slot(who: usize, cues: &[Cue]) -> Vec<Span> {
 }
 
 /// De quem é o lugar em cada trecho: `first` começa, e cada `(quando, id)` o troca. Os ids saem em minúsculas. `seen`: quando o
-/// lugar se vê.
+/// lugar se vê. Uma troca em [`ANY_TIME`] pode vir a qualquer hora: ele fica à mão a música inteira.
 pub fn cast(first: &str, swaps: &[(f64, String)], seen: &[Span]) -> HashMap<String, Vec<Span>> {
-    let mut swaps: Vec<_> = swaps.iter().collect();
+    let (whenever, mut swaps): (Vec<_>, Vec<_>) = swaps.iter().partition(|s| s.0 == ANY_TIME);
     swaps.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut out: HashMap<String, Vec<Span>> = HashMap::new();
     let (mut now, mut since) = (first.trim().to_lowercase(), f64::NEG_INFINITY);
@@ -62,7 +64,9 @@ pub fn cast(first: &str, swaps: &[(f64, String)], seen: &[Span]) -> HashMap<Stri
         }
     }
     out.entry(now).or_default().push((since, f64::INFINITY));
-    out.into_iter().map(|(id, s)| (id, intersect(&s, seen))).collect()
+    let mut out: HashMap<String, Vec<Span>> = out.into_iter().map(|(id, s)| (id, intersect(&s, seen))).collect();
+    out.extend(whenever.into_iter().map(|w| (w.1.trim().to_lowercase(), vec![ALWAYS])));
+    out
 }
 
 #[cfg(test)]
@@ -106,5 +110,7 @@ mod tests {
         assert_eq!(c["mario"], [(START, 100.0), (200.0, 300.0), (400.0, 500.0)]);
         assert_eq!((c["omega"].as_slice(), c["gx"].as_slice()), (&[(100.0, 200.0)][..], &[(500.0, END)][..]));
         assert_eq!(cast("a", &[], &[ALWAYS])["a"], [ALWAYS]);
+        let c = cast("a", &[(9.0, "b".into()), (ANY_TIME, "Ferido".into())], &[(0.0, 20.0)]);
+        assert_eq!((c["a"].as_slice(), c["b"].as_slice(), c["ferido"].as_slice()), (&[(0.0, 9.0)][..], &[(9.0, 20.0)][..], &[ALWAYS][..]));
     }
 }

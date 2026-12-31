@@ -44,7 +44,7 @@ pub const LIBRARIES: [&str; 3] = ["", "preload", "shared"];
 
 /// Raízes em ordem de prioridade: mods, dependências, fallback (`assets/...`).
 /// Cada lista já está **expandida** (raiz + bibliotecas existentes).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Roots {
     pub mods: Vec<PathBuf>,
     pub deps: Vec<PathBuf>,
@@ -108,7 +108,14 @@ impl Roots {
     /// Primeiro `<raiz>/<sub>/<rel>` que existe, para cada `sub` candidato. Em cada camada, o nome exato e depois o mesmo
     /// ignorando maiúsculas.
     pub fn find(&self, subs: &[&str], rel: &str) -> Option<PathBuf> {
-        let joined: Vec<String> = subs.iter().map(|s| if s.is_empty() { rel.to_owned() } else { format!("{s}/{rel}") }).collect();
+        self.find_any(subs, &[rel.to_owned()])
+    }
+
+    /// Como [`find`](Self::find), com vários nomes para o mesmo arquivo. A camada vale mais que o nome: o `Inst.wav` de um mod vence
+    /// o `Inst.ogg` do jogo.
+    fn find_any(&self, subs: &[&str], rels: &[String]) -> Option<PathBuf> {
+        let join = |rel: &String| subs.iter().map(|s| if s.is_empty() { rel.clone() } else { format!("{s}/{rel}") }).collect::<Vec<_>>();
+        let joined: Vec<String> = rels.iter().flat_map(join).collect();
         self.tiers().into_iter().find_map(|roots| {
             let exact = roots.iter().find_map(|root| joined.iter().map(|r| root.join(r)).find(|p| p.is_file()));
             exact.or_else(|| {
@@ -191,7 +198,7 @@ impl Roots {
     }
     /// `CS_locked` -> `<raiz>/sounds/CS_locked.ogg`; `songs/<id>/Inst` -> `<raiz>/songs/<id>/Inst.ogg`.
     pub fn sound(&self, logical: &str) -> Option<PathBuf> {
-        self.find(&["", "sounds", "music"], &format!("{logical}.ogg"))
+        self.find_any(&["", "sounds", "music"], &crate::assets::SOUND_TYPES.map(|e| format!("{logical}.{e}")))
     }
 }
 

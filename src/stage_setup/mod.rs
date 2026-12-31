@@ -16,7 +16,7 @@
 //! Medidas do Flixel reproduzidas em [`Sprite`]: `scale` cresce em volta de `origin`, `updateHitbox()` devolve o canto ao
 //! lugar, e um personagem com `updateHitbox` vazio fica com o tamanho do primeiro quadro da folha.
 
-mod parse;
+pub(crate) mod parse;
 
 use crate::chart::BpmChange;
 use crate::gfx::Blend;
@@ -24,6 +24,7 @@ use crate::rhythm::Conductor;
 use crate::scene::Ease;
 use crate::stage_script::Rng;
 use moves::{Habit, Key, Trigger};
+use names::Names;
 use parse::{Class, Expr, Func, Stmt};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -119,6 +120,8 @@ pub struct SetupProp {
     pub screen: bool,
     /// Com `screen`: por cima das notas e por baixo da barra de vida.
     pub over_notes: bool,
+    /// Por cima também do HUD (`camOther`).
+    pub over_hud: bool,
     /// Com `screen`: onde ele fica com as setas embaixo.
     pub mirror: Option<Mirror>,
     /// Toca a animação a cada tantos beats (0 = não dança).
@@ -139,6 +142,8 @@ pub struct SetupProp {
     pub anim_offsets: Vec<(String, [f32; 2])>,
     /// Uma barra que enche (`FlxBar`), no lugar do retângulo de `solid`.
     pub bar: Option<Bar>,
+    /// Aparece só até esta coluna da imagem (`clipRect`): um medidor. [`Change::PropBar`] o muda, nestes mesmos pixels.
+    pub cut: Option<f32>,
     /// Ajuste de cor do shader que o sprite tem desde a montagem.
     pub adjust: Option<crate::color_adjust::ColorAdjust>,
 }
@@ -234,6 +239,7 @@ impl SetupProp {
             playing: false,
             screen: false,
             over_notes: false,
+            over_hud: false,
             mirror: None,
             dance_every: 0.0,
             repeat: [false; 2],
@@ -246,6 +252,7 @@ impl SetupProp {
             atlas: false,
             anim_offsets: Vec::new(),
             bar: None,
+            cut: None,
             adjust: None,
         }
     }
@@ -279,6 +286,23 @@ pub struct SetupVideo {
     pub looped: bool,
 }
 
+impl Change {
+    /// O prop que muda, se for de um.
+    pub fn prop(&self) -> Option<usize> {
+        match self {
+            Self::PropPos(i, _) | Self::PropAlpha(i, _) | Self::PropPlay(i, ..) | Self::PropAngle(i, _) | Self::PropTint(i, _) | Self::PropScale(i, _) | Self::PropBar(i, _) | Self::PropFx(i, _) => Some(*i),
+            _ => None,
+        }
+    }
+
+    pub fn prop_mut(&mut self) -> Option<&mut usize> {
+        match self {
+            Self::PropPos(i, _) | Self::PropAlpha(i, _) | Self::PropPlay(i, ..) | Self::PropAngle(i, _) | Self::PropTint(i, _) | Self::PropScale(i, _) | Self::PropBar(i, _) | Self::PropFx(i, _) => Some(i),
+            _ => None,
+        }
+    }
+}
+
 /// O que muda numa [`Cue`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum Change {
@@ -310,7 +334,7 @@ pub enum Change {
     /// Força de um efeito sobre a tela pronta, 0..=1.
     Screen(crate::screen_fx::Cover, crate::screen_fx::ScreenFx, f32),
     /// Como um efeito de tela anda.
-    ScreenPace(crate::screen_fx::Cover, crate::screen_fx::ScreenFx, crate::screen_fx::FxPace),
+    ScreenPace(crate::screen_fx::Cover, crate::screen_fx::ScreenFx, Box<crate::screen_fx::FxPace>),
     /// O shader de um prop só, ou de um personagem.
     PropFx(usize, crate::screen_fx::SpriteFx),
     CharFx(usize, crate::screen_fx::SpriteFx),
@@ -350,6 +374,10 @@ pub enum Change {
     Health { by: f32, floor: f32 },
     /// Um som do mod, em `sounds/` sem extensão.
     Sound(String),
+    /// Outro personagem entra no lugar, como no evento de troca (`load()` do NightmareVision).
+    Wear(usize, String),
+    /// Quem está no lugar deixa de cantar: outro canta por ele.
+    Mute(usize, bool),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -509,6 +537,11 @@ pub trait Art {
         let _ = name;
         None
     }
+    /// Quanto um vídeo dura.
+    fn video_ms(&self, file: &std::path::Path) -> Option<f64> {
+        let _ = file;
+        None
+    }
 }
 
 /// Textos dos scripts que participam.
@@ -663,7 +696,7 @@ enum Kind {
 #[derive(Debug)]
 struct Obj {
     kind: Kind,
-    fields: HashMap<Rc<str>, Value>,
+    fields: Names<Value>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -778,7 +811,7 @@ struct World<'a> {
     loose: Option<Box<codename::Loose>>,
 }
 
-type Locals = HashMap<Rc<str>, Value>;
+type Locals = Names<Value>;
 
 impl<'a> World<'a> {
     fn object(&mut self, kind: Kind, fields: Vec<(&str, Value)>) -> usize {
@@ -933,7 +966,7 @@ impl<'a> World<'a> {
     }
 
     fn call_func(&mut self, this: usize, f: &Func, args: Vec<Value>) -> Value {
-        self.call_with(this, f, Locals::new(), args)
+        self.call_with(this, f, Locals::default(), args)
     }
 
     /// Chama uma função guardada (temporizador, `finishCallback`).
@@ -953,7 +986,7 @@ impl<'a> World<'a> {
         for (i, p) in f.params.iter().enumerate() {
             let v = match (args.next(), f.defaults.get(i)) {
                 (Some(v), _) => v,
-                (None, Some(Some(e))) => self.eval(this, e, &mut Locals::new()),
+                (None, Some(Some(e))) => self.eval(this, e, &mut Locals::default()),
                 _ => Null,
             };
             locals.insert(p.clone(), v);
@@ -1058,7 +1091,7 @@ impl<'a> World<'a> {
                     let known = l.get(n).or_else(|| self.objs[this].fields.get(n)).or_else(|| self.globals.get(&**n)).cloned();
                     known.unwrap_or_else(|| match self.class_of(this).and_then(|c| c.funcs.get(n)) {
                         // Função da classe passada adiante (`onEndReached.add(acabou)`).
-                        Some(f) => Value::Func(Rc::new(Closure { func: f.clone(), this, locals: Locals::new() })),
+                        Some(f) => Value::Func(Rc::new(Closure { func: f.clone(), this, locals: Locals::default() })),
                         // `frameWidth` de dentro da classe do próprio sprite.
                         None if self.sprite_of(this).is_some() => self.get(&Value::Obj(this), n),
                         None => Null,
@@ -1100,6 +1133,7 @@ impl<'a> World<'a> {
                 let args: Vec<Value> = args.iter().map(|a| self.eval(this, a, l)).collect();
                 self.create(class, &args)
             }
+            Expr::Pair(_, v) => self.eval(this, v, l),
             Expr::Array(items) => list(items.iter().map(|i| self.eval(this, i, l)).collect()),
             Expr::Object(items) => {
                 let fields = items.iter().map(|(k, v)| (k.clone(), self.eval(this, v, l))).collect();
@@ -1141,6 +1175,9 @@ impl<'a> World<'a> {
                     && self.now.is_some()
                     && matches!(self.eval(this, o, l), Value::Obj(id) if id == self.play)
                 {
+                    if self.is_night() {
+                        return self.loose_health(op, v);
+                    }
                     match (*op, v.num()) {
                         ("+=", Some(n)) => self.note(Effect::Health(n as f32)),
                         ("-=", Some(n)) => self.note(Effect::Health(-n as f32)),
@@ -1201,6 +1238,9 @@ impl<'a> World<'a> {
 
     fn get(&self, o: &Value, name: &str) -> Value {
         match o {
+            Value::Obj(id) if name == "active" && self.loose.is_some() && matches!(self.objs[*id].kind, Kind::Timer) => {
+                Value::Bool(self.timers.iter().any(|t| t.id == *id))
+            }
             Value::Str(s) if name == "length" => Num(s.chars().count() as f64),
             Value::List(v) if name == "length" => Num(v.borrow().len() as f64),
             // `FlxTween.num(..., (v) -> x = v.value)`: aqui o tween é o próprio número.
@@ -1650,6 +1690,12 @@ impl<'a> World<'a> {
                     }
                     _ => Null,
                 };
+            }
+            Value::List(v) if name == "filter" && self.loose.is_some() => {
+                let all = v.borrow().clone();
+                let keep = args.into_iter().next().unwrap_or(Null);
+                let kept = all.into_iter().filter(|x| self.ask(&keep, vec![x.clone()]).truth()).collect();
+                return Value::List(Rc::new(RefCell::new(kept)));
             }
             Value::List(v) => return list_method(v, name, args),
             Value::Obj(id) => *id,
@@ -2125,6 +2171,7 @@ impl<'a> World<'a> {
             playing: current.is_some(),
             screen: false,
             over_notes: false,
+            over_hud: false,
             mirror: None,
             dance_every: 0.0,
             repeat: s.repeat,
@@ -2145,6 +2192,7 @@ impl<'a> World<'a> {
             atlas: false,
             anim_offsets: Vec::new(),
             bar: None,
+            cut: None,
             adjust: None,
         })
     }
@@ -2473,7 +2521,7 @@ impl<'a> World<'a> {
         for id in 0..self.objs.len() {
             let Kind::Script(c) = &self.objs[id].kind else { continue };
             for (name, e) in &c.clone().vars {
-                let v = self.eval(id, e, &mut Locals::new());
+                let v = self.eval(id, e, &mut Locals::default());
                 self.objs[id].fields.insert(name.clone(), v);
             }
         }
@@ -2816,7 +2864,7 @@ impl Watch {
     /// Depois de cada evento: que teclas valem agora, e o aperto do jogador de mentira.
     fn after(&mut self, w: &mut World, entries: &mut Vec<Entry>, mut before: Shot) -> Shot {
         if w.plays {
-            let state = self.doors.iter().enumerate().fold(0, |s, (i, (m, cond))| s | u64::from(w.eval(*m, cond, &mut Locals::new()).truth()) << i);
+            let state = self.doors.iter().enumerate().fold(0, |s, (i, (m, cond))| s | u64::from(w.eval(*m, cond, &mut Locals::default()).truth()) << i);
             if self.seen_doors.last().is_none_or(|d| d.1 != state) {
                 self.seen_doors.push((w.time(), state));
             }
@@ -2899,7 +2947,7 @@ impl World<'_> {
                 });
             }
             for e in stages {
-                self.eval(*m, &e, &mut Locals::new());
+                self.eval(*m, &e, &mut Locals::default());
             }
         }
         for (id, old) in fields.into_iter().enumerate() {
@@ -2995,7 +3043,7 @@ impl World<'_> {
             let ask = |w: &mut Self, sine: f64, at: f64| {
                 w.sine = Some((sine, None));
                 w.put(clock, "songPosition", at);
-                w.stmt(*m, rule, &mut Locals::new(), &mut Null);
+                w.stmt(*m, rule, &mut Locals::default(), &mut Null);
                 let got = (places(w), w.sine.take().and_then(|s| s.1));
                 w.put(clock, "songPosition", now);
                 for (id, at) in w.cast.into_iter().zip(home) {
@@ -3405,6 +3453,7 @@ pub use character::{DeathOverlay, DeathScript, IconArt, DEATH_ANIMS};
 pub(crate) use disk::png_size as image_size;
 pub use disk::{death_of, disk_art, for_stage, icon_of, note_script_on_disk, script_quirks, title_of_mods, voice_named};
 pub use title::{title, TitleScreen};
+pub(crate) use track::same_target;
 pub use track::{mix, Target, Track};
 pub use voice::{voice, Voice};
 mod actor;
@@ -3413,7 +3462,9 @@ pub mod codename;
 pub mod live;
 mod defeat;
 mod disk;
+pub mod guests;
 mod moves;
+pub(crate) mod names;
 mod notes;
 mod title;
 mod track;

@@ -445,6 +445,8 @@ struct Live {
     flow: MenuFlow,
     /// Lista do frame dos menus (reaproveitada).
     list: RenderList,
+    /// Lista da transição por adesivos ([`crate::stickers`]), por cima de qualquer tela.
+    over: RenderList,
     mode: Mode,
     /// Personagem/skin da última música do Select (retomar o Freeplay dele).
     resume: Option<Resume>,
@@ -515,6 +517,7 @@ fn open_live(host: &mut Host, wanted: Option<PresentChoice>, resume: Option<Resu
                 vol,
                 flow,
                 list: RenderList::default(),
+                over: RenderList::default(),
                 resume,
                 results: None,
                 skin,
@@ -544,6 +547,7 @@ fn close_live(live: Live) {
     if let Some(mut p) = play {
         p.state.release(&mut painter);
     }
+    crate::stickers::release(&mut painter);
     menu_textures.release_all(&mut painter);
     drop(painter); // devolve a GPU antes de descarregar as texturas
     if let Some(select) = select {
@@ -776,6 +780,7 @@ fn play_frame_raw(live: &mut Live, dt: f32, keys: &play::KeyFrame, t_list: &mut 
     let mut pc = PlayCtx { skin: &live.skin, settings: &live.flow.settings, story: p.story.as_ref(), fps, show_debug: p.show_debug };
     let exit = p.state.step(dt, keys, &pc, &mut p.frame);
     if exit == PlayExit::Back {
+        keep_settings(live);
         return exit; // como no macroquad: o frame da saída não é desenhado
     }
     if p.frame.toggle_debug {
@@ -795,7 +800,36 @@ fn play_frame_raw(live: &mut Live, dt: f32, keys: &play::KeyFrame, t_list: &mut 
         rival_hud::render(&mut live.list, &live.painter, g, &p.state, &p.frame);
     }
     Painter2D::submit(&mut live.painter, &live.list);
+    keep_settings(live);
     exit
+}
+
+/// As opções mudadas na pausa passam a ser as do jogo.
+fn keep_settings(live: &mut Live) {
+    if let Some(s) = live.play.as_mut().and_then(|p| p.state.take_settings()) {
+        s.save();
+        live.vol = s.volume_linear();
+        live.flow.settings = s;
+    }
+}
+
+/// A dificuldade escolhida na pausa: a cena de agora volta ao painter e a mesma música abre nela.
+fn change_difficulty(host: &mut Host, live: &mut Live, choice: &crate::pause::Choice) {
+    let Some(HostPlay { mut state, story, week_tallies, show_debug, .. }) = live.play.take() else { return };
+    let song = state.changed_song(choice);
+    guarded("liberar a música", || state.release(&mut live.painter));
+    host.pump();
+    let loaded = song.and_then(|(src, difficulty, pick)| Some(load_play(&mut live.painter, &live.flow.settings, src, difficulty)?.with_pick(&pick)));
+    let is_story = story.is_some();
+    match loaded {
+        Some(mut next) => {
+            state.carry_to(&mut next);
+            live.play = Some(HostPlay { state: next, story, week_tallies, frame: PlayFrame::default(), show_debug });
+        }
+        None => return_from_game(live, is_story),
+    }
+    host.pump();
+    host.app.input = WinitInput::default();
 }
 
 /// Fim de uma música (`PlayExit::Finished`): recorde, próxima música da semana ou Results (como o `main.rs`).
@@ -856,7 +890,7 @@ fn finish_play(host: &mut Host, live: &mut Live) {
     enter_results(live, params, after);
 }
 
-/// Quadro preto no lugar do último da tela que saiu. O painter reapresenta a lista que tem, e as texturas dela já foram
+/// Quadro preto (ou o fundo dos adesivos) no lugar do último da tela que saiu. O painter reapresenta a lista que tem, e as texturas dela já foram
 /// devolvidas: sem isto o cenário piscava branco (ou com pedaços) antes da tela seguinte. Também volta a câmera à tela.
 fn blank_frame(live: &mut Live) {
     live.list.begin(LOGICAL_HD);
@@ -1162,7 +1196,13 @@ fn run_frames(host: &mut Host, live: &mut Live, stats: bool, allocs: Option<fn()
             }
             (Mode::Play, _) => match play_frame(live, dt, &keys, &mut t_list) {
                 PlayExit::Stay if live.play.as_ref().is_some_and(|p| p.state.wants_quit()) => next = Some(Outcome::Quit),
-                PlayExit::Stay => {}
+                PlayExit::Stay => {
+                    if let Some(c) = live.play.as_mut().and_then(|p| p.state.take_change()) {
+                        switched = true;
+                        change_difficulty(host, live, &c);
+                        blank_frame(live);
+                    }
+                }
                 PlayExit::Finished => {
                     switched = true;
                     finish_play(host, live);
@@ -1194,6 +1234,13 @@ fn run_frames(host: &mut Host, live: &mut Live, stats: bool, allocs: Option<fn()
                     leave_results(live);
                     blank_frame(live);
                 }
+            }
+        }
+        if crate::stickers::active() {
+            live.over.begin(LOGICAL_HD);
+            crate::stickers::on_frame(&mut live.over, &mut live.painter);
+            if !live.over.is_empty() {
+                live.painter.submit_over(&live.over);
             }
         }
         let a1 = allocs_now();

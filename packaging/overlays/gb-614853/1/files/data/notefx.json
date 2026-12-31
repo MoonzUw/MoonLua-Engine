@@ -1,0 +1,11 @@
+{
+  "cover": {"image": "holdCover%", "start": "holdCoverStart%", "loop": "holdCover%0", "end": "holdCoverEnd%", "fps": 20, "scale": 1.05, "offset": [-14, 44]},
+  "hits": 1,
+  "songs": {
+    "brimstone": {"cover": {"image": "pixelNoteHoldCover", "start": "loop0000", "loop": "loop", "end": "explode", "scale": 7, "offset": [193, -6], "pixel": true}},
+    "mauve-macabre": {"hits": 0, "cover": {"image": "pixelNoteHoldCover", "start": "loop0000", "loop": "loop", "end": "explode", "scale": 7, "offset": [193, -6], "pixel": true}},
+    "shinto": {"cover": {"image": "pixelNoteHoldCover", "start": "loop0000", "loop": "loop", "end": "explode", "scale": 7, "offset": [193, -6], "pixel": true}},
+    "shitno": {"cover": {"image": "pixelNoteHoldCover", "start": "loop0000", "loop": "loop", "end": "explode", "scale": 7, "offset": [193, -6], "pixel": true}},
+    "death-toll": {"cover": {"image": ""}}
+  }
+}

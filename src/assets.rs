@@ -163,7 +163,77 @@ pub fn owner_of(path: &Path) -> Option<usize> {
 
 static MODS: RwLock<Option<ActiveMods>> = RwLock::new(None);
 
+/// Arquivos que se procuram primeiro em `roots`, venha de onde vier o pedido: os de uma skin ([`crate::skins`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pin {
+    pub roots: Arc<[PathBuf]>,
+    /// Caminhos sem a extensão (`images/characters/x`): vale para `x.png`, `x.xml` e `x/...`.
+    pub stems: Vec<String>,
+}
+
+impl Pin {
+    fn holds(&self, rel: &str) -> bool {
+        self.stems.iter().any(|s| {
+            let head = rel.get(..s.len()).is_some_and(|h| h.eq_ignore_ascii_case(s));
+            head && matches!(rel.as_bytes().get(s.len()), None | Some(b'.' | b'/'))
+        })
+    }
+}
+
+/// O que muda enquanto uma música toca: a ordem dos mods ([`ModManager::for_song`]) e os arquivos das skins.
+struct SongView {
+    token: u64,
+    mods: Option<ActiveMods>,
+    pins: Arc<[Pin]>,
+}
+
+static SONG: RwLock<Option<SongView>> = RwLock::new(None);
+
+/// Enquanto viver, as buscas seguem a música dele. Ao sair dela, voltam ao que eram.
+#[must_use]
+pub struct SongScope(u64);
+
+/// Começa a música do mod em `owner` (`None` = do jogo). Toma o lugar da anterior, se ela ainda não saiu.
+pub fn enter_song(owner: Option<&Path>) -> SongScope {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let token = NEXT.fetch_add(1, Ordering::Relaxed);
+    let all = installed();
+    let mods = owner.and_then(|d| all.manager.for_song(d)).map(|m| ActiveMods { roots: m.mod_roots().into(), manager: Arc::new(m), ..all });
+    *SONG.write().unwrap_or_else(PoisonError::into_inner) = Some(SongView { token, mods, pins: Arc::new([]) });
+    SongScope(token)
+}
+
+impl SongScope {
+    /// Os arquivos das skins desta música.
+    pub fn pin(&self, pins: Vec<Pin>) {
+        if let Some(s) = SONG.write().unwrap_or_else(PoisonError::into_inner).as_mut().filter(|s| s.token == self.0) {
+            s.pins = pins.into();
+        }
+    }
+}
+
+impl Drop for SongScope {
+    fn drop(&mut self) {
+        let mut song = SONG.write().unwrap_or_else(PoisonError::into_inner);
+        if song.as_ref().is_some_and(|s| s.token == self.0) {
+            *song = None;
+        }
+    }
+}
+
+fn pinned(rel: &str) -> Option<PathBuf> {
+    let pins = SONG.read().unwrap_or_else(PoisonError::into_inner).as_ref().map(|s| s.pins.clone())?;
+    pins.iter().filter(|p| p.holds(rel)).find_map(|p| find_in(&p.roots, rel))
+}
+
+/// Os mods como a música que toca os vê; sem música, como estão no menu.
 fn active_mods() -> ActiveMods {
+    let song = SONG.read().unwrap_or_else(PoisonError::into_inner).as_ref().and_then(|s| s.mods.clone());
+    song.unwrap_or_else(installed)
+}
+
+/// Os mods na ordem do menu, com ou sem música.
+fn installed() -> ActiveMods {
     if let Some(m) = MODS.read().unwrap_or_else(PoisonError::into_inner).as_ref() {
         return m.clone();
     }
@@ -185,10 +255,16 @@ pub fn mods() -> Arc<ModManager> {
     active_mods().manager
 }
 
+/// Como [`mods`], na ordem do menu mesmo durante uma música.
+pub fn installed_mods() -> Arc<ModManager> {
+    installed().manager
+}
+
 /// Troca os mods em uso (menu de mods). Vale para toda busca seguinte: imagens, músicas, `_merge/` e scripts. O que já
 /// está carregado (texturas, áudio) só muda quando a tela dele recarregar.
 pub fn set_mods(m: ModManager) {
     clear_listing_cache();
+    *SONG.write().unwrap_or_else(PoisonError::into_inner) = None;
     *MODS.write().unwrap_or_else(PoisonError::into_inner) = Some(ActiveMods::new(m));
 }
 
@@ -290,17 +366,49 @@ pub fn default_roots() -> Vec<PathBuf> {
     mod_roots().iter().cloned().chain(base_roots()).collect()
 }
 
+/// O arquivo comum de `rel`, na ordem do menu: sem a música nem as skins.
+pub fn find_common(rel: &str) -> Option<PathBuf> {
+    find_with(&installed(), rel)
+}
+
+/// Como [`find_asset`], sem as skins.
+pub fn find_unpinned(rel: &str) -> Option<PathBuf> {
+    find_with(&active_mods(), rel)
+}
+
+fn find_with(active: &ActiveMods, rel: &str) -> Option<PathBuf> {
+    find_in(&active.roots, rel).or_else(|| find_in(&base_roots(), rel)).or_else(|| active.deps.find(rel))
+}
+
+/// Raízes dos pacotes de `dependencies/`, para quem lista pastas inteiras deles.
+pub fn dependency_roots() -> Vec<PathBuf> {
+    active_mods().deps.roots.clone()
+}
+
 /// Mods → `assets/` → pacote de `dependencies/` (só o que [`DEPENDENCY_WEEKS`] libera). O arquivo de um mod vence o do
 /// jogo mesmo com maiúsculas diferentes no nome (mods feitos no Windows).
 pub fn find_asset(rel: &str) -> Option<PathBuf> {
-    let active = active_mods();
-    find_in(&active.roots, rel).or_else(|| find_in(&base_roots(), rel)).or_else(|| active.deps.find(rel))
+    pinned(rel).or_else(|| find_unpinned(rel))
+}
+
+/// Os caminhos em que [`find_asset`] procurou `rel`, para dizer no log de um arquivo que falta.
+pub fn searched(rel: &str) -> String {
+    /// Com muitos mods, os primeiros já dizem onde o arquivo devia estar.
+    const SHOWN: usize = 6;
+    let roots = default_roots();
+    let mut out: Vec<String> = roots.iter().take(SHOWN).map(|r| r.join(rel).display().to_string()).collect();
+    if roots.len() > SHOWN {
+        out.push(format!("e mais {} pastas", roots.len() - SHOWN));
+    }
+    out.join("; ")
 }
 
 /// [`default_roots`] e, se a música `id` for de uma semana exposta do pacote, as raízes dele no fim.
 pub fn song_roots(id: &str) -> Vec<PathBuf> {
-    let mut out = default_roots();
-    let deps = active_mods().deps;
+    // Na ordem do menu: pode ser a próxima música, com outra ainda aberta.
+    let all = installed();
+    let mut out: Vec<PathBuf> = all.roots.iter().cloned().chain(base_roots()).collect();
+    let deps = all.deps;
     if deps.has_song(id) {
         out.extend(deps.roots.iter().cloned());
     }
@@ -363,9 +471,24 @@ fn text_from(b: &[u8]) -> String {
     }
 }
 
+/// As extensões de imagem, na ordem em que valem.
+pub const IMAGE_TYPES: [&str; 4] = ["png", "webp", "jpg", "jpeg"];
+
+/// As extensões de música, na ordem em que valem. Só o Ogg é lido sem o `ffmpeg` ([`crate::audio::decode_tolerant`]).
+pub const SOUND_TYPES: [&str; 5] = ["ogg", "wav", "mp3", "flac", "m4a"];
+
+/// `dir/file` exato ou ignorando maiúsculas; se `file` é um `.ogg` que não existe, o mesmo nome nas outras [`SOUND_TYPES`].
+pub fn find_song_sound(dir: &Path, file: &str) -> Option<PathBuf> {
+    let get = |file: &str| Some(dir.join(file)).filter(|p| p.is_file()).or_else(|| find_case_insensitive(dir, file).filter(|p| p.is_file()));
+    get(file).or_else(|| {
+        let stem = file.strip_suffix(".ogg")?;
+        SOUND_TYPES[1..].iter().find_map(|e| get(&format!("{stem}.{e}")))
+    })
+}
+
 pub fn find_image(name: &str) -> Option<PathBuf> {
     // Alguns mods trazem a arte noutro formato: quem lê a imagem converte ([`crate::preload::decode`]).
-    ["png", "webp", "jpg", "jpeg"].iter().find_map(|e| find_asset(&format!("images/{name}.{e}")))
+    IMAGE_TYPES.iter().find_map(|e| find_asset(&format!("images/{name}.{e}")))
 }
 
 /// `sounds/<name>.ogg`.
@@ -398,7 +521,7 @@ pub fn is_default_songs_dir(dir: &Path) -> bool {
 /// Pastas de músicas: `songs/` dos mods ativos (maior prioridade primeiro) e depois `base`.
 /// Os mods só entram quando `base` é a pasta padrão ([`is_default_songs_dir`]).
 pub fn song_dirs(base: &Path) -> Vec<PathBuf> {
-    let mut out = if is_default_songs_dir(base) { mods().song_dirs() } else { Vec::new() };
+    let mut out = if is_default_songs_dir(base) { installed_mods().song_dirs() } else { Vec::new() };
     out.push(base.to_path_buf());
     out
 }

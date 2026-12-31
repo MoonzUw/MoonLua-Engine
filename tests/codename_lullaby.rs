@@ -169,6 +169,7 @@ fn every_song_plays_restarts_and_gives_the_memory_back() {
         let chart = load_song_pick(&songs.join(song), Some(difficulty), &SongPick::default()).chart;
         let stage = chart.stage.clone().unwrap_or_default();
         let (out, _) = moonlua_engine::script_entry::codename_scene(&chart, &stage, true, &rules).expect("acompanhada");
+        assert!(!out.warnings.iter().any(|w| w.contains("pesados demais") || w.contains("os quadros param")), "{song} pára no meio: {:?}", out.warnings);
         (chart, out)
     };
     for (difficulty, player) in [("hard", "lordx"), ("mx-hard", "mx"), ("hypno-hard", "pasta-hypno")] {
@@ -181,6 +182,7 @@ fn every_song_plays_restarts_and_gives_the_memory_back() {
     assert!(open("mauve-macabre", "hard").1.handled.contains("Time Signature Change"));
 
     keys_reach_shinte(&songs);
+    shinte_starts_over(&songs);
     shaders_of_one_sprite_and_of_the_hud(&open);
 }
 
@@ -219,6 +221,39 @@ fn keys_reach_shinte(songs: &Path) {
     assert!(st.gameplay.stats.health >= life && !st.gameplay.stats.is_dead());
     st.restart(&Settings::default());
     assert_eq!(st.scene.hands, [true, false], "o reinício devolve o lado");
+    st.release(&mut gpu);
+    assert_eq!(gpu.live.len(), 0);
+}
+
+/// No compasso 115 o script leva o relógio a zero: a música volta, com os pontos de antes, e não acaba.
+fn shinte_starts_over(songs: &Path) {
+    let src = load_song_pick(&songs.join("shinte"), Some("hard"), &SongPick::default());
+    let mut gpu = Gpu::new(None, true);
+    let scene = PlayScene::load_with(&mut gpu, &src.chart);
+    assert!(scene.never_ends);
+    let mut settings = Settings::default();
+    let skin = NoteSkin2D::fallback();
+    let audio = SongAudio::silent(154_096.0);
+    let mut st = PlayState::from_parts(src, None, &settings, scene, audio);
+    let (mut frame, mut ms) = (PlayFrame::default(), 0.0);
+    let mut turns = Vec::new();
+    while turns.len() < 2 {
+        ms += 32.0;
+        settings.offset_ms = (st.audio.position_ms() - ms) as _;
+        // A vida não importa aqui: ninguém está tocando.
+        st.gameplay.stats.health = 1.0;
+        let pc = PlayCtx { skin: &skin, settings: &settings, story: None, fps: 60, show_debug: false };
+        let before = st.loops;
+        st.step(0.032, &KeyFrame::default(), &pc, &mut frame);
+        assert!(st.ending.is_none() && ms < 154_500.0, "a música não pode acabar: {ms} ms");
+        if st.loops != before {
+            turns.push(ms);
+            ms = 0.0;
+        }
+        std::thread::sleep(std::time::Duration::from_micros(700));
+    }
+    eprintln!("shinte: voltou em {turns:?} ms");
+    assert!(turns.iter().all(|t| (153_333.0..154_100.0).contains(t)), "{turns:?}");
     st.release(&mut gpu);
     assert_eq!(gpu.live.len(), 0);
 }

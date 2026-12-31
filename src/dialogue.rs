@@ -199,14 +199,16 @@ struct AnimData {
 }
 
 fn read_json<T: DeserializeOwned>(kind: &str, id: &str) -> Option<T> {
-    let path = safe_name(id).then(|| assets::find_asset(&format!("data/dialogue/{kind}/{id}.json"))).flatten()?;
+    let rel = format!("data/dialogue/{kind}/{id}.json");
+    let path = safe_name(id).then(|| assets::find_asset(&rel)).flatten()?;
     let small = std::fs::metadata(&path).ok()?.len() <= MAX_JSON;
     let text = small.then(|| std::fs::read_to_string(&path).ok()).flatten()?;
+    let text = crate::dialogue_lang::localize(&rel, &path, &text);
     crate::json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| eprintln!("[dialogo] {}: {e}", path.display())).ok()
 }
 
 /// Um arquivo dos assets, também dentro das bibliotecas das semanas (`week6/images/...`), onde o jogo guarda os do Senpai.
-fn find(rel: &str) -> Option<PathBuf> {
+pub(crate) fn find(rel: &str) -> Option<PathBuf> {
     assets::find_asset(rel).or_else(|| (1..=7).map(|n| format!("week{n}")).chain(["weekend1".to_owned()]).find_map(|w| assets::find_asset(&format!("{w}/{rel}"))))
 }
 
@@ -435,6 +437,7 @@ impl Drop for Talk {
 
 impl Talk {
     fn load(store: &mut dyn TextureStore, cue: &Cue, wait: f32) -> Option<Self> {
+        crate::dialogue_lang::refresh();
         let data: ConversationData = read_json("conversations", &cue.id)?;
         if data.dialogue.is_empty() {
             return None;

@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use macroquad::prelude::{is_key_down, is_key_pressed, Color, KeyCode, WHITE};
 
 use crate::encounter::{Encounter, Flash, Hands};
+use crate::cutscene::{Ask, Show};
 use crate::dialogue::{Cue, DialogueScreen, SongDialogues};
 use crate::video::{SongVideos, VideoScreen};
 use crate::audio::{ClockSource, SongAudio, Stems};
@@ -27,6 +28,7 @@ use crate::character::CharacterData;
 use crate::chart::{Chart, Direction, Side, SongEvent};
 use crate::game_over::{DeathPhase, DeathStep, Front, GameOver};
 use crate::gfx::{RenderList, TextMetrics, TextureStore};
+use crate::pause::{Choice, PauseAction, PauseInfo, PauseMenu};
 use crate::mechanics::{ActionKey, Mechanics, Slot, Taps};
 use crate::menu;
 use crate::noteskin::NoteSkin2D;
@@ -195,9 +197,9 @@ impl PlayerChoice {
     }
 }
 
-/// [`load_song_pick`] sem nada escolhido no Select (Story, linha de comando).
+/// [`load_song_pick`] sem nada escolhido no Select (Story, linha de comando). No Story, com a variação de quem joga a semana.
 pub fn load_song_from(arg: &Path, difficulty: Option<&str>) -> SongSource {
-    load_song_pick(arg, difficulty, &SongPick::default())
+    load_song_pick(arg, difficulty, &crate::story_mix::pick_for(arg))
 }
 
 /// Carrega o chart de `arg` (pasta da música ou `.json`) na variação e com o personagem de `pick`; sem chart, usa o
@@ -207,13 +209,15 @@ pub fn load_song_pick(arg: &Path, difficulty: Option<&str>, pick: &SongPick) -> 
     if let Some(p) = ready.filter(|p| p.arg == arg && p.difficulty.as_deref() == difficulty && p.pick == *pick) {
         return p.src;
     }
-    let difficulty = pick.difficulty.as_deref().or(difficulty);
+    let named = pick.difficulty.as_deref().or(difficulty).map(|d| crate::song::on_disk(arg, d));
+    let difficulty = named.as_deref();
     if let Some((chart_path, audio_dir)) = find_song(arg, difficulty, pick.variation.as_deref()) {
         match Chart::from_file_difficulty(&chart_path, difficulty) {
             Ok(mut chart) => {
                 let mut audio_dir = audio_dir;
                 complete_variant(&mut chart, arg);
-                chart.files.song = audio_dir.file_name().map(|n| n.to_string_lossy().into_owned());
+                chart.files.opened = Some(Box::new(crate::chart::Opened { arg: arg.to_path_buf(), pick: pick.clone() }));
+                chart.files.song = crate::song::folder_of_audio(&audio_dir);
                 if chart.files.difficulty.is_none() && chart.codename.is_none() {
                     // Psych e base antiga: a dificuldade é o nome do arquivo, e o áudio dela pode ser próprio.
                     let played = crate::song::file_difficulty(&chart_path, difficulty);
@@ -223,9 +227,13 @@ pub fn load_song_pick(arg: &Path, difficulty: Option<&str>, pick: &SongPick) -> 
                     }
                     chart.files.difficulty = Some(played);
                 }
+                chart.files.owner = [&chart_path, &audio_dir].into_iter().find_map(|p| Some(crate::assets::mod_owners().get(crate::assets::owner_of(p)?)?.dir.clone()));
                 crate::song_cast::apply(&mut chart, &audio_dir);
                 if let Some(p) = &pick.player {
                     p.apply(&mut chart, |c| CharacterData::find_json(c).or_else(|| CharacterData::builtin(c)).is_some());
+                }
+                if arg.is_dir() && let Some(why) = crate::song::missing_inst(arg) {
+                    crate::song::warn_once(why);
                 }
                 let label = chart_path.display().to_string();
                 return SongSource { chart, audio_dir, label };
@@ -241,7 +249,7 @@ pub fn load_song_pick(arg: &Path, difficulty: Option<&str>, pick: &SongPick) -> 
             }
         }
     } else {
-        eprintln!("[chart] nenhum chart em {}: usando demo", arg.display());
+        eprintln!("[chart] WARN música=\"{}\" falta=\"chart\" procurado=\"{}\" ação=\"chart de demonstração\"", arg.display(), crate::song::chart_places(arg));
     }
     SongSource { chart: demo_chart(), audio_dir: arg.to_path_buf(), label: "demo embutido".into() }
 }
@@ -258,6 +266,7 @@ pub fn rival_is_next() {
 /// Põe na música as regras escolhidas nas opções. Chame antes de montar a cena.
 pub fn set_modifiers(src: &mut SongSource, settings: &Settings) {
     src.chart.files.calm = !settings.flashing_lights;
+    src.chart.files.skins = crate::skins::Worn::of(settings);
     src.chart.files.modifiers = if RIVAL_NEXT.take() { Default::default() } else { settings.modifiers.sanitized() };
 }
 
@@ -295,7 +304,15 @@ fn complete_variant(chart: &mut Chart, song_dir: &Path) {
 /// `Inst.ogg` + vozes (`Voices.ogg` ou `Voices-<bf>.ogg`/`Voices-<dad>.ogg`), nos arquivos da variação ou da dificuldade.
 pub fn load_audio(chart: &Chart, dir: &Path) -> SongAudio {
     let fallback_len = chart.end_ms() + 2000.0;
-    with_stems(chart, dir, |stems| SongAudio::load_stems(dir, chart.needs_voices, fallback_len, stems))
+    with_stems(chart, dir, |stems| {
+        // O que vai tocar de verdade: é o que resolve um "tocou a música errada".
+        if let (Some(inst), voices) = SongAudio::stem_files(dir, chart.needs_voices, stems) {
+            let voices: Vec<String> = voices.iter().map(|v| v.display().to_string()).collect();
+            let voices = if voices.is_empty() { "nenhuma".to_owned() } else { voices.join("; ") };
+            eprintln!("[audio] música=\"{}\" inst=\"{}\" vozes=\"{voices}\"", chart.name, inst.display());
+        }
+        SongAudio::load_stems(dir, chart.needs_voices, fallback_len, stems)
+    })
 }
 
 /// Os arquivos de áudio que a música usa.
@@ -385,9 +402,10 @@ pub struct KeyFrame {
     pub restart: bool,
     /// F1: liga/desliga o painel de depuração.
     pub toggle_debug: bool,
-    /// Enter: pausa/continua.
+    /// Enter: abre a pausa, e nela confirma.
     pub pause: bool,
-    /// Esc ou Backspace: sai da música.
+    /// Esc ou Backspace: abre a pausa, e nela volta. Num vídeo e numa cena do script, pula; numa conversa, no Game Over e numa
+    /// partida Rival, sai da música.
     pub back: bool,
     /// Teclas que podem ser as da esquiva e do ataque: as opções dizem quais são.
     pub taps: Taps,
@@ -464,7 +482,9 @@ pub struct PlayFrame {
     pub speed: f64,
     /// Faixas do frame (receptoras apertadas no HUD).
     pub lanes: LaneInput,
-    /// `(título, subtítulo)` por cima do HUD: Pausado / Game Over.
+    /// O menu de pausa está aberto ([`crate::pause`]).
+    pub paused: bool,
+    /// `(título, subtítulo)` por cima do HUD: Game Over.
     pub banner: Option<(&'static str, &'static str)>,
     /// Alfa do fade para preto antes dos resultados.
     pub end_fade: Option<f32>,
@@ -593,6 +613,8 @@ pub struct PlayState {
     pub score_saved: bool,
     /// O multiplicador do nível de mecânica já entrou na pontuação.
     scored: bool,
+    /// Vezes que um script já fez a música voltar.
+    pub loops: u32,
     /// Segundos do fade para preto antes da tela de resultados.
     pub ending: Option<f32>,
     /// O jogador morreu: a tela de Game Over ([`crate::game_over`]).
@@ -601,6 +623,8 @@ pub struct PlayState {
     rival: Option<RivalRules>,
     /// Vídeo antes ou depois da música (Story Mode).
     video: VideoScreen,
+    /// Foi a cena do script que pediu o vídeo; `true` = o do fim.
+    show_video: Option<bool>,
     /// Esquiva e ataque desta partida, e os efeitos que saem num quadro.
     mechanics: Mechanics,
     struck: Vec<Timed>,
@@ -621,6 +645,18 @@ pub struct PlayState {
     next_prepared: bool,
     /// Um script mandou fechar o jogo depois de um vídeo de derrota.
     quit: bool,
+    pause: PauseMenu,
+    /// Modo treino: a vida não acaba. Uma partida em que ele esteve ligado não vale recorde.
+    practice: bool,
+    practiced: bool,
+    /// Vezes que se morreu nesta música, desde que ela foi aberta.
+    deaths: u32,
+    /// As opções mudadas na pausa, enquanto quem chama ainda tem as antigas.
+    own: Option<Settings>,
+    /// A dificuldade escolhida na pausa: quem montou a cena num store a abre ([`take_change`](Self::take_change)).
+    change: Option<Choice>,
+    /// A saída, à espera dos adesivos.
+    leaving: crate::stickers::Gate<()>,
     /// Vídeo que falta tocar no fim.
     outro: Option<PathBuf>,
     /// O vídeo do fim já passou: sai sem mostrar a cena de novo.
@@ -640,10 +676,13 @@ impl Drop for PlayState {
     /// devolve ao trocar de música / sair do gameplay, para não acumular slots a cada partida.
     fn drop(&mut self) {
         if self.global_icons {
-            let (icons, video, talk) = (&mut self.scene.icons, &mut self.video, &mut self.talk);
+            let (icons, show, acts) = (&mut self.scene.icons, &mut self.scene.show, &mut self.scene.acts);
+            let (video, talk, pause) = (&mut self.video, &mut self.talk, &mut self.pause);
             let _ = crate::gfx::mq::with_global(|p| {
+                pause.release(p);
                 icons.release(p);
                 video.release(p);
+                show.iter_mut().chain(acts).for_each(|s| s.release(p));
                 talk.release(p, true);
             });
         }
@@ -654,6 +693,9 @@ impl PlayState {
     /// Carrega áudio e cena (painter global do macroquad: precisa da janela) e começa a contagem.
     pub fn new(src: SongSource, difficulty: Option<Difficulty>, settings: &Settings) -> Self {
         let mut src = src;
+        // A pausa da música anterior pode ter mudado as opções.
+        let own = crate::settings::handed(settings);
+        let settings = own.as_ref().unwrap_or(settings);
         set_modifiers(&mut src, settings);
         // O áudio decodifica nas outras threads enquanto esta monta a cena.
         preload_song(&src);
@@ -665,6 +707,7 @@ impl PlayState {
         crate::preload::end();
         let mut s = Self::from_parts(src, difficulty, settings, scene, audio);
         s.global_icons = true;
+        s.own = own;
         s
     }
 
@@ -693,10 +736,12 @@ impl PlayState {
             custom_difficulty: None,
             score_saved: false,
             scored: false,
+            loops: 0,
             ending: None,
             over: None,
             rival: None,
             video: VideoScreen::default(),
+            show_video: None,
             mechanics: Mechanics::default(),
             struck: Vec::new(),
             ammo: Magazine::default(),
@@ -709,6 +754,13 @@ impl PlayState {
             cues: [None, None],
             next_prepared: false,
             quit: false,
+            pause: PauseMenu::default(),
+            practice: false,
+            practiced: false,
+            deaths: 0,
+            own: None,
+            change: None,
+            leaving: Default::default(),
             outro: None,
             after_outro: false,
             global_icons: false,
@@ -719,8 +771,12 @@ impl PlayState {
             story_text: (None, String::with_capacity(64)),
             debug_text: std::array::from_fn(|_| String::with_capacity(160)),
         };
+        if let Some(song) = &s.chart.files.song {
+            crate::stickers::about_song(song, s.chart.variation.as_deref(), s.chart.player1.as_deref());
+        }
         s.start_gameplay();
         s.apply_settings(settings);
+        s.open_acts();
         let lead_in = s.conductor.crochet_at(0.0) * COUNTDOWN_BEATS;
         s.audio.start(lead_in);
         s
@@ -732,7 +788,8 @@ impl PlayState {
         let m = self.chart.files.modifiers;
         self.scene.notes.mark(&mut self.gameplay, m.special_notes);
         self.gameplay.stats.handicap =
-            Handicap { gain: m.health_gain.into(), loss: m.health_loss.into(), no_fail: m.no_fail, sudden_death: m.sudden_death };
+            Handicap { gain: m.health_gain.into(), loss: m.health_loss.into(), no_fail: m.no_fail || self.practice, sudden_death: m.sudden_death && !self.practice, ..Default::default() };
+        self.practiced = self.practice;
         self.scored = false;
         self.ammo = if m.special_notes { self.scene.notes.magazine() } else { Magazine::default() };
         self.write_ammo();
@@ -797,7 +854,7 @@ impl PlayState {
         let played = self.chart.files.difficulty.as_ref().unwrap_or(asked);
         match Difficulty::parse(played) {
             Some(d) => self.difficulty = Some(d),
-            None => self.custom_difficulty = Some(played.to_lowercase()),
+            None => self.custom_difficulty = Some(crate::song::canonical(played)),
         }
         self
     }
@@ -805,19 +862,96 @@ impl PlayState {
     /// Devolve as texturas da cena (stage, personagens e ícones) ao `store` de onde vieram
     /// (só para cenas de [`from_parts`](Self::from_parts) com `PlayScene::load_with`).
     pub fn release(&mut self, store: &mut dyn TextureStore) {
+        self.pause.release(store);
+        for s in [&mut self.scene.show, &mut self.scene.acts].into_iter().flatten() {
+            s.release(store);
+        }
         self.scene.release(store);
         self.video.release(store);
         self.talk.release(store, true);
         store.flush();
     }
 
-    /// Story Mode: os vídeos que o script da música toca antes e depois dela. A contagem espera o primeiro acabar.
+    /// Story Mode: os vídeos que o script da música toca antes e depois dela, e a cena que ele monta ([`crate::cutscene`]). A contagem
+    /// espera os de antes acabarem.
     pub fn with_story_videos(mut self) -> Self {
-        let videos = self.chart.files.song.as_deref().map(SongVideos::of_song).unwrap_or_default();
+        if let Some(acts) = &mut self.scene.acts {
+            acts.in_story();
+        }
+        if self.open_show() {
+            return self;
+        }
+        let videos = self.chart.files.song.as_deref().map(|s| SongVideos::of_song(s, self.chart.variation.as_deref())).unwrap_or_default();
         self.outro = videos.outro;
         let playing = videos.intro.is_some_and(|p| self.video.cutscene(&p));
         self.find_dialogues(true, !playing);
         self
+    }
+
+    /// `true` = o script monta as próprias cenas: os vídeos dele também são ela que pede.
+    fn open_show(&mut self) -> bool {
+        let Some(song) = self.chart.files.song.clone() else { return false };
+        let difficulty = self.custom_difficulty.clone().unwrap_or_else(|| self.difficulty.unwrap_or_default().as_str().into());
+        let audio = &mut self.audio;
+        let opened = Show::open(&mut self.scene, &mut |d| audio.play_clip(d), &song, self.chart.variation.as_deref(), &difficulty);
+        let Some((show, ask)) = opened else { return false };
+        self.scene.show = Some(show);
+        self.obey(ask);
+        true
+    }
+
+    /// Os scripts do mod que rodam com a música ([`Show::perform`]), se ela tem algum.
+    fn open_acts(&mut self) {
+        let difficulty = self.custom_difficulty.clone().unwrap_or_else(|| self.difficulty.unwrap_or_default().as_str().into());
+        let audio = &mut self.audio;
+        self.scene.acts = Show::perform(&mut self.scene, &mut |d| audio.play_clip(d), &self.chart, &difficulty);
+    }
+
+    /// Chama os scripts que rodam com a música, com o resto da partida à mão.
+    fn with_acts(&mut self, f: impl FnOnce(&mut Show, &mut PlayScene, &mut SongAudio, &Chart)) {
+        if let Some(mut acts) = self.scene.acts.take() {
+            f(&mut acts, &mut self.scene, &mut self.audio, &self.chart);
+            self.scene.acts = Some(acts);
+        }
+    }
+
+    /// Chama a cena com o resto da partida à mão e faz o que ela pedir. `None` = não há cena.
+    fn with_show<R>(&mut self, f: impl FnOnce(&mut Show, &mut PlayScene, &mut SongAudio) -> R) -> Option<R> {
+        let mut show = self.scene.show.take()?;
+        let r = f(&mut show, &mut self.scene, &mut self.audio);
+        self.scene.show = Some(show);
+        Some(r)
+    }
+
+    /// `true` = a cena do fim acabou, e a música com ela.
+    fn obey(&mut self, ask: Ask) -> bool {
+        if let Some((file, ending)) = ask.video {
+            if self.video.cutscene(&file) {
+                self.show_video = Some(ending);
+            } else if let Some(next) = self.with_show(|s, scene, audio| s.video_over(ending, scene, &mut |d| audio.play_clip(d))) {
+                return self.obey(next);
+            }
+        }
+        if let Some(now) = ask.countdown {
+            self.audio.start(if now { 0.0 } else { self.conductor.crochet_at(0.0) * COUNTDOWN_BEATS });
+        }
+        ask.end
+    }
+
+    /// Um frame da cena do script. Enter passa a fala; Esc pula.
+    fn step_show(&mut self, dt: f32, input: &KeyFrame, out: &mut PlayFrame) -> PlayExit {
+        out.toggle_debug = input.toggle_debug;
+        out.talking = true;
+        out.speed = self.chart.speed;
+        let outro = self.scene.show.as_ref().is_some_and(|s| s.is_outro());
+        out.song_ms = if outro { self.audio.position_ms() } else { -self.conductor.crochet_at(0.0) * COUNTDOWN_BEATS };
+        self.scene.idle(dt.min(0.1), &self.chart, &self.conductor);
+        let keys = [input.pause, input.back];
+        let ask = self.with_show(|s, scene, audio| s.tick(dt, keys, -1.0, scene, &mut |d| audio.play_clip(d))).unwrap_or_default();
+        if self.obey(ask) {
+            out.exit = PlayExit::Finished;
+        }
+        out.exit
     }
 
     /// Fora do Story Mode: a conversa das músicas que a mostram sempre.
@@ -867,20 +1001,32 @@ impl PlayState {
             // O relógio não anda enquanto a cena espera a placa.
             self.audio.start(self.conductor.crochet_at(0.0) * COUNTDOWN_BEATS);
         }
+        if self.pause.is_open() && !self.audio.is_paused() {
+            // A contagem recomeçou por baixo da pausa.
+            self.audio.toggle_pause();
+        }
+        self.pause.sync(store, self.audio.is_audible());
         self.scene.stage.sync_clips(store);
+        for show in [&mut self.scene.show, &mut self.scene.acts].into_iter().flatten() {
+            show.sync(1.0 / 60.0, store);
+        }
         self.talk.release(store, false);
         self.talk.sync(store);
     }
 
-    /// Um frame de cutscene. Esc sai da música; Enter pula.
+    /// Um frame de cutscene. Enter e Esc pulam.
     fn step_video(&mut self, dt: f32, input: &KeyFrame, out: &mut PlayFrame) -> PlayExit {
-        if input.back {
-            out.exit = PlayExit::Back;
-            return out.exit;
-        }
         out.song_ms = self.audio.position_ms();
         let audio = &mut self.audio;
-        if !self.video.update(dt, input.pause, |d| audio.play_clip(d)) {
+        if !self.video.update(dt, input.pause || input.back, |d| audio.play_clip(d)) {
+            if let Some(ending) = self.show_video.take() {
+                let ask = self.with_show(|s, scene, audio| s.video_over(ending, scene, &mut |d| audio.play_clip(d))).unwrap_or_default();
+                if self.obey(ask) {
+                    self.after_outro = true;
+                    out.exit = PlayExit::Finished;
+                }
+                return out.exit;
+            }
             if let Some(c) = self.cues[usize::from(self.after_outro)].take() {
                 self.talk.start(c, self.after_outro);
             } else if self.after_outro {
@@ -899,6 +1045,7 @@ impl PlayState {
         let middlescroll = settings.middlescroll || self.scene.stage.data.centered_strums;
         self.fx.layout = render::Layout { downscroll: settings.downscroll, middlescroll };
         self.fx.reduce_flashing = !settings.flashing_lights;
+        self.fx.effects = settings.note_effects;
         self.scene.camera_bumps = settings.camera_zoom;
         self.scene.script.calm = !settings.flashing_lights;
         self.audio.set_master_volume(settings.volume_linear());
@@ -910,7 +1057,7 @@ impl PlayState {
         if let Some(c) = self.chart.codename.as_ref().filter(|c| !c.folder.is_empty()) {
             return c.folder.clone();
         }
-        let folder = self.audio_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let folder = crate::song::folder_of_audio(&self.audio_dir).unwrap_or_default();
         song_score_id(&folder, self.chart.variation.as_deref())
     }
 
@@ -952,7 +1099,7 @@ impl PlayState {
             let dir = crate::assets::find_song_dir(&crate::assets::songs_dir(), &c.folder);
             crate::mod_hub::data::song_finished(&dir, self.gameplay.stats.codename_accuracy().unwrap_or(0.0));
         }
-        if self.rival.is_some_and(|r| r.failed) || !self.chart.files.modifiers.ranked() {
+        if self.practiced || self.rival.is_some_and(|r| r.failed) || !self.chart.files.modifiers.ranked() {
             crate::save::played_with_help();
             return false;
         }
@@ -981,6 +1128,8 @@ impl PlayState {
         self.quit = false;
         self.video.cancel();
         self.talk.cancel();
+        self.show_video = None;
+        self.with_show(|s, scene, _| s.retry(scene));
         self.mechanics.reset();
         self.struck.clear();
         self.met.clear();
@@ -992,17 +1141,269 @@ impl PlayState {
         self.hit_offset = (0.0, 0);
         self.score_saved = false;
         self.ending = None;
+        self.loops = 0;
         self.scene.reset();
         self.apply_settings(settings);
+        self.with_acts(|s, scene, audio, _| s.perform_again(scene, &mut |d| audio.play_clip(d)));
         let lead_in = self.conductor.crochet_at(0.0) * COUNTDOWN_BEATS;
         self.audio.start(lead_in);
+    }
+
+    /// Um script do mod pode fazer a música voltar outra vez? Numa partida Online, os dois jogam a mesma música até o fim.
+    fn may_loop(&self) -> bool {
+        self.rival.is_none() && self.over.is_none() && self.scene.loop_limit.is_none_or(|n| self.loops < n)
+    }
+
+    /// A música volta para `to_ms` com as notas de novo; os pontos, a vida e a munição continuam.
+    fn loop_song(&mut self, to_ms: f64, settings: &Settings) {
+        self.loops += 1;
+        let (stats, ammo, rings) = (self.gameplay.stats.clone(), std::mem::take(&mut self.ammo), std::mem::take(&mut self.rings));
+        let practiced = self.practiced;
+        self.start_gameplay();
+        self.practiced |= practiced;
+        (self.gameplay.stats, self.ammo, self.rings) = (stats, ammo, rings);
+        self.write_ammo();
+        for n in self.gameplay.notes.iter_mut().take_while(|n| n.note.time_ms < to_ms) {
+            n.state = crate::rhythm::NoteState::Done;
+        }
+        self.mechanics.reset();
+        self.struck.clear();
+        self.met.clear();
+        self.events.clear();
+        self.ending = None;
+        self.audio.rewind(to_ms);
+        self.scene.come_back(to_ms, &self.chart);
+        self.apply_settings(settings);
+        self.gameplay.take_sides(self.scene.hands);
+        if self.loops == 1 {
+            eprintln!("[codename] música=\"{}\" ação=\"o script do mod a fez recomeçar; Esc sai\"", self.chart.name);
+        }
+    }
+
+    /// As opções mudadas na pausa, para quem as guarda. Daqui em diante valem as que vierem de fora.
+    pub fn take_settings(&mut self) -> Option<Settings> {
+        self.own.take()
+    }
+
+    /// A dificuldade escolhida na pausa: quem montou a cena num store devolve as texturas e abre [`changed_song`](Self::changed_song).
+    pub fn take_change(&mut self) -> Option<Choice> {
+        self.change.take()
+    }
+
+    /// A mesma música em `choice`, e o que se pediu para a abrir. `None` = ela não veio de uma pasta.
+    pub fn changed_song(&self, choice: &Choice) -> Option<(SongSource, Option<Difficulty>, SongPick)> {
+        let opened = self.chart.files.opened.as_ref()?;
+        let difficulty = Difficulty::parse(&choice.difficulty);
+        let src = load_song_pick(&opened.arg, Some(&choice.difficulty), &choice.pick);
+        Some((src, difficulty.or(self.difficulty), choice.pick.clone()))
+    }
+
+    /// Leva para `next`, a mesma música noutra dificuldade, o que é da visita e não da partida.
+    pub fn carry_to(&self, next: &mut Self) {
+        next.deaths = self.deaths;
+        next.set_practice(self.practice);
+        next.practiced = self.practice;
+    }
+
+    /// Modo treino.
+    pub fn is_practice(&self) -> bool {
+        self.practice
+    }
+
+    pub fn pause_menu(&self) -> &PauseMenu {
+        &self.pause
+    }
+
+    fn set_practice(&mut self, on: bool) {
+        self.practice = on;
+        self.practiced |= on;
+        let m = self.chart.files.modifiers;
+        let h = &mut self.gameplay.stats.handicap;
+        (h.no_fail, h.sudden_death) = (m.no_fail || on || self.scene.immortal, m.sudden_death && !on);
+    }
+
+    /// O nome da dificuldade desta partida.
+    fn difficulty_name(&self) -> String {
+        let played = self.custom_difficulty.as_deref().or(self.chart.files.difficulty.as_deref()).or(self.difficulty.map(Difficulty::as_str));
+        played.map(crate::song::difficulty_label).unwrap_or_default()
+    }
+
+    fn pause_info(&self, story: bool) -> PauseInfo {
+        let playing = self.custom_difficulty.as_deref().or(self.chart.files.difficulty.as_deref()).or(self.difficulty.map(Difficulty::as_str));
+        let playing = playing.map(crate::song::canonical).unwrap_or_default();
+        // Um chart solto (`caminho/x.json`) é o que é: não há outra dificuldade para procurar.
+        let opened = self.chart.files.opened.as_ref().filter(|o| o.arg.is_dir());
+        let choices: Vec<Choice> = opened.map_or_else(Vec::new, |o| {
+            let of = |(difficulty, variation): (String, Option<String>)| Choice {
+                label: crate::song::difficulty_label(&difficulty),
+                pick: SongPick { variation, difficulty: Some(difficulty.clone()).filter(|d| Difficulty::parse(d).is_none()), ..o.pick.clone() },
+                difficulty,
+            };
+            crate::song::difficulty_choices(&o.arg, self.chart.variation.as_deref().or(o.pick.variation.as_deref())).into_iter().map(of).collect()
+        });
+        let locked = if story {
+            Some(tr("Numa semana, a dificuldade e a escolhida no Story Mode.", "In a week, the difficulty is the one picked in Story Mode."))
+        } else if choices.iter().all(|c| c.difficulty == playing) {
+            Some(tr("Esta musica so tem esta dificuldade.", "This song has no other difficulty."))
+        } else {
+            None
+        };
+        PauseInfo {
+            song: self.chart.name.clone(),
+            artist: self.chart.artist.clone(),
+            difficulty: self.difficulty_name(),
+            deaths: self.deaths,
+            practice: self.practice,
+            current: choices.iter().position(|c| c.difficulty == playing).unwrap_or(0),
+            choices,
+            locked,
+        }
+    }
+
+    /// Para a partida e abre o menu.
+    fn open_pause(&mut self, ctx: &PlayCtx) {
+        if !self.audio.is_paused() {
+            self.audio.toggle_pause();
+        }
+        let info = self.pause_info(ctx.story.is_some());
+        self.pause.open(info, ctx.settings);
+    }
+
+    fn close_pause(&mut self) {
+        self.pause.close();
+        if self.audio.is_paused() {
+            self.audio.toggle_pause();
+        }
+    }
+
+    /// Um frame com o menu de pausa aberto: só ele anda. Notas, cena, scripts e efeitos ficam como estavam.
+    fn step_paused(&mut self, dt: f32, input: &KeyFrame, ctx: &PlayCtx, outside: &Settings, out: &mut PlayFrame) -> PlayExit {
+        out.toggle_debug = input.toggle_debug;
+        if let Some(p) = &mut self.scene.pause {
+            p.tick(dt);
+        }
+        self.pause.follow(ctx.settings);
+        let action = self.pause.step(dt, input);
+        if let Some(new) = self.pause.take_changes() {
+            self.apply_settings(&new);
+            if self.global_icons {
+                // O laço do macroquad só empresta as dele: vão por fora.
+                crate::settings::hand_over(outside, &new);
+                new.save();
+            }
+            self.own = Some(new);
+        }
+        match action {
+            PauseAction::Stay => {}
+            PauseAction::Resume => self.close_pause(),
+            PauseAction::Restart => {
+                self.pause.close();
+                out.restarted = true;
+                let settings = self.own.clone();
+                self.restart(settings.as_ref().unwrap_or(ctx.settings));
+            }
+            PauseAction::TogglePractice => {
+                self.set_practice(!self.practice);
+                self.pause.set_practice(self.practice);
+            }
+            PauseAction::Change(choice) => {
+                self.pause.close();
+                if self.global_icons {
+                    out.restarted = true;
+                    self.reopen(&choice, outside);
+                } else {
+                    self.change = Some(choice);
+                }
+            }
+            PauseAction::Exit => {
+                self.pause.close();
+                out.exit = PlayExit::Back;
+                return out.exit;
+            }
+        }
+        let offset = self.own.as_ref().unwrap_or(ctx.settings).offset_ms;
+        out.song_ms = self.audio.position_ms() - f64::from(offset);
+        out.speed = self.own.as_ref().unwrap_or(ctx.settings).speed_for(scroll_speed_at(&self.scroll, self.chart.speed, out.song_ms));
+        out.paused = self.pause.is_open() || self.change.is_some();
+        out.story = ctx.story.map(|run| (run.index + 1, run.songs.len(), run.score + self.gameplay.stats.score));
+        out.exit
+    }
+
+    /// Troca esta partida pela mesma música noutra dificuldade, no painter global do macroquad.
+    fn reopen(&mut self, choice: &Choice, settings: &Settings) {
+        let Some((src, difficulty, pick)) = self.changed_song(choice) else { return };
+        // A cena de agora sai da placa antes de a outra entrar.
+        let hollow = || {
+            let chart = demo_chart();
+            let scene = PlayScene::placeholder(&chart);
+            Self::from_parts(SongSource { chart, audio_dir: PathBuf::new(), label: String::new() }, None, settings, scene, SongAudio::silent(1.0))
+        };
+        let old = std::mem::replace(self, hollow());
+        let mut visit = hollow();
+        old.carry_to(&mut visit);
+        drop(old);
+        *self = Self::new(src, difficulty, settings).with_pick(&pick);
+        visit.carry_to(self);
     }
 
     /// Lógica de um frame (`dt` em segundos, sem limite: o fade do fim conta o tempo real). Preenche `out` e
     /// devolve o mesmo [`PlayExit`] que fica em `out.exit`. Com [`PlayExit::Back`] o frame não deve ser desenhado
     /// (a música acabou de ser abandonada).
+    ///
+    /// Ao sair, a transição por adesivos cobre primeiro a música parada, e só então vem o [`PlayExit::Back`].
     pub fn step(&mut self, dt: f32, input: &KeyFrame, ctx: &PlayCtx, out: &mut PlayFrame) -> PlayExit {
+        if let Some(click) = crate::stickers::take_click() {
+            self.audio.play_clip(click);
+        }
+        if let Some(go) = self.leaving.poll() {
+            return self.step_leaving(go.is_some(), ctx, out);
+        }
+        let exit = self.step_live(dt, input, ctx, out);
+        // Na partida Rival a sala não espera.
+        if exit == PlayExit::Back && self.rival.is_none() && self.leaving.hold(()).is_none() {
+            return self.step_leaving(false, ctx, out);
+        }
+        exit
+    }
+
+    /// Tudo parado, como estava, até a tela ficar coberta.
+    fn step_leaving(&mut self, covered: bool, ctx: &PlayCtx, out: &mut PlayFrame) -> PlayExit {
+        if !self.audio.is_paused() {
+            self.audio.toggle_pause();
+        }
+        let settings = self.own.as_ref().unwrap_or(ctx.settings);
+        let song_ms = self.audio.position_ms() - f64::from(settings.offset_ms);
+        *out = PlayFrame {
+            exit: if covered { PlayExit::Back } else { PlayExit::Stay },
+            song_ms,
+            speed: settings.speed_for(scroll_speed_at(&self.scroll, self.chart.speed, song_ms)),
+            end_fade: self.over.as_ref().map(|o| o.fade(&self.scene)).filter(|f| *f > 0.0),
+            talking: self.talk.is_playing(),
+            story: ctx.story.map(|run| (run.index + 1, run.songs.len(), run.score + self.gameplay.stats.score)),
+            ..PlayFrame::default()
+        };
+        out.exit
+    }
+
+    fn step_live(&mut self, dt: f32, input: &KeyFrame, ctx: &PlayCtx, out: &mut PlayFrame) -> PlayExit {
+        // As opções mudadas na pausa valem mais que as de quem chama, até ele as levar.
+        let own = self.own.take();
+        let exit = self.step_with(dt, input, &PlayCtx { settings: own.as_ref().unwrap_or(ctx.settings), ..*ctx }, ctx, out);
+        if self.own.is_none() {
+            self.own = own;
+        }
+        exit
+    }
+
+    /// `outside`: o que quem chama passou, com as opções dele.
+    fn step_with(&mut self, dt: f32, input: &KeyFrame, ctx: &PlayCtx, outside: &PlayCtx, out: &mut PlayFrame) -> PlayExit {
         *out = PlayFrame::default();
+        if let Some(acts) = &mut self.scene.acts {
+            acts.pause_sounds(self.pause.is_open());
+        }
+        if self.pause.is_open() {
+            return self.step_paused(dt, input, ctx, outside.settings, out);
+        }
         if self.over.is_some() && (self.video.is_playing() || self.talk.is_playing()) {
             return self.step_over_front(dt, input, out);
         }
@@ -1012,15 +1413,24 @@ impl PlayState {
         if self.talk.is_playing() {
             return self.step_talk(dt, input, out);
         }
+        if self.scene.show.as_ref().is_some_and(|s| s.blocks()) {
+            return self.step_show(dt, input, out);
+        }
         if let Some(r) = &mut self.rival {
             r.quitting = (r.quitting - dt).max(0.0);
         }
+        let solo = self.rival.is_none();
         // Na partida Rival o primeiro Esc só avisa: um toque errado não entrega a vitória.
         let armed = self.rival.is_none_or(|r| r.quitting > 0.0);
         if let Some(r) = self.rival.as_mut().filter(|_| input.back && !armed) {
             r.quitting = QUIT_CONFIRM;
         }
-        let solo = self.rival.is_none();
+        let pauses = (input.back || input.pause && !input.restart) && solo && self.over.is_none() && self.ending.is_none() && !self.gameplay.stats.is_dead();
+        if pauses {
+            self.open_pause(ctx);
+            // O toque que a abriu não escolhe nada nela.
+            return self.step_paused(0.0, &KeyFrame { toggle_debug: input.toggle_debug, ..KeyFrame::default() }, ctx, outside.settings, out);
+        }
         if self.ending.is_none() && input.back && armed {
             out.exit = PlayExit::Back;
             return PlayExit::Back;
@@ -1034,9 +1444,6 @@ impl PlayState {
         } else if input.restart && solo && self.ending.is_none() && !self.is_typing() {
             out.restarted = true;
             self.restart(ctx.settings);
-        }
-        if input.pause && !out.restarted && solo && !self.gameplay.stats.is_dead() && self.ending.is_none() {
-            self.audio.toggle_pause();
         }
         out.toggle_debug = input.toggle_debug;
 
@@ -1125,6 +1532,7 @@ impl PlayState {
                     GameEvent::OpponentHit { direction } => Some(GameEvent::PlayerHit { direction, judgement: crate::rhythm::Judgement::Sick, diff_ms: 0.0 }),
                     _ => None,
                 };
+                self.scene.strike(ev, kind);
                 let hurt = shown.map_or(0.0, |ev| self.scene.on_note(&ev, kind, self.gameplay.stats.health));
                 self.gameplay.stats.add_health(-hurt);
             }
@@ -1146,7 +1554,9 @@ impl PlayState {
             if !self.audio.is_paused() {
                 self.audio.toggle_pause();
             }
+            self.with_acts(|s, scene, audio, _| s.perform_over(scene, &mut |d| audio.play_clip(d)));
             self.over = Some(GameOver::start(&mut self.scene, &self.audio));
+            self.deaths = self.deaths.saturating_add(1);
         }
         self.fx.tick(dt);
         if !self.audio.is_paused() {
@@ -1159,6 +1569,10 @@ impl PlayState {
             let opponent_holding = PlayScene::opponent_holding(&self.gameplay, song_ms);
             self.scene.lua.set_health(self.gameplay.stats.health);
             self.scene.update(dt, song_ms, &self.conductor, &self.chart, player_holding, opponent_holding);
+            if let Some(ask) = self.with_show(|s, scene, audio| s.tick(dt, [false; 2], song_ms, scene, &mut |d| audio.play_clip(d))) {
+                self.obey(ask);
+            }
+            self.with_acts(|s, scene, audio, chart| s.perform_tick(dt, song_ms, chart, scene, &mut |d| audio.play_clip(d)));
             if let Some(h) = self.scene.take_health() {
                 let delta = h - self.gameplay.stats.health;
                 self.gameplay.stats.add_health(delta);
@@ -1172,6 +1586,9 @@ impl PlayState {
             }
             if let Some(m) = &self.scene.modchart {
                 self.fx.lanes = m.lanes(song_ms, self.conductor.beat_at(song_ms), !ctx.settings.flashing_lights);
+            }
+            if let Some(acts) = self.scene.acts.as_ref().filter(|_| self.scene.modchart.is_none()) {
+                self.fx.lanes = acts.lanes(self.fx.layout).unwrap_or_default();
             }
             if self.scene.has_visualizer() {
                 let t = Instant::now();
@@ -1190,28 +1607,43 @@ impl PlayState {
             }
         }
 
+        if let Some(to) = self.scene.take_rewind().filter(|_| self.may_loop()) {
+            self.loop_song(to, ctx.settings);
+            out.song_ms = to;
+        } else if self.audio.is_finished() && self.scene.never_ends && self.may_loop() {
+            // O script que a faria voltar não respondeu a tempo (ou foi desligado): ela volta do mesmo jeito, e ele começa outra vez.
+            self.scene.restart_scripts();
+            self.loop_song(0.0, ctx.settings);
+            out.song_ms = 0.0;
+        }
+
         // Sem mais notas: o resto da música serve para adiantar a próxima da semana.
         if self.gameplay.is_finished()
             && !self.next_prepared
             && let Some(next) = ctx.story.and_then(|run| run.songs.get(run.index + 1))
         {
             self.next_prepared = true;
-            prepare(next, ctx.story.map(|run| run.difficulty.as_str()), &SongPick::default());
+            prepare(next, ctx.story.map(|run| run.difficulty.as_str()), &crate::story_mix::pick_for(next));
         }
 
         // O que vai por cima do HUD (a saída só acontece depois do quadro desenhado).
         let finished =
-            self.audio.is_finished() || (self.gameplay.is_finished() && song_ms > self.audio.length_ms());
+            self.audio.is_finished() || (self.gameplay.is_finished() && out.song_ms > self.audio.length_ms());
+        if finished && self.over.is_none() && self.scene.show.as_ref().is_some_and(|s| s.has_ending()) {
+            self.with_acts(|s, scene, _, _| s.perform_end(scene));
+            self.fx.lanes = Default::default();
+        }
         if finished && self.over.is_none() && !std::mem::replace(&mut self.scored, true) {
             let stats = &mut self.gameplay.stats;
             stats.score = (stats.score as f64 * self.scene.score_scale) as i64;
         }
         if self.over.is_some() {
             // A tela começa no próximo quadro.
-        } else if self.audio.is_paused() {
-            out.banner = Some(("Pausado", "Enter para continuar | Esc para voltar"));
-            if let Some(p) = &mut self.scene.pause {
-                p.tick(dt);
+        } else if finished && self.with_show(|s, scene, audio| s.start_outro(scene, &mut |d| audio.play_clip(d))) == Some(true) {
+            // O script pode ter pedido só um vídeo.
+            let ask = self.with_show(|s, _, _| s.take_ask()).unwrap_or_default();
+            if self.obey(ask) {
+                out.exit = PlayExit::Finished;
             }
         } else if finished && self.outro.as_deref().is_some_and(|p| self.video.cutscene(p)) {
             (self.outro, self.after_outro) = (None, true);
@@ -1246,7 +1678,8 @@ impl PlayState {
         // Numa partida Online cada um joga do seu lado.
         if self.rival.is_none() {
             self.gameplay.take_sides(self.scene.hands);
-            self.gameplay.stats.handicap.no_fail = self.chart.files.modifiers.no_fail || self.scene.immortal;
+            self.gameplay.stats.handicap.stakes = self.scene.stakes;
+            self.gameplay.stats.handicap.no_fail = self.chart.files.modifiers.no_fail || self.practice || self.scene.immortal;
         }
         over
     }
@@ -1436,6 +1869,25 @@ impl PlayState {
     /// Desenho do frame no contrato: mundo (câmera do mundo) + HUD + FPS + linha do Story + banner + fade.
     /// Termina com a câmera da tela. Não aloca depois do aquecimento (textos em cache).
     pub fn render(&mut self, out: &mut RenderList, m: &dyn TextMetrics, frame: &PlayFrame, ctx: &PlayCtx) {
+        if self.pause.in_options() {
+            // A tela de opções cobre tudo.
+            out.view(crate::gfx::View::screen(out.logical()));
+            return self.pause.render(out, m, true);
+        }
+        let own = self.own.take();
+        self.render_with(out, m, frame, &PlayCtx { settings: own.as_ref().unwrap_or(ctx.settings), ..*ctx });
+        self.own = own;
+        if self.pause.is_open() {
+            // A pausa do mod traz o próprio escuro.
+            if let Some(p) = &self.scene.pause {
+                p.render(out);
+            }
+            out.view(crate::gfx::View::screen(out.logical()));
+            self.pause.render(out, m, self.scene.pause.is_none());
+        }
+    }
+
+    fn render_with(&mut self, out: &mut RenderList, m: &dyn TextMetrics, frame: &PlayFrame, ctx: &PlayCtx) {
         if self.video.is_playing() || self.after_outro {
             out.view(crate::gfx::View::screen(out.logical()));
             self.video.render(out);
@@ -1460,7 +1912,13 @@ impl PlayState {
             out.view(crate::gfx::View::screen(out.logical()));
             out.rect(0.0, 0.0, render::VIRTUAL_W, render::VIRTUAL_H, menu::c32(CLEAR_COLOR));
         }
+        for s in [&mut self.scene.show, &mut self.scene.acts].into_iter().flatten() {
+            s.layout(m);
+        }
         self.scene.render_world(out);
+        for s in [&self.scene.acts, &self.scene.show].into_iter().flatten() {
+            s.render_over_world(out);
+        }
         if frame.talking && self.talk.hides_hud() {
             return self.talk.render(out, m);
         }
@@ -1468,8 +1926,8 @@ impl PlayState {
             self.scene.render_guides(out);
             self.write_debug(frame, ctx);
         }
-        let over_notes = |out: &mut RenderList| self.scene.stage.render_on_screen(out, &self.scene.camera, true);
-        let covered = self.scene.stage.covers_notes() && self.over.is_none();
+        let over_notes = |out: &mut RenderList| self.scene.render_over_notes(out);
+        let covered = self.scene.covers_notes() && self.over.is_none();
         let hud = render::HudFrame {
             gameplay: &self.gameplay,
             song_ms: frame.song_ms,
@@ -1477,6 +1935,7 @@ impl PlayState {
             input: &frame.lanes,
             skin: self.scene.skin_or(ctx.skin),
             notes: &self.scene.notes,
+            effects: Some(&self.scene.note_fx),
             icons: Some(&self.scene.icons),
             bar_frame: self.scene.bar_frame,
             look: self.scene.hud_look,
@@ -1491,6 +1950,9 @@ impl PlayState {
         if let Some(e) = self.scene.encounter.as_ref().filter(|_| self.over.is_none()) {
             out.view(crate::gfx::View::screen(out.logical()));
             e.render_under(out, frame.song_ms, self.fx.layout.downscroll);
+        }
+        if let Some(acts) = &self.scene.acts {
+            acts.render_under_hud(out, hud.hud_zoom, hud.hud_angle);
         }
         let hud_start = out.len();
         render::render_gameplay_hud(out, m, &hud, &mut self.fx);
@@ -1512,12 +1974,22 @@ impl PlayState {
             }
         }
         out.dim_since(hud_start, self.scene.hud_alpha);
+        if self.over.is_none() {
+            self.scene.render_on_hud(out, hud_start);
+        }
         if let Some(theme) = &self.scene.hud {
             theme.render_border(out);
+        }
+        if self.over.is_none() {
+            self.scene.render_top_layers(out);
         }
         self.scene.render_screen_fade(out);
         if self.over.is_none() {
             self.scene.render_over_hud(out);
+        }
+        for s in [&self.scene.acts, &self.scene.show].into_iter().flatten() {
+            out.view(crate::gfx::View::screen(out.logical()));
+            s.render_screen(out);
         }
         if frame.talking {
             return self.talk.render(out, m);
@@ -1536,12 +2008,7 @@ impl PlayState {
             menu::text_outlined(out, text, render::VIRTUAL_W - 12.0, 28.0, 22.0, WHITE, 1.0);
         }
         if let Some((title, subtitle)) = frame.banner {
-            // A pausa do mod traz o próprio escuro.
-            let own = self.scene.pause.as_ref().filter(|_| self.over.is_none());
-            if let Some(p) = own {
-                p.render(out);
-            }
-            render::render_banner(out, title, subtitle, own.is_none());
+            render::render_banner(out, title, subtitle, true);
         }
         if let Some(alpha) = frame.end_fade {
             out.fade(menu::c32(Color::new(0.0, 0.0, 0.0, alpha)));
@@ -1552,13 +2019,13 @@ impl PlayState {
     fn write_debug(&mut self, frame: &PlayFrame, ctx: &PlayCtx) {
         let song_ms = frame.song_ms;
         let source = match self.audio.source() {
-            ClockSource::Audio => "áudio (kira)",
-            ClockSource::Fallback => "fallback (sem .ogg)",
+            ClockSource::Audio => tr("áudio (kira)", "audio (kira)"),
+            ClockSource::Fallback => tr("fallback (sem .ogg)", "fallback (no .ogg)"),
         };
         let voices = if !self.audio.has_voices() {
             "-"
         } else if self.audio.voices_muted() {
-            "mutado"
+            tr("mutado", "muted")
         } else {
             "ok"
         };
@@ -1567,7 +2034,7 @@ impl PlayState {
             l.clear();
         }
         let _ = write!(l0, "{} | {}", self.chart.name, self.label);
-        let _ = write!(l1, "relógio: {source} | {song_ms:.0} ms");
+        let _ = write!(l1, "{}: {source} | {song_ms:.0} ms", tr("relógio", "clock"));
         let _ = write!(
             l2,
             "BPM {:.0} | beat {:.2} | speed {:.2}",
@@ -1578,25 +2045,26 @@ impl PlayState {
         let _ = write!(l3, "voices: {voices} | combo {} | FPS {}", self.gameplay.stats.combo, ctx.fps);
         let (sum, n) = self.hit_offset;
         if n == 0 {
-            l4.push_str("acerto médio: -");
+            l4.push_str(tr("acerto médio: -", "average hit: -"));
         } else {
             let avg = sum / n as f64;
-            let side = if avg > 0.0 { "cedo" } else { "atrasado" };
-            let _ = write!(l4, "acerto médio: {avg:+.0} ms ({side}) em {n} notas");
+            let side = if avg > 0.0 { tr("cedo", "early") } else { tr("atrasado", "late") };
+            let _ = write!(l4, "{}: {avg:+.0} ms ({side}), {n} {}", tr("acerto médio", "average hit"), tr("notas", "notes"));
         }
         let _ = write!(
             l5,
-            "stage {} ({}) | {} x {} | foco {:?}",
+            "stage {} ({}) | {} x {} | {} {:?}",
             self.scene.stage.name,
             self.scene.layout_source(),
             self.scene.boyfriend.current_anim(),
             self.scene.opponent.current_anim(),
+            tr("foco", "focus"),
             self.scene.focus
         );
         l6.push_str(if ctx.story.is_some() {
-            "Enter: pausar | R: reiniciar | F1: debug | Esc: voltar ao Story Mode"
+            tr("Esc/Enter: pausa | R: reiniciar | F1: debug (Story Mode)", "Esc/Enter: pause | R: restart | F1: debug (Story Mode)")
         } else {
-            "Enter: pausar | R: reiniciar | F1: debug | Esc: voltar ao Freeplay"
+            tr("Esc/Enter: pausa | R: reiniciar | F1: debug", "Esc/Enter: pause | R: restart | F1: debug")
         });
         let s = &self.scene;
         let cast = [
@@ -1616,13 +2084,14 @@ impl PlayState {
                 c.name, c.pos.x, c.pos.y, c.data.scale, c.current_anim(), off.x, off.y, cam.x, cam.y
             );
         }
-        let _ = write!(who[3], "zoom {:.3} (base {:.3}) | câmera {:.0},{:.0}", s.camera.zoom, s.camera.default_zoom, s.camera.pos.x, s.camera.pos.y);
+        let _ = write!(who[3], "zoom {:.3} (base {:.3}) | {} {:.0},{:.0}", s.camera.zoom, s.camera.default_zoom, tr("câmera", "camera"), s.camera.pos.x, s.camera.pos.y);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pause::PauseItem;
 
     #[test]
     fn chosen_character_replaces_the_chart_one_unless_blocked() {
@@ -1708,14 +2177,183 @@ mod tests {
     }
 
     #[test]
-    fn back_leaves_before_update() {
+    fn esc_pauses_and_exit_to_menu_leaves() {
         let (settings, skin) = (Settings::default(), NoteSkin2D::fallback());
+        let c = ctx(&skin, &settings);
         let mut s = headless(&settings);
         let mut f = PlayFrame::default();
         let k = KeyFrame { back: true, restart: true, ..Default::default() };
-        assert_eq!(s.step(0.016, &k, &ctx(&skin, &settings), &mut f), PlayExit::Back);
-        assert!(!f.restarted, "Esc vence o R no mesmo frame");
+        assert_eq!(s.step(0.016, &k, &c, &mut f), PlayExit::Stay);
+        assert!(f.paused && !f.restarted, "Esc vence o R no mesmo frame");
+        // O R não faz nada com o menu aberto; o Esc o fecha.
+        s.step(0.016, &KeyFrame { restart: true, ..Default::default() }, &c, &mut f);
+        assert!(f.paused && !f.restarted);
+        s.step(0.016, &KeyFrame { back: true, ..Default::default() }, &c, &mut f);
+        assert!(!f.paused && !s.audio.is_paused());
+        pick(&mut s, &c, &mut f, PauseItem::Exit);
         assert_eq!(f.exit, PlayExit::Back);
+    }
+
+    fn tap(d: Direction) -> KeyFrame {
+        let mut k = KeyFrame::default();
+        k.lanes.pressed[d.index()] = true;
+        k
+    }
+
+    const ENTER: fn() -> KeyFrame = || KeyFrame { pause: true, ..Default::default() };
+
+    /// Abre a pausa e confirma `item`.
+    fn pick(s: &mut PlayState, c: &PlayCtx, f: &mut PlayFrame, item: PauseItem) {
+        if !s.pause.is_open() {
+            s.step(0.016, &KeyFrame { back: true, ..Default::default() }, c, f);
+        }
+        for _ in 0..PauseItem::ALL.len() {
+            if s.pause.selected() == Some(item) {
+                break;
+            }
+            s.step(0.016, &tap(Direction::Down), c, f);
+        }
+        assert_eq!(s.pause.selected(), Some(item));
+        s.step(0.016, &ENTER(), c, f);
+    }
+
+    /// Anda até `ms` da música.
+    fn run_to(s: &mut PlayState, c: &PlayCtx, f: &mut PlayFrame, ms: f64) {
+        let start = Instant::now();
+        while s.audio.position_ms() < ms && start.elapsed().as_secs() < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            s.step(0.003, &KeyFrame::default(), c, f);
+        }
+    }
+
+    #[test]
+    fn a_pause_stops_everything_and_gives_it_back_as_it_was() {
+        let (settings, skin) = (Settings::default(), NoteSkin2D::fallback());
+        let c = ctx(&skin, &settings);
+        let mut s = headless(&settings);
+        let mut f = PlayFrame::default();
+        // Primeiro na contagem, depois com a música andando.
+        for at in [f64::MIN, 60.0] {
+            run_to(&mut s, &c, &mut f, at);
+            s.step(0.016, &ENTER(), &c, &mut f);
+            assert!(f.paused && s.audio.is_paused());
+            let state = |s: &PlayState| (s.audio.position_ms(), s.gameplay.stats.clone(), s.scene.camera.pos, s.scene.camera.zoom, s.scene.boyfriend.current_anim().to_owned());
+            let before = state(&s);
+            for _ in 0..10 {
+                std::thread::sleep(std::time::Duration::from_millis(4));
+                s.step(0.5, &KeyFrame::default(), &c, &mut f);
+            }
+            assert_eq!(state(&s), before, "parada em {}", before.0);
+            assert_eq!(f.song_ms, before.0);
+            s.step(0.016, &KeyFrame { back: true, ..Default::default() }, &c, &mut f);
+            assert!(!f.paused && !s.audio.is_paused());
+            s.step(0.0, &KeyFrame::default(), &c, &mut f);
+            assert!((s.audio.position_ms() - before.0).abs() < 30.0, "{} -> {}", before.0, s.audio.position_ms());
+        }
+        // Recomeçar pelo menu é o mesmo que o R.
+        s.hit_offset = (10.0, 2);
+        pick(&mut s, &c, &mut f, PauseItem::Restart);
+        assert!(f.restarted && !f.paused && s.audio.position_ms() < 0.0 && s.hit_offset == (0.0, 0));
+    }
+
+    #[test]
+    fn a_practice_run_never_dies_and_never_counts() {
+        let (settings, skin) = (Settings::default(), NoteSkin2D::fallback());
+        let c = ctx(&skin, &settings);
+        let mut s = headless(&settings);
+        let mut f = PlayFrame::default();
+        pick(&mut s, &c, &mut f, PauseItem::Practice);
+        assert!(s.is_practice() && s.pause_menu().info().practice && f.paused);
+        s.gameplay.stats.kill();
+        assert!(!s.gameplay.stats.is_dead());
+        // Desligado no meio, a partida continua sem valer.
+        s.step(0.016, &ENTER(), &c, &mut f);
+        assert!(!s.is_practice());
+        s.gameplay.stats.score = 500;
+        let mut save = SaveData::default();
+        assert!(!s.save_score(&mut save) && save == SaveData::default());
+        s.gameplay.stats.kill();
+        assert!(s.gameplay.stats.is_dead());
+        // Recomeçada sem ele, vale.
+        s.gameplay.stats.health = 1.0;
+        pick(&mut s, &c, &mut f, PauseItem::Restart);
+        s.gameplay.stats.score = 500;
+        assert!(s.save_score(&mut save));
+        // Ligado, continua depois de recomeçar.
+        pick(&mut s, &c, &mut f, PauseItem::Practice);
+        pick(&mut s, &c, &mut f, PauseItem::Restart);
+        s.gameplay.stats.kill();
+        assert!(!s.gameplay.stats.is_dead() && !s.save_score(&mut SaveData::default()));
+    }
+
+    #[test]
+    fn options_changed_in_the_pause_apply_at_once_and_reach_the_owner() {
+        let (settings, skin) = (Settings::default(), NoteSkin2D::fallback());
+        let c = ctx(&skin, &settings);
+        let mut s = headless(&settings);
+        let mut f = PlayFrame::default();
+        run_to(&mut s, &c, &mut f, 20.0);
+        s.step(0.016, &KeyFrame { back: true, ..Default::default() }, &c, &mut f);
+        // Shift + Cima: o atraso anda um por toque, e corrido com a tecla segurada; a lista não se mexe.
+        let shift = crate::script_keys::Keys::named("SHIFT");
+        let mut up = tap(Direction::Up);
+        up.script.down = shift;
+        let at = s.audio.position_ms();
+        s.step(0.016, &up, &c, &mut f);
+        assert_eq!((s.pause.selected(), f.song_ms), (Some(PauseItem::Resume), at - 1.0));
+        let mut held = KeyFrame::default();
+        (held.script.down, held.lanes.held[Direction::Up.index()]) = (shift, true);
+        for _ in 0..20 {
+            s.step(0.05, &held, &c, &mut f);
+        }
+        let offset = s.own.as_ref().expect("mudou").offset_ms;
+        assert!((10..=16).contains(&offset), "{offset}");
+        // As opções de sempre: Jogo > Downscroll.
+        pick(&mut s, &c, &mut f, PauseItem::Options);
+        assert!(s.pause.in_options());
+        for k in [tap(Direction::Down), ENTER(), ENTER()] {
+            s.step(0.016, &k, &c, &mut f);
+        }
+        assert!(s.fx.layout.downscroll, "vale já, na cena parada");
+        let back = KeyFrame { back: true, ..Default::default() };
+        s.step(0.016, &back, &c, &mut f);
+        s.step(0.016, &back, &c, &mut f);
+        assert!(!s.pause.in_options() && f.paused, "sair das opções volta para a pausa");
+        s.step(0.016, &back, &c, &mut f);
+        assert!(!f.paused && s.fx.layout.downscroll);
+        let new = s.take_settings().expect("para quem as guarda");
+        assert_eq!(new, Settings { offset_ms: offset, downscroll: true, ..settings.clone() });
+        assert!(s.take_settings().is_none());
+    }
+
+    #[test]
+    fn the_pause_draws_with_whatever_the_song_has() {
+        use crate::gfx::RenderCmd;
+        struct Mono;
+        impl TextMetrics for Mono {
+            fn measure(&self, _: crate::gfx::FontId, size: f32, s: &str) -> f32 {
+                s.chars().count() as f32 * size * 0.5
+            }
+        }
+        let (settings, skin) = (Settings::default(), NoteSkin2D::fallback());
+        let c = ctx(&skin, &settings);
+        let mut s = headless(&settings);
+        s.deaths = 3;
+        let mut f = PlayFrame::default();
+        s.step(0.016, &ENTER(), &c, &mut f);
+        s.step(1.0, &KeyFrame::default(), &c, &mut f);
+        let mut out = RenderList::default();
+        out.begin(crate::gfx::LOGICAL_HD);
+        s.render(&mut out, &Mono, &f, &c);
+        let texts: Vec<(String, f32)> = out.cmds().iter().filter_map(|c| if let RenderCmd::Text { start, len, x, .. } = c { Some((out.text_of(*start, *len).to_owned(), *x)) } else { None }).collect();
+        let at = |t: &str| texts.iter().find(|(s, _)| s == t).unwrap_or_else(|| panic!("sem {t}: {texts:?}")).1;
+        assert!(at("CONTINUAR") < 200.0 && at("SAIR") < 200.0);
+        for right in ["Artista: desconhecido", "Dificuldade: NORMAL", "Derrotas: 3", "Global Offset: 0 ms", "Shift + Cima/Baixo"] {
+            assert!(at(right) > 1200.0, "{right}");
+        }
+        // Sem pasta de onde a música veio, não há para onde trocar, e a pausa diz por quê.
+        pick(&mut s, &c, &mut f, PauseItem::Difficulty);
+        assert!(f.paused && s.pause_menu().info().locked.is_some() && s.pause.selected() == Some(PauseItem::Difficulty));
     }
 
     #[test]
@@ -1738,11 +2376,10 @@ mod tests {
         }
         assert!(f.song_ms >= 0.0);
         s.step(0.016, &KeyFrame { pause: true, ..Default::default() }, &c, &mut f);
-        assert!(s.audio.is_paused());
-        assert_eq!(f.banner.map(|b| b.0), Some("Pausado"));
+        assert!(s.audio.is_paused() && f.paused && f.banner.is_none());
         assert!(!f.restarted && !f.toggle_debug);
         s.step(0.016, &KeyFrame { pause: true, ..Default::default() }, &c, &mut f);
-        assert!(!s.audio.is_paused() && f.banner.is_none());
+        assert!(!s.audio.is_paused() && !f.paused, "o primeiro item é continuar");
     }
 
     #[test]
@@ -1886,7 +2523,8 @@ mod tests {
         s.step(0.0, &KeyFrame { restart: true, ..Default::default() }, &c, &mut f);
         assert!(f.restarted && !dark(&s) && s.scene.opponent.pos.y == y);
         // Sair larga a partida inteira; a próxima começa clara.
-        assert_eq!(s.step(0.016, &KeyFrame { back: true, ..Default::default() }, &c, &mut f), PlayExit::Back);
+        pick(&mut s, &c, &mut f, PauseItem::Exit);
+        assert_eq!(f.exit, PlayExit::Back);
         assert!(!dark(&start()));
     }
 

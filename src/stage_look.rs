@@ -95,6 +95,11 @@ impl SongContext {
     }
 
     fn term(&self, term: &str) -> Option<bool> {
+        // `save.data.sombras`: a opção do mod, com o valor de fábrica dela.
+        let (yes, option) = term.trim().strip_prefix('!').map_or((true, term.trim()), |t| (false, t));
+        if let Some(field) = option.split_once(".data.").map(|s| s.1).filter(|f| is_name(f)) {
+            return crate::cutscene::saved_flag(field).map(|on| on == yes);
+        }
         let (same, (what, value)) = match term.split_once("==") {
             Some(v) => (true, v),
             None => (false, term.split_once("!=")?),
@@ -123,6 +128,8 @@ struct Reader {
     /// Ajustes feitos dentro do `case` atual.
     case_shaders: HashMap<String, Values>,
     case: Option<Option<usize>>,
+    /// Um `case` do `switch` já é o do jogador: o `default` não é para ele.
+    player_named: bool,
     filters: HashMap<String, String>,
     props: HashMap<String, String>,
     /// Nome do parâmetro de `addCharacter`.
@@ -231,6 +238,7 @@ impl Reader {
             return self.context.holds(condition).map_or(Block::Skip, Block::Known);
         }
         if head.starts_with("switch") && head.contains("charType") && stack.last() == Some(&Block::Setup) {
+            self.player_named = false;
             return Block::Switch;
         }
         if head.is_empty() || head.split_whitespace().any(|w| w == "class") { Block::Plain } else { Block::Skip }
@@ -261,6 +269,7 @@ impl Reader {
         self.case_shaders.clear();
         let who = label.rsplit(['.', ' ']).next().unwrap_or_default();
         self.case = Some(WHO.iter().position(|w| w.0 == who));
+        self.player_named |= self.case == Some(Some(0));
     }
 
     fn statement(&mut self, line: &str) {
@@ -352,6 +361,8 @@ impl Reader {
             match self.case {
                 None => Target::Characters([true; 3]),
                 Some(Some(who)) => Target::Characters(std::array::from_fn(|i| i == who)),
+                // `default: character.shader = x;` depois de DAD e GF é o jogador.
+                Some(None) if !self.player_named => Target::Characters([true, false, false]),
                 Some(None) => return,
             }
         } else if let Some(who) = WHO.iter().position(|w| owner.ends_with(&format!("{}()", w.1))) {
@@ -523,6 +534,16 @@ class ErectStage extends Stage
         assert_eq!(l.props["light"], PropLook { blend: Some(Blend::Additive), ..Default::default() });
         let tint = PropLook { blend: Blend::from_name("overlay"), alpha: Some(0.35), color: Some([0xC6, 0xBF, 0xDE]), adjust: None };
         assert_eq!((l.props["tint"].clone(), l.props.len()), (tint, 2));
+    }
+
+    #[test]
+    fn the_default_case_is_the_player_when_no_case_names_him() {
+        let l = parse(
+            r#"class S extends Stage { override function addCharacter(c:BaseCharacter, charType:CharacterType):Void {
+            var a = new AdjustColorShader(); a.hue = -10; var b = new AdjustColorShader(); b.hue = -20;
+            switch (charType) { case CharacterType.DAD: c.shader = a; case CharacterType.GF: c.shader = a; default: c.shader = b; } } }"#,
+        );
+        assert_eq!(l.characters, [adj(0.0, -20.0, 0.0, 0.0), adj(0.0, -10.0, 0.0, 0.0), adj(0.0, -10.0, 0.0, 0.0)]);
     }
 
     #[test]

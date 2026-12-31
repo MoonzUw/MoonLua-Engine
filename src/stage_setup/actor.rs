@@ -40,7 +40,7 @@ impl World<'_> {
             s.class = Some(class.clone());
         }
         for (n, e) in &class.vars {
-            let v = self.eval(id, e, &mut Locals::new());
+            let v = self.eval(id, e, &mut Locals::default());
             self.objs[id].fields.insert(n.clone(), v);
         }
         self.call_script(id, "new", args.collect());
@@ -168,7 +168,7 @@ impl World<'_> {
                 self.budget = EVENT_BUDGET;
                 let elapsed = Num(TICK_MS / 1000.0 / if r.leads.is_empty() { 1.0 } else { f64::from(SUBSTEPS) });
                 let event = Value::Obj(self.object(Kind::Plain, vec![("elapsed", elapsed)]));
-                let mut l: Locals = [(r.event.clone(), event)].into();
+                let mut l: Locals = Locals::from_iter([(r.event.clone(), event)]);
                 self.stmt(r.module, &r.body, &mut l, &mut Null);
             }
         }

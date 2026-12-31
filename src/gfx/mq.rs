@@ -21,6 +21,7 @@ use macroquad::models::{draw_mesh, Mesh, Vertex};
 use macroquad::prelude::*;
 
 use super::{
+    FxRows,
     Align, Blend, BlendFn, Filter, FontId, GfxError, Painter2D, RenderCmd, RenderList, SpriteParams, Tex, TexId, TextMetrics, TextureStore,
     View, LOGICAL_HD,
 };
@@ -85,7 +86,13 @@ void main() {
     } else if (Kind < 1.5) {
         c = pre(uv + vec2(0.05 * Fx.x * sin(Fx.y + uv.y * Fx.z), 0.0)).rgb;
     } else if (Kind < 2.5) {
-        c = vec3(pre(uv - vec2(Fx.x, 0.0)).r, c.g, pre(uv + vec2(Fx.x, 0.0)).b);
+        if (Fx.y > 0.5) {
+            vec2 st = uv - 0.5;
+            vec2 o = -st * dot(st, st) * Fx.x;
+            c = vec3(pre(uv + o).r, pre(uv + o * 0.5).g, pre(uv + o * 0.25).b);
+        } else {
+            c = vec3(pre(uv - vec2(Fx.x, 0.0)).r, c.g, pre(uv + vec2(Fx.x, 0.0)).b);
+        }
     } else {
         vec2 p = uv;
         float g = -1.0;
@@ -198,31 +205,76 @@ vec3 adjust(vec3 d, vec4 p) {
     t = 1.0 + (t > 0.0 ? t * 3.0 : t);
     return clamp(mix(vec3(dot(h, vec3(0.2126, 0.7152, 0.0722))), h, t), 0.0, 1.0);
 }
-// ---- Efeitos de tela dos mods (18 a 23): mantenha igual ao WGSL do `wgpu_painter`. ----
+void main() {
+    vec4 s = color * texture2D(Texture, uv);
+    vec3 d = texture2D(_ScreenTexture, uv_screen).rgb;
+    if (Mode > 16.5) {
+        // 65280 = 255 * 256; a distância inteira vale 0,05 da largura (`color_adjust::MAX_SPLIT`).
+        float away = floor(s.r * 255.0 + 0.5) * 256.0 + floor(s.g * 255.0 + 0.5);
+        vec2 off = vec2(away / 65535.0 * 0.05, 0.0);
+        float r = texture2D(_ScreenTexture, max(uv_screen - off, vec2(0.0))).r;
+        float b = texture2D(_ScreenTexture, min(uv_screen + off, vec2(1.0))).b;
+        gl_FragColor = vec4(r, d.g, b, 1.0);
+        return;
+    }
+    if (Mode > 15.5) { gl_FragColor = vec4(adjust(d, s), 1.0); return; }
+    gl_FragColor = vec4(mix(d, blend(d, s.rgb), s.a), 1.0);
+}";
+
+/// Os efeitos de [`crate::screen_fx`], à parte: uma placa que os recuse continua com os modos de mistura.
+const FRAG_SCREEN_FX: &str = "#version 100
+precision highp float;
+varying highp vec2 uv;
+varying highp vec2 uv_screen;
+varying lowp vec4 color;
+uniform sampler2D _ScreenTexture;
+uniform float Mode;
+uniform vec4 Rows[5];
+// ---- Efeitos de tela dos mods (18 a 26): mantenha igual ao WGSL do `wgpu_painter`. ----
 vec3 at_uv(vec2 p) { return texture2D(_ScreenTexture, clamp(p, vec2(0.0), vec2(1.0))).rgb; }
 // A tela copiada tem o zero embaixo.
 vec3 away(vec2 o) { return at_uv(uv_screen + vec2(o.x, -o.y)); }
 float hash1(float v) { return fract(sin(v) * 43768.5453); }
 float hash2(vec2 v) { return fract(sin(dot(v, vec2(12.9898, 78.233))) * 43768.5453); }
 vec2 hash22(vec2 v) { return vec2(hash2(v + 77.77), hash2(v + 999.999)); }
+// As rotas dos vaga-lumes são as do shader: o mesmo sorteio.
+float route1(vec2 p) {
+    vec3 a = fract(vec3(p.x, p.y, p.x) * vec3(213.897, 653.453, 253.098));
+    a += dot(a, a.yzx + 79.76);
+    return fract((a.x + a.y) * a.z);
+}
+vec2 route(vec2 p) { float n = route1(p); return vec2(n, route1(p + n)); }
+vec3 tone(float i) {
+    if (i < 0.5) { return vec3(8.0, 24.0, 32.0) / 255.0; }
+    if (i < 1.5) { return vec3(52.0, 104.0, 86.0) / 255.0; }
+    if (i < 2.5) { return vec3(136.0, 192.0, 112.0) / 255.0; }
+    return vec3(224.0, 248.0, 208.0) / 255.0;
+}
 vec3 effect(vec3 d, vec4 c) {
     vec4 b = floor(c * 255.0 + 0.5);
     float wide = b.r * 256.0 + b.g;
     if (Mode < 18.5) {
         float r = b.r / 255.0 * 64.0 / 720.0;
-        if (r < 0.0004) { return d * 33.0 / 42.0; }
+        // O filtro do OpenFL não escurece.
+        float light = b.b > 0.5 ? 1.0 : 33.0 / 42.0;
+        if (r < 0.0004) { return d * light; }
         vec3 sum = d;
         for (int k = 0; k < 8; k++) {
             float a = float(k) * 0.78539816;
             vec2 dir = vec2(cos(a) * 0.5625, sin(a)) * r;
             for (int i = 1; i <= 4; i++) { sum += away(dir * float(i) * 0.25); }
         }
-        return sum / 42.0;
+        return sum / 33.0 * light;
     }
     float phase = wide / 65536.0 * 6.2831853;
     if (Mode < 19.5) { return away(vec2(0.01 * sin(phase + length(uv) * 10.0 * b.b / 255.0 * 16.0))); }
     if (Mode < 20.5) { return away(vec2(0.05 * b.b / 255.0 * sin(phase + uv.y * b.a), 0.0)); }
     if (Mode < 21.5) {
+        if (b.a > 199.5) {
+            // Quadrados: a conta do `pixel.frag` que os mods usam, com o tamanho de 0 a 8.
+            vec2 cell = vec2(wide / 65535.0 * 8.0) / vec2(500.0, 275.0);
+            return away(floor(uv / cell) * cell - uv);
+        }
         float seed = wide / 15.0;
         float thr = b.b / 255.0 * 0.25;
         vec2 p = uv;
@@ -243,52 +295,89 @@ vec3 effect(vec3 d, vec4 c) {
         if (b.a < 4.5) { return away(fract(p) - uv); }
         return vec3(away(vec2(0.16 * g, 0.0)).r, away(vec2(0.04 * g, 0.0)).g, away(vec2(-0.8 * g, 0.0)).b);
     }
-    float t = wide / 100.0;
-    if (Mode < 22.5) {
-        float width = b.a / 50.0;
+    // Neve, vaga-lumes e tubo: os números vêm em `Rows` (`RenderList::fx_rows`).
+    float t = Rows[0].x;
+    if (Mode > 21.5 && Mode < 22.5) {
+        float dof = Rows[0].y;
+        float depth = Rows[0].z;
+        float width = Rows[0].w;
+        bool seeded = Rows[1].y > 0.5;
+        float sway = seeded ? Rows[4].w : 7.238917;
+        vec2 start = seeded ? vec2(1280.0, 720.0) : vec2(7.0);
         float light = 0.0;
         for (int i = 0; i < 64; i++) {
             float fi = float(i);
-            if (fi >= b.b) { break; }
-            vec2 q = vec2(uv.x, uv.y * 0.5625) * (1.0 + fi * 0.6) + 7.0;
-            q += vec2(q.y * (width * fract(fi * 7.238917) - width * 0.5), -t / (1.0 + fi * 0.018));
-            vec2 r = hash22(floor(q) + fi * 3.17);
+            if (fi >= Rows[1].x) { break; }
+            vec2 q = (vec2(uv.x, uv.y * 0.5625) + (seeded ? start : vec2(0.0))) * (1.0 + fi * depth) + (seeded ? vec2(0.0) : start);
+            q += vec2(q.y * (width * fract(fi * sway) - width * 0.5), -t / (1.0 + fi * depth * 0.03));
+            vec2 r;
+            if (seeded) {
+                // O sorteio do shader do mod, com os números dele.
+                vec3 n = vec3(floor(q), Rows[2].w + fi);
+                vec3 m = floor(n) * 0.00001 + fract(n);
+                vec3 v = Rows[2].xyz * m.x + Rows[3].xyz * m.y + Rows[4].xyz * m.z;
+                r = fract((Rows[3].w + m) / fract(v)).xy;
+            } else {
+                r = hash22(floor(q) + fi * 3.17);
+            }
             vec2 s = abs(fract(q) - 0.5 + 0.9 * r - 0.45);
+            s += 0.01 * abs(2.0 * fract(10.0 * q.yx) - 1.0);
             float far = 0.6 * max(s.x - s.y, s.x + s.y) + max(s.x, s.y) - 0.01;
-            float edge = 0.005 + 0.05 * min(0.5 * abs(fi - 5.0), 1.0);
-            light += (1.0 - smoothstep(-edge, edge, far)) * r.x / (1.0 + 0.02 * fi * 0.6);
+            float edge = 0.005 + 0.05 * min(0.5 * abs(fi - 5.0 - dof), 1.0);
+            light += (1.0 - smoothstep(-edge, edge, far)) * r.x / (1.0 + 0.02 * fi * depth);
         }
         return min(d + light, vec3(1.0));
     }
-    vec2 q = (uv * 2.0 - 1.0) * vec2(1.7777778, 1.0);
-    float glow = 0.0;
-    for (int i = 0; i < 6; i++) {
-        float fi = float(i);
-        vec2 r = hash22(vec2(fi, fi * 2.0));
-        float to = distance(q, vec2(cos(t * r.x + fi) * 2.0, sin(t * r.y + fi)));
-        float size_of = 0.0;
-        if (b.a != 2.0) { size_of = 0.003; }
-        if (b.a >= 2.0 && fi < 2.5) { size_of += 0.01; }
-        glow += size_of / max(to, 0.001) * (sin(t + fi) / 2.5 + 0.7);
+    if (Mode > 22.5 && Mode < 23.5) {
+        vec2 q = ((uv - Rows[1].xy) / Rows[1].zw * 2.0 - 1.0) * vec2(Rows[2].x, 1.0);
+        float glow = 0.0;
+        for (int i = 0; i < 6; i++) {
+            float fi = float(i);
+            vec2 r = route(vec2(fi, fi * 2.0));
+            float to = distance(q, vec2(cos(t * r.x + fi) * 2.0, sin(t * r.y + fi)));
+            float size_of = 0.0;
+            if (abs(Rows[0].z - 2.0) > 0.5) { size_of = 0.003; }
+            if (Rows[0].z > 1.5 && fi < 2.5) { size_of += 0.01; }
+            glow += size_of / max(to, 0.001) * (sin(t + fi) / 2.5 + 0.7);
+        }
+        return min(d + glow * Rows[0].y * vec3(0.5, 0.6, 0.2), vec3(1.0));
     }
-    return min(d + glow * b.b / 255.0 * vec3(0.5, 0.6, 0.2), vec3(1.0));
+    if (Mode > 25.5) {
+        // O vidro: quanto mais perto de um canto, mais longe se busca a imagem. Fora dela não há luz.
+        vec2 c2 = uv * 2.0 - 1.0;
+        vec2 p = c2 * (1.0 + Rows[0].x * c2.yx * c2.yx * vec2(1.0, 1.3)) * 0.5 + 0.5;
+        vec2 rim = smoothstep(vec2(0.0), vec2(0.006), p) * smoothstep(vec2(0.0), vec2(0.006), 1.0 - p);
+        float line = mod(p.y * 720.0, 4.0) < 2.0 ? 1.0 - Rows[0].y : 1.0;
+        return away(p - uv) * (rim.x * rim.y * line);
+    }
+    float k = wide / 65535.0;
+    if (Mode < 24.5) {
+        // Quanto mais longe do meio, mais cada cor é puxada para ele.
+        vec2 st = uv - 0.5;
+        vec2 o = -st * dot(st, st) * k;
+        return vec3(away(o).r, away(o * 0.5).g, away(o * 0.25).b);
+    }
+    // Os dois tons mais perto; quase empatados, eles se alternam em xadrez.
+    vec3 first = tone(0.0);
+    vec3 second = first;
+    float at1 = 0.0;
+    float at2 = 0.0;
+    float d1 = 9.0;
+    float d2 = 9.0;
+    for (int i = 0; i < 4; i++) {
+        vec3 c4 = tone(float(i));
+        float e = distance(d, c4);
+        if (e <= d1) { second = first; at2 = at1; d2 = d1; first = c4; at1 = float(i); d1 = e; }
+        else if (e <= d2) { second = c4; at2 = float(i); d2 = e; }
+    }
+    if (b.b > 0.5 && d2 - d1 <= 0.125) {
+        vec2 cell = floor(uv * vec2(640.0, 360.0));
+        bool light = mod(cell.x + cell.y, 2.0) > 0.5;
+        if (light != (at1 > at2)) { first = second; }
+    }
+    return mix(d, first, k);
 }
-void main() {
-    vec4 s = color * texture2D(Texture, uv);
-    vec3 d = texture2D(_ScreenTexture, uv_screen).rgb;
-    if (Mode > 17.5) { gl_FragColor = vec4(effect(d, color), 1.0); return; }
-    if (Mode > 16.5) {
-        // 65280 = 255 * 256; a distância inteira vale 0,05 da largura (`color_adjust::MAX_SPLIT`).
-        float away = floor(s.r * 255.0 + 0.5) * 256.0 + floor(s.g * 255.0 + 0.5);
-        vec2 off = vec2(away / 65535.0 * 0.05, 0.0);
-        float r = texture2D(_ScreenTexture, max(uv_screen - off, vec2(0.0))).r;
-        float b = texture2D(_ScreenTexture, min(uv_screen + off, vec2(1.0))).b;
-        gl_FragColor = vec4(r, d.g, b, 1.0);
-        return;
-    }
-    if (Mode > 15.5) { gl_FragColor = vec4(adjust(d, s), 1.0); return; }
-    gl_FragColor = vec4(mix(d, blend(d, s.rgb), s.a), 1.0);
-}";
+void main() { gl_FragColor = vec4(effect(texture2D(_ScreenTexture, uv_screen).rgb, color), 1.0); }";
 
 thread_local! {
     // Vivem até o fim do processo: o macroquad apaga o pipeline quando o último `Material` é dropado,
@@ -296,6 +385,7 @@ thread_local! {
     static MASKED: std::cell::OnceCell<Option<Material>> = const { std::cell::OnceCell::new() };
     static SILHOUETTE: std::cell::OnceCell<Option<Material>> = const { std::cell::OnceCell::new() };
     static BACKDROP: std::cell::OnceCell<Option<Material>> = const { std::cell::OnceCell::new() };
+    static SCREEN_FX: std::cell::OnceCell<Option<Material>> = const { std::cell::OnceCell::new() };
     static SPRITE: std::cell::OnceCell<Option<Material>> = const { std::cell::OnceCell::new() };
 }
 
@@ -333,26 +423,30 @@ fn silhouette_material() -> Option<Material> {
     })
 }
 
-/// Material de [`Blend::Backdrop`]: a cor sai pronta do shader (`One`/`Zero`), alfa do destino preservado.
-fn backdrop_material(f: BlendFn) -> Option<Material> {
-    let m = BACKDROP.with(|c| {
-        c.get_or_init(|| {
-            let params = MaterialParams {
-                pipeline_params: PipelineParams {
-                    color_blend: Some(BlendState::new(Equation::Add, BlendFactor::One, BlendFactor::Zero)),
-                    alpha_blend: Some(BlendState::new(Equation::Add, BlendFactor::Zero, BlendFactor::One)),
-                    ..Default::default()
-                },
-                uniforms: vec![UniformDesc::new("Mode", UniformType::Float1)],
-                ..Default::default()
-            };
-            load_material(ShaderSource::Glsl { vertex: VERT_BACKDROP, fragment: FRAG_BACKDROP }, params)
-                .map_err(|e| eprintln!("[gfx] blends que leem o fundo indisponíveis ({e}); camadas ignoradas"))
-                .ok()
-        })
-        .clone()
-    })?;
+/// Um material que relê a tela: a cor sai pronta do shader (`One`/`Zero`), alfa do destino preservado.
+fn reads_the_screen(fragment: &str, rows: bool) -> Result<Material, macroquad::Error> {
+    let mode = UniformDesc::new("Mode", UniformType::Float1);
+    let params = MaterialParams {
+        pipeline_params: PipelineParams {
+            color_blend: Some(BlendState::new(Equation::Add, BlendFactor::One, BlendFactor::Zero)),
+            alpha_blend: Some(BlendState::new(Equation::Add, BlendFactor::Zero, BlendFactor::One)),
+            ..Default::default()
+        },
+        uniforms: if rows { vec![mode, UniformDesc::new("Rows", UniformType::Float4).array(super::FX_ROWS)] } else { vec![mode] },
+        ..Default::default()
+    };
+    load_material(ShaderSource::Glsl { vertex: VERT_BACKDROP, fragment }, params)
+}
+
+/// Material de [`Blend::Backdrop`].
+fn backdrop_material(f: BlendFn, rows: Option<&FxRows>) -> Option<Material> {
+    let blends = || reads_the_screen(FRAG_BACKDROP, false).map_err(|e| eprintln!("[gfx] blends que leem o fundo indisponíveis ({e}); camadas ignoradas")).ok();
+    let effects = || reads_the_screen(FRAG_SCREEN_FX, true).map_err(|e| super::refuse_screen_fx(&e.to_string())).ok();
+    let m = if f.is_screen_fx() { SCREEN_FX.with(|c| c.get_or_init(effects).clone()) } else { BACKDROP.with(|c| c.get_or_init(blends).clone()) }?;
     m.set_uniform("Mode", f32::from(f as u8));
+    if let Some(r) = rows.filter(|_| f.has_rows()) {
+        m.set_uniform_array("Rows", &r.map(Vec4::from)[..]);
+    }
     Some(m)
 }
 
@@ -440,6 +534,8 @@ pub struct MqPainter2D {
     /// Fontes do mod da música.
     mods: [Option<Font>; super::MOD_FONTS],
     mesh: Mesh,
+    /// Os números dos efeitos de tela deste quadro ([`RenderList::fx_sets`]).
+    fx: Vec<FxRows>,
     key: Option<BatchKey>,
     /// Textura que ninguém mais usa (ver [`forget_binding`](Self::forget_binding)).
     spacer: Option<Mesh>,
@@ -457,6 +553,7 @@ impl MqPainter2D {
     pub fn new() -> Self {
         Self {
             slots: vec![None],
+            fx: Vec::with_capacity(super::FX_SETS),
             reserved: Default::default(),
             ledger: {
                 // A resposta sobre a placa chega antes da primeira música.
@@ -546,7 +643,8 @@ impl MqPainter2D {
             Blend::Multiply => crate::select_adapter::painter::make_multiply_material(),
             Blend::Masked => masked_material(),
             Blend::Silhouette => silhouette_material(),
-            Blend::Backdrop(f) => backdrop_material(f),
+            // O vermelho da cor diz quais são os números dele.
+            Blend::Backdrop(f) => backdrop_material(f, self.mesh.vertices.first().and_then(|v| self.fx.get(usize::from(v.color[0])))),
             Blend::Shaded(p) => sprite_material(p),
         };
         // Sem o shader, um `overlay` em alfa normal taparia a cena: melhor não desenhar.
@@ -714,6 +812,8 @@ impl MqPainter2D {
     /// tela (área lógica) ativa e o material padrão. Depois do callback a câmera do contrato é reposta.
     pub fn submit_with(&mut self, list: &RenderList, legacy: &mut dyn FnMut(u16, [f32; 3])) {
         self.last_batches = 0;
+        self.fx.clear();
+        self.fx.extend_from_slice(list.fx_sets());
         self.key = None;
         self.mesh.vertices.clear();
         self.mesh.indices.clear();
@@ -839,6 +939,7 @@ pub fn with_global<R>(f: impl FnOnce(&mut MqPainter2D) -> R) -> Option<R> {
 
 /// Monta e desenha uma lista agora, no macroquad: `build` recebe a lista do frame (reaproveitada: sem alocar
 /// depois do aquecimento) e as métricas de texto; `legacy` desenha os marcadores [`RenderCmd::Legacy`].
+/// A transição por adesivos ([`crate::stickers`]) vai por cima, qualquer que seja a tela.
 /// No fim deixa a câmera virtual 1280×720 ativa (o estado que o laço do `main.rs` espera entre as telas).
 pub fn draw_now(build: impl FnOnce(&mut RenderList, &dyn TextMetrics), mut legacy: impl FnMut(u16, [f32; 3])) {
     FRAME.with(|fr| {
@@ -850,6 +951,7 @@ pub fn draw_now(build: impl FnOnce(&mut RenderList, &dyn TextMetrics), mut legac
         list.begin(LOGICAL_HD);
         with_global(|p| {
             build(list, &*p);
+            crate::stickers::on_frame(list, p);
             p.submit_with(list, &mut legacy);
         });
     });

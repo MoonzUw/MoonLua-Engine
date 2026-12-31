@@ -45,6 +45,23 @@ pub fn parse(script: &str) -> Vec<(String, NoteAnim)> {
     out
 }
 
+/// As animações que o script de `character` toca numa nota e que nenhuma outra interrompe até acabarem.
+pub fn held_by(character: &str) -> Vec<String> {
+    crate::script_entry::character_script(character).map(|s| held(&s)).unwrap_or_default()
+}
+
+/// `playAnimation('hey', true, true)`: o terceiro valor é o `ignoreOther` do V-Slice, que segura as outras.
+fn held(script: &str) -> Vec<String> {
+    let Some((_, body)) = script.split_once("function onNoteHit(") else { return Vec::new() };
+    let body = &body[..body.find("function ").unwrap_or(body.len())];
+    let of = |line: &str| {
+        let (name, rest) = quoted(line.split_once("playAnimation(")?.1.trim_start())?;
+        let mut args = rest.split_once(')')?.0.split(',').skip(1).map(str::trim);
+        (args.nth(1) == Some("true")).then(|| name.to_owned())
+    };
+    body.lines().map(str::trim).filter(|l| !l.starts_with("//")).filter_map(of).collect()
+}
+
 /// Animação constante que a linha toca.
 fn anim_in(line: &str) -> Option<NoteAnim> {
     if let Some((_, args)) = line.split_once("playSingAnimation(") {
@@ -132,6 +149,13 @@ mod tests {
         let want = [("ugh", play("ugh")), ("a", play("kickCan")), ("b", play("kickCan")), ("mom", NoteAnim::Suffix("alt".into()))];
         assert_eq!(parse(s), want.map(|(k, a)| (k.to_string(), a)));
         assert!(parse("").is_empty() && parse("function onNoteHit(").is_empty());
+    }
+
+    #[test]
+    fn only_the_third_argument_holds_a_pose() {
+        let s = "function onNoteHit(e) { switch (k) { case 'hey':\n this.playAnimation('hey', true, true);\n case 'b':\n this.playAnimation('b', true);\n // playAnimation('c', true, true);\n case 'd':\n playAnimation('d', true, false);\n } }";
+        assert_eq!(held(s), ["hey"]);
+        assert!(held("").is_empty());
     }
 
     #[test]

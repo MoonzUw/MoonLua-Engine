@@ -30,6 +30,7 @@ use crate::rhythm::{Conductor, GameEvent, Gameplay, NoteState};
 use crate::note_kinds::{KindsFile, NoteBook, Singer};
 use crate::noteskin::NoteSkin2D;
 use crate::render::{Layout, BAR_BORDER, VIRTUAL_H};
+use crate::settings::tr;
 use crate::stage::{find_stage_asset, CharSlot, Stage, StageCamera, StageData};
 use crate::gfx::{RenderList, Tex, TextureStore, View};
 use crate::fight::{Blow, Fight, Ring};
@@ -39,6 +40,7 @@ use crate::stage_look::SongContext;
 use crate::stage_setup::{mix, Act, Aim, Art, Turn, Cast, Change, Cue, Placed, Repeat, StageSetup, Swap, Sway, Target, Track, GIRLFRIEND, OPPONENT, PLAYER};
 use crate::gimmicks::Gimmicks;
 use crate::modchart::Modchart;
+use crate::stage_setup::guests::{Above, On};
 use crate::stage_setup::live::{Live, Reply, Sense};
 use crate::gfx::stream::{self, mb, LazyStore, Residency, Span};
 use crate::stage_script::{Behavior, Rain, ScriptAction, StageScript, Target as Who};
@@ -63,8 +65,12 @@ pub struct PlayScene {
     pub camera: StageCamera,
     /// Ícones da barra de vida (jogador e oponente).
     pub icons: HealthIcons2D,
+    /// Enquanto a cena existe, as buscas de arquivo seguem a música dela.
+    _song: Option<crate::assets::SongScope>,
     /// Setas próprias da música (`noteStyle` do v0.8: `pixel` na semana 6). `None` = as comuns.
     pub note_skin: Option<NoteSkin2D>,
+    /// Os efeitos de nota da música.
+    pub note_fx: crate::note_fx::NoteFx,
     /// HUD do mod. `None` = o da engine.
     pub hud: Option<HudTheme>,
     /// O relógio do HUD do mod, quando a música o faz mentir.
@@ -117,6 +123,8 @@ pub struct PlayScene {
     drains: Vec<(f32, f32)>,
     /// Escala de cada um antes de os scripts mexerem nela.
     sizes: [Option<f32>; 3],
+    /// Quem não canta mais do próprio lugar ([`Change::Mute`]).
+    muted: [bool; 3],
     /// Quanto a GF está fora do lugar por causa dele.
     gf_shift: f32,
     /// Evento de velocidade da câmera: `(de, até, começo, duração em ms, curva)`.
@@ -148,6 +156,21 @@ pub struct PlayScene {
     glide: Option<(Vec2, f64, f64, Ease)>,
     /// Os `update()` que dependem de quem joga, na thread deles, e o que ela respondeu neste quadro.
     live: Option<Live>,
+    /// Mudanças da cena que um script pediu com a partida andando e que levam tempo: `(mudança, de onde saiu)`.
+    asides: Vec<(crate::stage_setup::Cue, [f32; 2])>,
+    /// Quanto cada acerto dá e cada erro tira, por ordem de um script: `[acerto, erro]`.
+    pub stakes: [f64; 2],
+    /// Um script mandou a música voltar para aqui; e os dela não a deixam acabar.
+    rewind_to: Option<f64>,
+    /// A cena que o script da música monta antes e depois dela.
+    pub show: Option<Box<crate::cutscene::Show>>,
+    /// O script da música e o do cenário, que rodam com ela ([`crate::cutscene`]).
+    pub acts: Option<Box<crate::cutscene::Show>>,
+    /// O que as teclas fazem aparecer ou mexem no cenário.
+    guests: crate::stage_setup::guests::Guests,
+    pub never_ends: bool,
+    /// Quantas vezes ela pode voltar ([`crate::gimmicks::Looping`]).
+    pub loop_limit: Option<u32>,
     /// Quem um script pôs para tocar sozinho ([`Gameplay::take_sides`]), e se ele tirou a derrota.
     pub hands: [bool; 2],
     pub immortal: bool,
@@ -190,10 +213,14 @@ pub struct PlayScene {
     /// O tempo de cada um, em segundos dele, e como ele anda.
     fx_time: [[f32; ScreenFx::COUNT]; Cover::COUNT],
     fx_pace: [[FxPace; ScreenFx::COUNT]; Cover::COUNT],
+    /// O de antes da mudança em andamento.
+    fx_from: [[FxPace; ScreenFx::COUNT]; Cover::COUNT],
     /// O shader de cada personagem.
     char_fx: [FxClock; 3],
     /// Ajuste de cor da tela inteira, HUD incluído.
     over_filter: Option<crate::color_adjust::ColorAdjust>,
+    /// O que é só da câmera do HUD.
+    hud_filter: Option<crate::color_adjust::ColorAdjust>,
     /// Anéis no lugar da vida.
     pub rings: Option<crate::rings::RingRules>,
     /// Algum script tingiu alguém: o reinício desfaz.
@@ -372,6 +399,28 @@ pub const GF_SING: &str = "GF Sing";
 /// Nota da Psych em que o jogador acena e a GF comemora.
 pub const HEY: &str = "Hey!";
 
+/// Troca, na lista de um cenário, quem uma skin veste.
+fn dress(setup: &mut StageSetup, skins: &crate::skins::Worn) {
+    for cue in setup.cues.iter_mut().chain(setup.branch.iter_mut().flat_map(|b| &mut b.1)) {
+        if let Change::Character(who, p) = &mut cue.change
+            && let Some(id) = skins.wear(*who, &p.id)
+        {
+            p.id = id;
+        }
+    }
+}
+
+/// `id`, que pode ser uma skin; se a arte dela não abrir, `bare`, quem ela vestia.
+fn load_worn(store: &mut dyn TextureStore, id: &str, bare: &str, flip: bool) -> Character {
+    let mut c = Character::load_with(store, id, flip);
+    if id == bare || c.has_sprite() {
+        return c;
+    }
+    c.release(store);
+    crate::song::warn_once(format!("[skins] WARN personagem=\"{id}\" motivo=\"a arte não abre\" ação=\"fica {bare}\""));
+    Character::load_with(store, bare, flip)
+}
+
 impl PlayScene {
     /// Monta a cena a partir dos personagens/stage já carregados.
     pub fn assemble(stage: Stage, mut bf: Character, mut gf: Character, mut opponent: Character) -> Self {
@@ -401,7 +450,9 @@ impl PlayScene {
         let icons = HealthIcons2D { player: icon(&bf), opponent: icon(&opponent) };
         let mut scene = Self {
             icons,
+            _song: None,
             note_skin: None,
+            note_fx: Default::default(),
             hud: None,
             clock_trick: None,
             camera: stage.camera(),
@@ -410,11 +461,18 @@ impl PlayScene {
             gimmicks: None,
             drains: Vec::new(),
             sizes: [None; 3],
+            muted: [false; 3],
             gf_shift: 0.0,
             follow_tween: None,
             summed: None,
             glide: None,
+            rewind_to: None,
+            guests: Default::default(),
+            never_ends: false,
+            loop_limit: None,
             live: None,
+            asides: Vec::new(),
+            stakes: [1.0; 2],
             hands: crate::rhythm::USUAL_HANDS,
             immortal: false,
             replies: Vec::new(),
@@ -459,6 +517,8 @@ impl PlayScene {
             held_camera: None,
             fades: Default::default(),
             hud_alpha: 1.0,
+            show: None,
+            acts: None,
             focus_zoom: [None; 3],
             spare_characters: Vec::new(),
             first_cast: Default::default(),
@@ -473,9 +533,11 @@ impl PlayScene {
             lead_angle: [0.0; 3],
             fx_time: Default::default(),
             fx_pace: Default::default(),
+            fx_from: Default::default(),
             screen_fx: Default::default(),
             char_fx: Default::default(),
             over_filter: None,
+            hud_filter: None,
             rings: None,
             tinted: false,
             scrolls: [None; 3],
@@ -562,6 +624,7 @@ impl PlayScene {
     /// Um quadro: as folhas do próximo ato entram e as do anterior saem. `over`: na tela de Game Over, já traz o começo da
     /// música. `true` = a música recomeçou e a cena teve de esperar por alguma folha.
     pub fn stream(&mut self, store: &mut dyn TextureStore, over: bool) -> bool {
+        self.guests.sync(store, &self.stage.fonts);
         if self.residency.is_empty() {
             return false;
         }
@@ -596,6 +659,14 @@ impl PlayScene {
         let (own, _) = Self::load_scopes(chart);
         let _scope = crate::preload::scope(own);
         let (mut p1, mut p2, mut gf, stage) = scene_names(chart);
+        let by_folder = || {
+            let folder = chart.codename.as_ref().map(|c| c.folder.as_str()).filter(|f| !f.is_empty()).or(chart.files.song.as_deref())?;
+            let dir = crate::assets::find_song_dir(&crate::assets::songs_dir(), folder);
+            Some(crate::assets::mod_owners().get(crate::assets::owner_of(&dir)?)?.dir.clone())
+        };
+        // Uma música do jogo não passa a ser do mod que só tem um mix dela na pasta de mesmo nome.
+        let song_mod = if chart.files.opened.is_some() { chart.files.owner.clone() } else { by_folder() };
+        let song = crate::assets::enter_song(song_mod.as_deref());
         let context = SongContext {
             song: chart.files.song.clone(),
             variation: chart.files.song.is_some().then(|| chart.variation.clone().unwrap_or_else(|| "default".into())),
@@ -603,14 +674,12 @@ impl PlayScene {
         // Os arquivos da engine para o mod dono do cenário: o que cada tipo de nota e cada evento faz e o que cada nível muda.
         // Sem script de cenário (Psych), vale o mod dono da música.
         let level = chart.files.modifiers.mechanics;
-        let owner = crate::script_entry::stage_mod(&stage).or_else(|| {
-            let folder = chart.codename.as_ref().map(|c| c.folder.as_str()).filter(|f| !f.is_empty()).or(chart.files.song.as_deref())?;
-            let dir = crate::assets::find_song_dir(&crate::assets::songs_dir(), folder);
-            Some(crate::assets::mod_owners().get(crate::assets::owner_of(&dir)?)?.dir.clone())
-        });
+        let owner = crate::script_entry::stage_mod(&stage).or(song_mod).or_else(by_folder);
         let gimmick_file = owner.as_deref().map(crate::gimmicks::GimmickFile::of_mod).unwrap_or_default();
-        let followed = if chart.codename.is_some() { crate::script_entry::codename_scene(chart, &stage, level != Mechanics::Off, &gimmick_file) } else { None };
+        let follow = if chart.codename.is_some() { crate::script_entry::codename_scene } else { crate::script_entry::nightmare_scene };
+        let followed = follow(chart, &stage, level != Mechanics::Off, &gimmick_file);
         let (mut codename, pack) = followed.unzip();
+        let own_hits = pack.as_ref().is_some_and(|p| p.scripts.iter().any(|s| crate::note_fx::touches_hits(&s.1)));
         if let Some(c) = &mut codename {
             for (name, lead) in [&mut p1, &mut p2, &mut gf].into_iter().zip(&mut c.leads) {
                 if let Some(l) = lead.take() {
@@ -660,6 +729,7 @@ impl PlayScene {
                 board = board.filter(|b| !b.is_idle());
                 if let Some(c) = &mut codename {
                     handled.append(&mut c.handled);
+                    swaps.append(&mut c.setup.swaps);
                     board = Some(std::mem::take(&mut c.setup));
                 }
                 hooked.add_to(&mut board);
@@ -670,7 +740,19 @@ impl PlayScene {
             let (who, id) = crate::lua_runtime::event_values(e);
             Swap { who, id, at_ms: e.time_ms, script: OF_CHART.into() }
         });
-        let swaps: Vec<Swap> = of_chart.chain(swaps).collect();
+        let mut swaps: Vec<Swap> = of_chart.chain(swaps).collect();
+        // As skins entram depois de os scripts saberem quem é quem: para eles, nada mudou.
+        let skins = &chart.files.skins;
+        let bare = [p1.clone(), p2.clone(), gf.clone()];
+        for (who, id) in [(PLAYER, &mut p1), (OPPONENT, &mut p2), (GIRLFRIEND, &mut gf)] {
+            *id = skins.wear(who, id).unwrap_or_else(|| std::mem::take(id));
+        }
+        for s in &mut swaps {
+            s.id = skins.wear(psych_who(&s.who), &s.id).unwrap_or_else(|| std::mem::take(&mut s.id));
+        }
+        let mut cast = cast;
+        cast.board.iter_mut().for_each(|b| dress(b, skins));
+        song.pin(skins.pins());
         // Com um teto pequeno, uma música que caberia inteira numa placa comum também vai por partes.
         // O mesmo quando a sessão ou os outros programas já ocupam a placa.
         let (session, card) = (TextureStore::ledger(store).copied(), stream::card());
@@ -705,6 +787,7 @@ impl PlayScene {
         let turn = rules.as_ref().and_then(|r| r.route.as_ref()).map(|r| Turn { at_ms: conductor.ms_at_step(r.before_step), set: r.set.clone().into_iter().collect() });
         let cast = Cast { turn, set: levels.set(level), ..cast };
         let mut stage = Stage::load_cast(store, &stage, &context, &cast);
+        stage.data.setup.iter_mut().for_each(|s| dress(s, skins));
         // Um cenário montado por script próprio não aceita o que vem de fora: os golpes entram nele, as imagens não.
         if slides > 0 && stage.data.setup.as_ref().is_none_or(|s| s.props.len() < slides) {
             crate::song::warn_once(format!("[hooks] WARN música=\"{}\": o cenário `{}` já se monta sozinho; as imagens de data/{} ficam de fora", chart.name, stage.name, crate::event_hooks::FILE));
@@ -730,15 +813,15 @@ impl PlayScene {
         }
         let [bf_adjust, dad_adjust, gf_adjust] = stage.data.character_adjust;
         store.shown_in(spans(PLAYER, &p1));
-        let boyfriend = Character::load_with(&mut AdjustStore::new(store, bf_adjust), &p1, turned(PLAYER));
+        let boyfriend = load_worn(&mut AdjustStore::new(store, bf_adjust), &p1, &bare[PLAYER], turned(PLAYER));
         store.shown_in(spans(GIRLFRIEND, &gf));
         let girlfriend = if chart.has_girlfriend() {
-            Character::load_with(&mut AdjustStore::new(store, gf_adjust), &gf, turned(GIRLFRIEND))
+            load_worn(&mut AdjustStore::new(store, gf_adjust), &gf, &bare[GIRLFRIEND], turned(GIRLFRIEND))
         } else {
             Character::placeholder(&gf, CharacterData::generic(&gf), false)
         };
         store.shown_in(spans(OPPONENT, &p2));
-        let opponent = Character::load_with(&mut AdjustStore::new(store, dad_adjust), &p2, turned(OPPONENT));
+        let opponent = load_worn(&mut AdjustStore::new(store, dad_adjust), &p2, &bare[OPPONENT], turned(OPPONENT));
         store.shown_in(None);
         let mut s = Self::assemble(stage, boyfriend, girlfriend, opponent);
         let (pl, op) = (&s.icons.player, &s.icons.opponent);
@@ -803,12 +886,13 @@ impl PlayScene {
         let mut handled = handled;
         s.rings = rings;
         if let Some(c) = &codename {
-            let line_of = |i: usize| match chart.codename.as_ref()?.lines.get(i)?.seat {
+            let seats: Vec<usize> = pack.as_ref().and_then(|p| p.chart.codename.as_ref()).map(|c| c.lines.iter().map(|l| l.seat).collect()).unwrap_or_default();
+            let line_of = |i: usize| match *seats.get(i)? {
                 PLAYER => Some(Side::Player),
                 OPPONENT => Some(Side::Opponent),
                 _ => None,
             };
-            let (mut m, unknown) = Modchart::new(&c.mods, &line_of);
+            let (mut m, unused) = Modchart::new(&c.mods, &line_of);
             // Com o jogador noutra linha, as setas dela não nascem no lado de sempre.
             for l in chart.codename.iter().filter(|c| c.spots.is_some()).flat_map(|c| &c.lines) {
                 match l.seat {
@@ -817,15 +901,20 @@ impl PlayScene {
                     _ => {}
                 }
             }
-            if !unknown.is_empty() {
-                let names: Vec<&str> = unknown.iter().map(String::as_str).collect();
-                crate::song::warn_once(format!("[modchart] WARN música=\"{}\" modificadores=\"{}\" ação=ignorado", chart.name, names.join(", ")));
+            for (names, mark, why) in [(&unused.unknown, " WARN", ""), (&unused.no_lane, "", " motivo=\"a coluna não existe neste campo de quatro teclas\"")] {
+                if !names.is_empty() {
+                    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                    crate::song::warn_once(format!("[modchart]{mark} música=\"{}\" modificadores=\"{}\"{why} ação=ignorado", chart.name, names.join(", ")));
+                }
             }
             s.over_filter = c.filter.filter(|f| f.1 == Cover::All).map(|f| f.0);
+            s.hud_filter = c.filter.filter(|f| f.1 == Cover::Hud).map(|f| f.0);
             s.notes.set_shaders(c.note_fx.clone(), chart.files.calm);
-            s.live = pack.filter(|_| c.live).and_then(|p| Live::start(p, c.ids.clone(), || Box::new(crate::stage_setup::disk_art())));
+            s.never_ends = c.live && pack.as_ref().is_some_and(|p| crate::stage_setup::live::never_ends(&p.scripts));
+            s.live = pack.filter(|_| c.live).and_then(|p| Live::start(p, crate::stage_setup::live::Known { ids: c.ids.clone(), later: c.later.clone() }, || Box::new(crate::stage_setup::disk_art())));
             // Um script pode mexer nas setas só com a partida andando.
             s.modchart = Some(m).filter(|m| !m.is_empty() || s.live.is_some());
+            s.loop_limit = chart.codename.as_ref().and_then(|c| gimmick_file.song(&c.folder)?.looping?.times);
             s.load_bar_art(store, &gimmick_file.hud.art);
             for cue in &c.setup.cues {
                 if let Change::Icon(who, id) = &cue.change {
@@ -851,11 +940,21 @@ impl PlayScene {
             s.load_fonts(store, root);
         }
         // O chart manda; depois o `noteStyle`; depois o tema.
-        if let Some(own) = chart.files.arrow_skin.as_deref().and_then(|n| NoteSkin2D::load_sheet_with(store, n)) {
+        if let Some(own) = chart.files.arrow_skin.as_deref().and_then(|n| NoteSkin2D::load_sheet_with(store, crate::script_entry::noteskin_sheet(n).as_deref().unwrap_or(n))) {
             if let Some(old) = s.note_skin.replace(own) {
                 old.release(store);
             }
         }
+        // As comuns foram carregadas na ordem do menu: um mod mais abaixo com as próprias setas as recebe aqui, só na música dele.
+        let common = |f: &&str| crate::assets::find_unpinned(&format!("images/{f}")) != crate::assets::find_common(&format!("images/{f}"));
+        if s.note_skin.is_none() && crate::skins::NOTE_FILES.iter().any(|f| common(&f)) {
+            s.note_skin = Some(NoteSkin2D::load_with(store));
+        }
+        let own_strums = s.note_skin.is_some();
+        if let Some(old) = skins.strums(store, own_strums).and_then(|new| s.note_skin.replace(new)) {
+            old.release(store);
+        }
+        s._song = Some(song);
         s.script.set_song(&chart.name);
         s.fx = chart.files.song.as_deref().map(|n| SongFx::of_song(n, chart.variation.as_deref())).unwrap_or_default();
         // Personagens `-dark`: a versão normal só aparece no clarão, então só carrega onde há um.
@@ -879,7 +978,9 @@ impl PlayScene {
         }
         let hooks: Vec<std::path::PathBuf> = s.script.lua_hooks().map(std::path::Path::to_path_buf).collect();
         s.lua = LuaScripts::load(chart, &hooks);
-        crate::compat::warn_unsupported(chart, &|k| s.notes.rule(k).is_some(), &|k| handled.contains(k) || s.lua.mentions(k));
+        crate::compat::warn_unsupported(chart, &|k| s.notes.rule(k).is_some() || s.sings_kind(chart, k), &|k| handled.contains(k) || s.lua.mentions(k));
+        let song = chart.codename.as_ref().map(|c| c.folder.as_str()).filter(|f| !f.is_empty()).or(chart.files.song.as_deref()).unwrap_or(&chart.name);
+        s.note_fx = crate::note_fx::NoteFx::load(store, owner.as_deref(), song, own_hits || s.lua.any(crate::note_fx::touches_hits));
         s.apply_lua();
         s
     }
@@ -937,12 +1038,14 @@ impl PlayScene {
         self.log_memory(store, "no fim");
         self.residency.clear();
         self.stage.release(store);
+        self.guests.release(store);
         if let Some(mut g) = self.gimmicks.take() {
             g.release(store);
         }
         self.boyfriend.release(store);
         self.opponent.release(store);
         self.notes.release(store);
+        self.note_fx.release(store);
         self.spare_icons.iter_mut().for_each(|(_, i)| i.release(store));
         self.spare_characters.iter_mut().for_each(|(_, c)| c.release(store));
         self.deaths.iter_mut().for_each(|d| d.release(store));
@@ -1033,10 +1136,13 @@ impl PlayScene {
             self.first_icons[i] = id;
         }
         self.pending_sounds.clear();
+        self.rewind_to = None;
+        self.guests.clear();
         self.deaths.iter_mut().for_each(Death::reset);
         self.defeats.iter_mut().flatten().for_each(Defeat::reset);
         self.sways = [None; 3];
         self.moved = [Vec2::ZERO; 3];
+        self.muted = [false; 3];
         self.drains.clear();
         if let Some(g) = &mut self.gimmicks {
             g.reset();
@@ -1504,11 +1610,11 @@ impl PlayScene {
     /// De onde vieram as posições do elenco, para o painel F1.
     pub fn layout_source(&self) -> &'static str {
         if self.stage.data.setup.is_some() {
-            "script do cenário"
+            tr("script do cenário", "stage script")
         } else if self.stage.data.feet_positions {
-            "JSON (pés)"
+            tr("JSON (pés)", "JSON (feet)")
         } else {
-            "JSON/preset (canto)"
+            tr("JSON/preset (canto)", "JSON/preset (corner)")
         }
     }
 
@@ -1577,6 +1683,26 @@ impl PlayScene {
         }
     }
 
+    /// `zIndex` de um personagem no cenário.
+    pub fn height_of(&self, who: usize) -> i32 {
+        let slots = self.stage.data.slots.unwrap_or_default();
+        match who {
+            PLAYER => slots.boyfriend.z,
+            OPPONENT if !self.opponent_is_gf => slots.opponent.z,
+            _ => slots.girlfriend.z,
+        }
+    }
+
+    /// Evento de velocidade da dança, reconhecido pelos campos (`{target, rate}`, em beats): de um personagem ou de um prop.
+    fn bop_event(&mut self, v: &serde_json::Value) {
+        let num = |v: &serde_json::Value| v.as_f64().or_else(|| v.as_str()?.trim().parse().ok());
+        let (Some(target), Some(rate)) = (v.get("target").and_then(|t| t.as_str()), v.get("rate").and_then(num)) else { return };
+        match self.target_mut(target) {
+            Some(c) => c.set_bop(rate),
+            None => self.stage.set_layer_bop(target, rate),
+        }
+    }
+
     /// O oponente não tem arte, mas o resto do elenco tem.
     fn opponent_missing(&self) -> bool {
         self.boyfriend.has_sprite() && !self.opponent.has_sprite()
@@ -1636,6 +1762,8 @@ impl PlayScene {
             }
             // Outro personagem, que a engine não tem, é que canta esta.
             GameEvent::PlayerHit { .. } | GameEvent::OpponentHit { .. } if singer == Singer::Nobody => {}
+            GameEvent::PlayerHit { .. } if self.muted[PLAYER] => self.streak += 1,
+            GameEvent::OpponentHit { .. } if self.muted[OPPONENT] => {}
             GameEvent::PlayerHit { direction, .. } => {
                 if !kind.is_some_and(|k| self.boyfriend.sing_kind(direction, k)) {
                     self.boyfriend.sing(direction, false);
@@ -1673,6 +1801,13 @@ impl PlayScene {
             self.boyfriend.special("shootMISS");
         }
         reaction.damage
+    }
+
+    /// Quem canta as notas do tipo `kind` nesta música tem uma pose para ele.
+    fn sings_kind(&self, chart: &Chart, kind: &str) -> bool {
+        let of = |side: Side| chart.notes.iter().any(|n| n.side == side && n.kind.as_deref() == Some(kind));
+        let by = |side: Side, c: &Character| !of(side) || c.knows_kind(kind);
+        by(Side::Player, &self.boyfriend) && by(Side::Opponent, &self.opponent)
     }
 
     /// Uma nota da luta: os dois reagem, quem bate vai para a frente e a câmera treme.
@@ -1725,7 +1860,50 @@ impl PlayScene {
 
     /// Conta aos scripts como a partida está e aplica o que eles responderam. `true` = um deles encerrou a música.
     fn free_hands(&mut self) {
-        (self.hands, self.immortal) = (crate::rhythm::USUAL_HANDS, false);
+        (self.hands, self.immortal, self.stakes) = (crate::rhythm::USUAL_HANDS, false, [1.0; 2]);
+        self.asides.clear();
+    }
+
+    /// Uma nota do jogador, para os scripts que a acompanham.
+    pub fn strike(&mut self, ev: &GameEvent, kind: Option<&str>) {
+        let Some(live) = &mut self.live else { return };
+        match ev {
+            GameEvent::PlayerHit { direction, .. } | GameEvent::TrapHit { direction, .. } => live.strike(true, kind, direction.index()),
+            GameEvent::PlayerMiss { direction } | GameEvent::SustainDropped { direction } => live.strike(false, kind, direction.index()),
+            _ => {}
+        }
+    }
+
+    /// Os scripts da partida recomeçam do nada; o resto da cena não muda.
+    pub fn restart_scripts(&mut self) {
+        if let Some(l) = &mut self.live {
+            l.restart();
+        }
+        self.free_hands();
+    }
+
+    /// Para onde um script mandou a música voltar, uma vez.
+    pub fn take_rewind(&mut self) -> Option<f64> {
+        self.rewind_to.take()
+    }
+
+    /// A música voltou para `now_ms` sem ser um recomeço: quem toca cada lado, as setas e os scripts seguem como estão. O cenário
+    /// refaz o caminho dele, com o que era da montagem já no fim.
+    pub fn come_back(&mut self, now_ms: f64, chart: &Chart) {
+        let kept = (self.live.take(), self.modchart.take(), self.hands, self.immortal, std::mem::take(&mut self.drains), std::mem::take(&mut self.guests));
+        self.reset();
+        (self.live, self.modchart, self.hands, self.immortal, self.drains, self.guests) = kept;
+        if let Some(m) = &mut self.modchart {
+            m.come_back(now_ms);
+        }
+        self.next_event = chart.events.partition_point(|e| e.time_ms < now_ms);
+        if let Some(setup) = self.stage.data.setup.take() {
+            let mut track = std::mem::take(&mut self.track);
+            track.come_back(&setup.cues, now_ms, self);
+            self.track = track;
+            self.stage.data.setup = Some(setup);
+        }
+        self.guests.come_back(now_ms, &mut self.stage);
     }
 
     /// Algum script pergunta o volume da música?
@@ -1754,6 +1932,7 @@ impl PlayScene {
         if !open {
             // Sem o script ninguém devolveria o lado.
             self.live = None;
+            self.guests.clear();
             self.free_hands();
         }
         let mut over = false;
@@ -1776,12 +1955,46 @@ impl PlayScene {
                 }
                 Reply::Hands(auto) if open => self.hands = auto,
                 Reply::Mortal(can_die) if open => self.immortal = !can_die,
-                Reply::Hands(_) | Reply::Mortal(_) => {}
+                Reply::Stakes(s) if open => self.stakes = s,
+                Reply::Hands(_) | Reply::Mortal(_) | Reply::Stakes(_) => {}
                 Reply::PropFx(i, fx) => self.stage.set(&Change::PropFx(i, fx), [fx.force, 0.0], 1.0),
+                Reply::Guest { key, prop, above } => {
+                    let slots = self.stage.data.slots.as_ref();
+                    let place = match above {
+                        Above::Nothing => (i32::MIN, true),
+                        Above::Prop(i) => (self.stage.data.layers.get(i).map_or(i32::MAX, |l| l.z), false),
+                        Above::Cast(who) => (slots.map_or(i32::MAX, |s| [s.boyfriend.z, s.opponent.z, s.girlfriend.z][who.min(2)]), true),
+                    };
+                    self.guests.arrive(key, *prop, place);
+                }
+                Reply::GuestText(key, t) => self.guests.retext(key, t),
+                Reply::Move(On::Scene, cue) => {
+                    // Uma que não leva tempo já chega com um quadro de atraso: vale de uma vez.
+                    self.asides.retain(|a| !crate::stage_setup::same_target(&a.0.change, &cue.change));
+                    if let Some(from) = Target::start(self, &cue) {
+                        Target::set(self, &cue.change, from, cue.progress(song_ms));
+                        if !cue.is_over(song_ms) {
+                            self.asides.push((cue, from));
+                        }
+                    }
+                }
+                Reply::Move(on, cue) => {
+                    if let (On::Prop(_), Some(setup)) = (on, &self.stage.data.setup) {
+                        self.track.let_go(setup.branch.as_ref().filter(|_| self.turned).map_or(&setup.cues, |b| &b.1), &cue.change);
+                    }
+                    self.guests.change(on, cue, &mut self.stage);
+                }
+                Reply::Rewind(to) => self.rewind_to = Some(to),
                 Reply::Screen(c, fx, k) => self.screen_fx[c as usize][fx as usize] = k,
             }
         }
         self.replies = all;
+        for (cue, from) in std::mem::take(&mut self.asides) {
+            Target::set(self, &cue.change, from, cue.progress(song_ms));
+            if !cue.is_over(song_ms) {
+                self.asides.push((cue, from));
+            }
+        }
         over
     }
 
@@ -1890,6 +2103,9 @@ impl PlayScene {
                 }
                 _ => {
                     self.suffix_event(&ev.value);
+                    if ev.kind.to_lowercase().contains("bop") {
+                        self.bop_event(&ev.value);
+                    }
                     self.follow_event(chart, ev);
                     if ev.value.get("value1").is_some() {
                         let (v1, v2) = crate::lua_runtime::event_values(ev);
@@ -2104,6 +2320,9 @@ impl PlayScene {
         if self.dance_step != Some(step) {
             self.dance_step = Some(step);
             self.stage.on_step(step);
+            for c in self.characters_mut() {
+                c.on_step(step);
+            }
         }
         let new_step = song_ms >= 0.0 && self.last_step != Some(step);
         if new_step {
@@ -2113,7 +2332,11 @@ impl PlayScene {
         // O tempo dos efeitos é o da música: pausada, eles param.
         let passed = ((song_ms - self.song_ms) / 1000.0).clamp(0.0, 0.25) as f32;
         self.stage.calm = self.script.calm;
-        self.fx_time.iter_mut().flatten().zip(self.fx_pace.iter().flatten()).for_each(|(t, p)| *t += passed * p.speed);
+        for (time, pace) in self.fx_time.iter_mut().zip(&self.fx_pace) {
+            for ((t, p), fx) in time.iter_mut().zip(pace).zip(ScreenFx::ALL) {
+                *t = if fx.on_the_clock() { p.base + (song_ms / 1000.0) as f32 * p.speed } else { *t + passed * p.speed };
+            }
+        }
         self.song_ms = song_ms;
         self.follow_cues(song_ms);
         self.drift = std::array::from_fn(|who| self.moved[who] + vec2(0.0, self.hops[who]) + self.sways[who].map_or(Vec2::ZERO, |s| s.at(song_ms).into()));
@@ -2152,6 +2375,7 @@ impl PlayScene {
         }
         self.stage.set_song_ms(song_ms);
         self.stage.update(dt);
+        self.guests.step(dt, song_ms, &mut self.stage);
         self.update_fx(dt, song_ms, crochet, true);
         let length = chart.notes.last().map_or(0.0, |n| n.end_ms());
         self.progress = if length > 0.0 { (song_ms / length).clamp(0.0, 1.0) as f32 } else { 0.0 };
@@ -2228,6 +2452,18 @@ impl PlayScene {
         }
     }
 
+    /// Ajuste de cor que um script põe só no HUD. Quem não tem um não mexe no que já houver.
+    pub(crate) fn tint_hud(&mut self, adjust: Option<crate::color_adjust::ColorAdjust>) {
+        if adjust.is_some() {
+            self.hud_filter = adjust;
+        }
+    }
+
+    /// Um script pôs a vida num valor (0 a 2).
+    pub fn ask_health(&mut self, health: f64) {
+        self.asked_health = Some(health).filter(|h| h.is_finite());
+    }
+
     pub fn hud_zoom(&self) -> f32 {
         self.camera.hud_zoom
     }
@@ -2258,6 +2494,7 @@ impl PlayScene {
         }
         self.render_fade(out, 0);
         self.stage.render_screen_layers(out, &self.camera);
+        self.guests.render_on_screen(out, &self.camera, false);
         if let Some(filter) = &self.stage.data.camera_filter {
             filter.draw_filter(out);
         }
@@ -2271,14 +2508,90 @@ impl PlayScene {
         }
     }
 
+    /// Os props até a altura `to`, a partir da camada `from.0`, com os que as teclas criaram no meio deles. Devolve de onde continuar.
+    fn render_props(&self, out: &mut RenderList, from: (usize, Option<(i32, bool)>), to: (i32, bool)) -> (usize, Option<(i32, bool)>) {
+        let mut next = from.0;
+        for (z, s) in self.guests.world(from.1, to) {
+            next = self.stage.render_layers_until(out, &self.camera, next, z);
+            s.render_layers_until(out, &self.camera, 0, i32::MAX);
+        }
+        for show in [&self.show, &self.acts].into_iter().flatten() {
+            for (z, i) in show.between(from.1, to) {
+                next = self.stage.render_layers_until(out, &self.camera, next, z);
+                show.draw_world(out, i, self);
+            }
+        }
+        (self.stage.render_layers_until(out, &self.camera, next, to.0), Some(to))
+    }
+
+    /// O que fica entre as notas e a barra de vida.
+    pub fn render_over_notes(&self, out: &mut RenderList) {
+        self.stage.render_on_screen(out, &self.camera, true);
+        self.guests.render_on_screen(out, &self.camera, true);
+    }
+
+    pub fn covers_notes(&self) -> bool {
+        self.stage.covers_notes() || self.guests.covers_notes()
+    }
+
+    /// O que as teclas criaram nesta partida.
+    pub fn guests(&self) -> &crate::stage_setup::guests::Guests {
+        &self.guests
+    }
+
+    fn has_effects(&self, cover: Cover) -> bool {
+        self.screen_fx[cover as usize].iter().any(|k| *k > 0.0)
+    }
+
+    /// Os efeitos que ficam entre o cenário e os personagens.
+    fn render_behind(&self, out: &mut RenderList) {
+        out.view(View::screen(out.logical()));
+        self.render_effects(out, Cover::Behind);
+        out.view(self.camera.view());
+    }
+
     fn render_effects(&self, out: &mut RenderList, cover: Cover) {
         let c = cover as usize;
         for fx in FX_ORDER {
+            // O preto e branco do HUD já foi posto em cada peça.
+            if cover == Cover::Hud && fx == ScreenFx::Gray {
+                continue;
+            }
             // O que pulsa fica de fora com as luzes piscando desligadas.
             if !matches!(fx, ScreenFx::Split | ScreenFx::Blocks) || !self.script.calm {
                 let i = fx as usize;
-                fx.render_at(out, self.screen_fx[c][i], self.fx_time[c][i], self.fx_pace[c][i].kind);
+                let mut pace = self.fx_pace[c][i];
+                if pace.area[2] > 0.0 {
+                    // O pano não anda com a câmera, mas cresce com ela, em volta do meio da tela.
+                    let ([x, y, w, h], z) = (pace.area, self.camera.zoom);
+                    let [cx, cy] = [crate::render::VIRTUAL_W / 2.0, VIRTUAL_H / 2.0];
+                    pace.area = [cx + (x - cx) * z, cy + (y - cy) * z, w * z, h * z];
+                }
+                fx.render_at(out, self.screen_fx[c][i], self.fx_time[c][i], pace);
             }
+        }
+    }
+
+    /// Os efeitos que são só do HUD, que ocupa a lista daqui (`from`) até o fim. O HUD não tem uma imagem própria: eles valem nos
+    /// retângulos em volta das peças dele, com o pedaço de cenário que estiver atrás. Preto e branco é exato, peça por peça.
+    pub fn render_on_hud(&self, out: &mut RenderList, from: usize) {
+        let fx = &self.screen_fx[Cover::Hud as usize];
+        out.gray_since(from, fx[ScreenFx::Gray as usize]);
+        let others = fx.iter().enumerate().any(|(i, k)| i != ScreenFx::Gray as usize && *k > 0.0);
+        if !others && self.hud_filter.is_none() {
+            return;
+        }
+        let (areas, n) = out.areas_since(from);
+        out.view(View::screen(out.logical()));
+        for a in &areas[..n] {
+            out.clip(Some(*a));
+            if let Some(f) = &self.hud_filter {
+                f.draw_filter(out);
+            }
+            self.render_effects(out, Cover::Hud);
+        }
+        if n > 0 {
+            out.clip(None);
         }
     }
 
@@ -2292,6 +2605,14 @@ impl PlayScene {
             f.draw_filter(out);
         }
         self.render_effects(out, Cover::All);
+    }
+
+    /// Os sprites que cobrem também o HUD, com ele já desenhado.
+    pub fn render_top_layers(&self, out: &mut RenderList) {
+        if self.stage.data.layers.iter().any(|l| l.over_hud) {
+            out.view(View::screen(out.logical()));
+            self.stage.render_over_hud(out, &self.camera);
+        }
     }
 
     /// O `camera.fade` que cobre também o HUD: por cima dele, com a câmera da tela.
@@ -2327,25 +2648,32 @@ impl PlayScene {
                 (Some(&self.opponent), op_slot, op_z, OPPONENT),
             ];
             order.sort_by_key(|o| o.2); // estável e, com 3 itens, sem alocar
-            let mut next = 0;
+            let mut next = (0, None);
+            let mut behind = self.has_effects(Cover::Behind);
             for (c, slot, z, who) in order {
                 let Some(c) = c else { continue };
-                next = self.stage.render_layers_until(out, &self.camera, next, z);
+                next = self.render_props(out, next, (z, false));
+                if std::mem::take(&mut behind) {
+                    self.render_behind(out);
+                }
                 let hidden = std::ptr::eq(c, &self.boyfriend) && self.cans.as_ref().is_some_and(|c| c.hides_player(HURT_SECS));
                 if !hidden {
                     self.render_slot(out, c, slot, who);
                 }
             }
             if let Some(c) = &self.cans {
-                next = self.stage.render_layers_until(out, &self.camera, next, c.z);
+                next = self.render_props(out, next, (c.z, false));
                 c.render(out);
             }
-            self.stage.render_layers_until(out, &self.camera, next, i32::MAX);
+            self.render_props(out, next, (i32::MAX, true));
             self.render_encounter(out);
             self.end_world(out);
             return;
         }
         self.stage.render_layers(out, &self.camera, false);
+        if self.has_effects(Cover::Behind) {
+            self.render_behind(out);
+        }
         if let Some(gf) = &self.girlfriend {
             // FNF antigo: scroll 0.95 na GF; v0.8: o que o stage disser.
             let scroll = self.scrolls[GIRLFRIEND].unwrap_or(self.stage.data.girlfriend_scroll);
@@ -2375,6 +2703,9 @@ impl PlayScene {
 
 impl Target for PlayScene {
     fn start(&mut self, cue: &Cue) -> Option<[f32; 2]> {
+        if self.guests.owns(&cue.change) {
+            return None;
+        }
         match &cue.change {
             Change::Zoom(_) => {
                 self.zoom_tween = None;
@@ -2432,6 +2763,16 @@ impl Target for PlayScene {
             Change::Hud(_) => Some([self.hud_alpha, 0.0]),
             Change::ZoomBy(_) => Some([self.camera.by, 0.0]),
             Change::LookBy(_) => Some(self.look_by.into()),
+            Change::Wear(who, id) => {
+                self.change_character(*who, id);
+                None
+            }
+            Change::Mute(who, on) => {
+                if let Some(m) = self.muted.get_mut(*who) {
+                    *m = *on;
+                }
+                None
+            }
             Change::Icon(who, id) => {
                 self.set_icon(if *who == PLAYER { Side::Player } else { Side::Opponent }, id);
                 None
@@ -2439,9 +2780,9 @@ impl Target for PlayScene {
             Change::HudAlpha(..) | Change::HudMove(..) | Change::HudSize(..) | Change::HudFlip(_) | Change::BarColors(_) | Change::Margin(_) | Change::MarginPulse(_) => self.hud_look.start(&cue.change),
             Change::CharAlpha(who, _) => self.character_mut(*who).map(|c| [c.alpha, 0.0]),
             Change::Screen(c, fx, _) => Some([self.screen_fx[*c as usize][*fx as usize], 0.0]),
-            Change::ScreenPace(c, fx, pace) => {
-                self.fx_pace[*c as usize][*fx as usize] = *pace;
-                None
+            Change::ScreenPace(c, fx, _) => {
+                self.fx_from[*c as usize][*fx as usize] = self.fx_pace[*c as usize][*fx as usize];
+                Some([0.0; 2])
             }
             Change::CharFx(who, to) => self.char_fx.get(*who).map(|c| [c.start(to), 0.0]),
             Change::CharTint(who, _) => {
@@ -2509,6 +2850,12 @@ impl Target for PlayScene {
                     c.alpha = mix(from[0], *a, k);
                 }
             }
+            Change::ScreenPace(c, fx, to) => {
+                let from = self.fx_from[*c as usize][*fx as usize];
+                // Quem vem do nada não tem de onde andar.
+                let k = if from == FxPace::default() || from.kind != to.kind { 1.0 } else { k };
+                self.fx_pace[*c as usize][*fx as usize] = from.toward(**to, k);
+            }
             Change::Screen(c, fx, v) => self.screen_fx[*c as usize][*fx as usize] = mix(from[0], *v, k),
             Change::CharFx(who, to) => {
                 let now = self.song_ms;
@@ -2544,7 +2891,7 @@ impl Target for PlayScene {
 /// Em que ordem os efeitos de tela entram: os que torcem a imagem antes dos que a tingem, e a neve por cima de tudo.
 const FX_ORDER: [ScreenFx; ScreenFx::COUNT] = [
     ScreenFx::Fireflies, ScreenFx::Blur, ScreenFx::Heat, ScreenFx::Wave, ScreenFx::Blocks, ScreenFx::Gray, ScreenFx::Green, ScreenFx::Lines, ScreenFx::Vignette, ScreenFx::Split,
-    ScreenFx::Snow,
+    ScreenFx::Snow, ScreenFx::Pixels,
 ];
 
 /// Personagens a mais que uma música pode carregar.
@@ -2556,7 +2903,7 @@ const OF_CHART: &str = "chart";
 pub(crate) const CHANGE_CHARACTER: &str = "Change Character";
 
 /// De quem a Psych fala num evento: nome ou número (0 = jogador, 1 = oponente, 2 = GF).
-fn psych_who(s: &str) -> usize {
+pub(crate) fn psych_who(s: &str) -> usize {
     match s.trim().to_lowercase().as_str() {
         "gf" | "girlfriend" | "2" => GIRLFRIEND,
         "dad" | "opponent" | "1" => OPPONENT,

@@ -19,6 +19,8 @@ use std::path::{Path, PathBuf};
 #[cfg(not(test))]
 use std::sync::atomic::{AtomicU8, Ordering};
 
+use crate::dialogue_lang::DialogueLanguage;
+
 pub const SETTINGS_FILE: &str = "settings.json";
 pub const SAVE_FILE: &str = "scores.json";
 pub const MODS_FILE: &str = "mods.json";
@@ -108,6 +110,12 @@ pub struct Settings {
     pub flashing_lights: bool,
     /// Zoom da câmera/HUD no beat.
     pub camera_zoom: bool,
+    /// Quanto dos efeitos de nota ([`crate::note_fx`]) aparece.
+    pub note_effects: crate::note_fx::Level,
+    /// Transição por adesivos ([`crate::stickers`]): vazio = automática, `off` ou o id de um pacote.
+    pub stickers: String,
+    /// Qual tela de título ([`crate::branding`]).
+    pub title_screen: crate::branding::TitleLook,
     /// Volume geral, 0..=100.
     pub volume: u8,
     pub show_fps: bool,
@@ -117,6 +125,8 @@ pub struct Settings {
     /// disco sem ninguém escolher: não é lida.
     #[serde(rename = "screen_language")]
     pub language: Language,
+    /// Idioma das falas dos mods ([`crate::dialogue_lang`]). Inglês = a fala original.
+    pub dialogue_language: DialogueLanguage,
     /// Tela cheia (F11 alterna em qualquer tela).
     pub fullscreen: bool,
     /// Teclas das mecânicas dos mods ([`crate::mechanics`]).
@@ -124,6 +134,8 @@ pub struct Settings {
     pub dodge_key: ActionKey,
     #[serde(deserialize_with = "ActionKey::attack")]
     pub attack_key: ActionKey,
+    /// Skins de personagem e de setas ([`crate::skins`]).
+    pub skins: crate::skins::SkinChoice,
     /// Regras da partida que o jogador mudou.
     pub modifiers: ModifierSet,
     /// Servidor de lobby e identidade ([`crate::online`]).
@@ -141,14 +153,19 @@ impl Default for Settings {
             scroll_speed: 0.0,
             flashing_lights: true,
             camera_zoom: true,
+            note_effects: crate::note_fx::Level::Full,
+            stickers: String::new(),
+            title_screen: Default::default(),
             volume: 100,
             show_fps: false,
             show_memory: false,
             show_build: false,
             language: Language::English,
+            dialogue_language: DialogueLanguage::English,
             fullscreen: true,
             dodge_key: ActionKey::Space,
             attack_key: ActionKey::LeftShift,
+            skins: Default::default(),
             modifiers: ModifierSet::default(),
             online: OnlineConfig::default(),
         }
@@ -158,7 +175,8 @@ impl Default for Settings {
 impl Settings {
     /// Volume linear 0..=1.
     pub fn volume_linear(&self) -> f32 {
-        self.volume.min(100) as f32 / 100.0
+        let volume = HANDED.with_borrow(|h| h.as_ref().filter(|h| h.before.volume != h.after.volume).map_or(self.volume, |h| h.after.volume));
+        volume.min(100) as f32 / 100.0
     }
 
     /// Velocidade efetiva para um chart.
@@ -207,11 +225,84 @@ impl Settings {
     pub fn load() -> Self {
         let s: Self = storage::read(&config_dir().join(SETTINGS_FILE), Self::read).unwrap_or_default();
         s.language.apply();
+        s.dialogue_language.apply();
+        // O processo filho do host wgpu só tem uma música: a outra tela não é dele.
+        if std::env::var_os("MOONLUA_WGPU_HOST").is_none_or(|v| v.is_empty() || v == "0") {
+            crate::stickers::configure(&s.stickers);
+            s.title_screen.apply();
+        }
         s
     }
 
     pub fn save(&self) {
-        let _ = write_file(SETTINGS_FILE, &serde_json::to_string_pretty(self).unwrap_or_default());
+        let newest = handed(self);
+        let _ = write_file(SETTINGS_FILE, &serde_json::to_string_pretty(newest.as_ref().unwrap_or(self)).unwrap_or_default());
+    }
+}
+
+/// Opções mudadas na pausa de uma partida do macroquad.
+///
+/// O laço de lá tem a cópia dele e só a empresta para leitura. O que muda durante a música fica aqui, e quem está na biblioteca lê por cima
+/// da cópia velha ([`handed`]) até uma tela que a recebe para mudar a pôr em dia ([`catch_up`]). No `wgpu-backend` o host recebe as
+/// opções novas direto ([`crate::play::PlayState::take_settings`]), e isto fica vazio. Tudo corre na thread da janela.
+struct Handed {
+    before: Settings,
+    after: Settings,
+    /// A tela cheia que o laço pediu por último: o F11 mexe na cópia dele.
+    asked: Option<bool>,
+}
+
+thread_local! {
+    static HANDED: std::cell::RefCell<Option<Handed>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Deixa `after` no lugar de `before`, a cópia que ninguém daqui pode mudar.
+pub fn hand_over(before: &Settings, after: &Settings) {
+    HANDED.with_borrow_mut(|h| {
+        let asked = h.as_ref().and_then(|h| h.asked);
+        *h = Some(Handed { before: before.clone(), after: after.clone(), asked });
+    });
+}
+
+/// `mine` com o que mudou na pausa por cima. `None` = nada mudou.
+pub fn handed(mine: &Settings) -> Option<Settings> {
+    HANDED.with_borrow(|h| h.as_ref().map(|h| h.over(mine)))
+}
+
+/// Põe `mine` em dia. Daqui em diante ela é a que vale. `true` = tinha o que mudar.
+pub fn catch_up(mine: &mut Settings) -> bool {
+    let Some(h) = HANDED.take() else { return false };
+    *mine = h.over(mine);
+    true
+}
+
+/// As luzes piscantes que valem, quando a cópia do laço diz `mine`.
+pub fn flashing_lights(mine: bool) -> bool {
+    HANDED.with_borrow(|h| h.as_ref().filter(|h| h.before.flashing_lights != h.after.flashing_lights).map_or(mine, |h| h.after.flashing_lights))
+}
+
+/// A tela cheia que a janela deve ter, quando o laço pede `asked`.
+pub fn wanted_fullscreen(asked: bool) -> bool {
+    HANDED.with_borrow_mut(|h| {
+        let Some(h) = h else { return asked };
+        if h.asked.replace(asked).is_some_and(|old| old != asked) {
+            // F11: troca o que está na tela, e não o que a cópia velha diz.
+            h.after.fullscreen = !h.after.fullscreen;
+        }
+        h.after.fullscreen
+    })
+}
+
+impl Handed {
+    fn over(&self, mine: &Settings) -> Settings {
+        let fields = |s: &Settings| serde_json::to_value(s).ok().and_then(|v| if let serde_json::Value::Object(m) = v { Some(m) } else { None }).unwrap_or_default();
+        let (before, after, mut out) = (fields(&self.before), fields(&self.after), fields(mine));
+        for (k, v) in after.into_iter().filter(|(k, v)| before.get(k) != Some(v)) {
+            out.insert(k, v);
+        }
+        let mut s = serde_json::from_value(out.into()).unwrap_or_else(|_| mine.clone());
+        s.fullscreen = self.after.fullscreen;
+        s
     }
 }
 
@@ -321,6 +412,26 @@ mod tests {
         assert_eq!(one, Settings { downscroll: true, offset_ms: 40, flashing_lights: false, ..Default::default() });
         let all = Settings { language: Language::Portuguese, flashing_lights: false, offset_ms: -35, volume: 30, show_fps: true, show_memory: true, show_build: true, ..Default::default() };
         assert_eq!(Settings::from_json(&serde_json::to_string_pretty(&all).unwrap()), all);
+    }
+
+    #[test]
+    fn what_changes_in_the_pause_reaches_the_copy_nobody_could_change() {
+        let mut mine = Settings { fullscreen: false, volume: 80, ..Settings::default() };
+        assert!(handed(&mine).is_none() && !catch_up(&mut mine) && wanted_fullscreen(true));
+        let new = Settings { offset_ms: 12, volume: 30, downscroll: true, ..mine.clone() };
+        hand_over(&mine, &new);
+        assert_eq!((handed(&mine), mine.volume_linear(), new.volume_linear()), (Some(new.clone()), 0.3, 0.3));
+        // F11 no laço: a cópia dele muda, e a janela acompanha.
+        assert!(!wanted_fullscreen(false) && wanted_fullscreen(true) && wanted_fullscreen(true));
+        mine.fullscreen = true;
+        assert!(catch_up(&mut mine));
+        assert_eq!(mine, Settings { fullscreen: true, ..new });
+        assert!(handed(&mine).is_none() && !catch_up(&mut mine));
+        // Ligada na pausa, com a cópia velha desligada: o F11 seguinte desliga.
+        let old = Settings { fullscreen: false, ..Settings::default() };
+        hand_over(&old, &Settings { fullscreen: true, ..old.clone() });
+        assert!(wanted_fullscreen(false) && !wanted_fullscreen(true) && wanted_fullscreen(false));
+        catch_up(&mut mine);
     }
 
     #[test]

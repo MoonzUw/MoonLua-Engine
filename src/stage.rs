@@ -161,6 +161,9 @@ pub struct StageLayer {
     pub screen: bool,
     #[serde(skip)]
     pub over_notes: bool,
+    /// Por cima também do HUD.
+    #[serde(skip)]
+    pub over_hud: bool,
     #[serde(skip)]
     pub mirror: Option<crate::stage_setup::Mirror>,
     /// Parte de um personagem ([`Host`]).
@@ -178,6 +181,8 @@ pub struct StageLayer {
     /// Barra que enche, no lugar do retângulo.
     #[serde(skip)]
     pub bar: Option<crate::stage_setup::Bar>,
+    /// Aparece só até esta coluna da imagem ([`crate::stage_setup::SetupProp::cut`]).
+    pub cut: Option<f32>,
 }
 
 /// Palco do V-Slice para músicas cujo cenário é de um pacote que não está instalado, do melhor para o mais simples.
@@ -267,10 +272,12 @@ impl StageLayer {
             motion: Motion::default(),
             screen: false,
             over_notes: false,
+            over_hud: false,
             mirror: None, owner: None, grid: None,
             text: None,
             video_size: None,
             bar: None,
+            cut: None,
         }
     }
 
@@ -319,10 +326,10 @@ impl StageLayer {
         l.dance_every = p.dance_every;
         (l.angle, l.text) = (p.angle, p.text.clone());
         l.video_size = p.video.as_ref().map(|v| v.size);
-        (l.bar, l.adjust) = (p.bar, p.adjust);
+        (l.bar, l.cut, l.adjust) = (p.bar, p.cut, p.adjust);
         if p.screen {
             (l.screen, l.scroll) = (true, [1.0, 1.0]);
-            (l.over_notes, l.mirror) = (p.over_notes, p.mirror);
+            (l.over_notes, l.over_hud, l.mirror) = (p.over_notes, p.over_hud, p.mirror);
         }
         let anim = |name: &str, a: &SetupAnim| LayerAnim {
             name: name.into(),
@@ -684,10 +691,12 @@ fn psych_object(o: &serde_json::Value, after_chars: bool) -> StageLayer {
         motion: Motion::default(),
         screen: false,
         over_notes: false,
+        over_hud: false,
         mirror: None, owner: None, grid: None,
         text: None,
         video_size: None,
         bar: None,
+        cut: None,
     };
     match s("type").as_str() {
         "sprite" => l.image = s("image"),
@@ -991,10 +1000,12 @@ impl StageData {
                     motion: Motion::default(),
                     screen: false,
                     over_notes: false,
+                    over_hud: false,
                     mirror: None, owner: None, grid: None,
                     text: None,
                     video_size: None,
                     bar: None,
+                    cut: None,
                     stage_matrix: p.atlas_settings.is_some_and(|s| s["applyStageMatrix"].as_bool() == Some(true)),
                 }
             })
@@ -1131,12 +1142,15 @@ impl StageData {
     /// sprites deles.
     fn apply_board(&mut self, name: &str, board: Option<&StageSetup>) {
         // Cenário da Codename: as camadas do XML já vêm junto com o que os scripts põem entre elas.
-        if let Some((b, order)) = board.and_then(|b| Some((b, b.whole?))).filter(|_| self.codename && self.setup.is_none()) {
+        if let Some((b, order)) = board.and_then(|b| Some((b, b.whole?)))
+            .filter(|_| (self.codename || self.slots.is_none()) && self.setup.is_none())
+        {
+            self.night_slots();
             self.layers = b.props.iter().map(StageLayer::from_setup).collect();
             if let Some(s) = &mut self.slots {
                 (s.boyfriend.z, s.opponent.z, s.girlfriend.z) = (order[0], order[1], order[2]);
             }
-            eprintln!("[stage] `{name}`: montado pelos scripts da Codename ({} props, {} mudanças)", b.props.len(), b.cues.len());
+            eprintln!("[stage] `{name}`: montado pelos scripts soltos do mod ({} props, {} mudanças)", b.props.len(), b.cues.len());
             self.setup = Some(Box::new(StageSetup { zoom: self.default_zoom, ..b.clone() }));
             return;
         }
@@ -1164,6 +1178,16 @@ impl StageData {
         }
         eprintln!("[stage] `{name}`: montado pelos scripts Lua ({} props, {} mudanças)", b.props.len(), b.cues.len());
         self.setup = Some(Box::new(b));
+    }
+
+    /// Um cenário da Psych passa a ter uma altura para cada personagem entre as camadas, na ordem de lá: espectador, oponente, jogador.
+    pub(crate) fn night_slots(&mut self) {
+        if self.slots.is_none() {
+            let mut s = CharSlots::default();
+            (s.girlfriend.z, s.opponent.z, s.boyfriend.z) = (1, 2, 3);
+            s.girlfriend.scroll = self.girlfriend_scroll;
+            self.slots = Some(s);
+        }
     }
 
     /// Decide a GF de um cenário com [`optional_gf`](Self::optional_gf): sem GF na música, fica escondida.
@@ -1272,7 +1296,7 @@ impl StageData {
     /// JSON do stage exato `name`: `data/stages/<nome>.json` (v0.8) ou `stages/<nome>.json` (Psych) do mod de maior
     /// prioridade (ou do jogo), com os remendos `_merge/` dos mods ativos por cima, como nos personagens.
     /// Um JSON da Psych sem `layers` de um stage chamado `stage` herda as camadas embutidas.
-    fn find_json(name: &str) -> Option<Self> {
+    pub(crate) fn find_json(name: &str) -> Option<Self> {
         for rel in [format!("data/stages/{name}.json"), format!("stages/{name}.json")] {
             let Some(path) = assets::find_asset(&rel) else { continue };
             match crate::assets::read_text(&path).map_err(|e| e.to_string()).and_then(|t| {
@@ -1718,6 +1742,15 @@ impl Stage {
         self.data.layers.iter().position(|l| l.name == name)
     }
 
+    /// Tamanho de um quadro da camada `i`, sem escala.
+    pub fn layer_size(&self, i: usize) -> Option<[f32; 2]> {
+        match self.graphics.get(i)?.as_ref()? {
+            LayerGraphic::Texture(t) => Some([t.w, t.h]),
+            LayerGraphic::Sparrow(sp) => sp.atlas.frame_clamped(0).map(|f| f.logical_size().into()),
+            LayerGraphic::Animate(_, (a, b)) => Some((*b - *a).into()),
+        }
+    }
+
     /// Toca uma animação de um prop animado. `false` se não existir.
     pub fn play_layer_anim(&mut self, layer: &str, anim: &str) -> bool {
         let Some(i) = self.layer_index(layer) else { return false };
@@ -1742,6 +1775,14 @@ impl Stage {
         }
     }
 
+    /// `danceEvery` de um prop animado, mudado no meio da música. 0 = para.
+    pub fn set_layer_bop(&mut self, layer: &str, beats: f64) {
+        let Some(i) = self.layer_index(layer) else { return };
+        let mut l = self.data.layers[i].clone();
+        l.dance_every = if beats.is_finite() { beats.max(0.0) as f32 } else { return };
+        self.dances[i] = LayerDance::new(&l, "");
+    }
+
     /// Troca a dança de um prop pela versão com sufixo (`danceLeft-scared`), se ele a tiver.
     pub fn set_dance_suffix(&mut self, layer: &str, suffix: &str) {
         if let Some(i) = self.layer_index(layer) {
@@ -1754,7 +1795,14 @@ impl Stage {
         self.states.fill(LayerState::default());
         (self.clock, self.song_ms) = (0.0, 0.0);
         self.rewind();
-        self.dances.iter_mut().flatten().for_each(|d| d.right = false);
+        for (d, l) in self.dances.iter_mut().zip(&self.data.layers) {
+            // Um evento pode ter mudado a velocidade, e até parado a dança.
+            let own = LayerDance::new(l, "");
+            if d.as_ref().map(|d| d.every_steps) != own.as_ref().map(|d| d.every_steps) {
+                *d = own;
+            }
+            d.iter_mut().for_each(|d| d.right = false);
+        }
     }
 
     /// Cenário de `setup` com folhas de mentira: `frames` quadros por animação.
@@ -1966,13 +2014,23 @@ impl Stage {
 
     /// Alguma camada fica entre as notas e a barra de vida?
     pub fn covers_notes(&self) -> bool {
-        self.data.layers.iter().any(|l| l.screen && l.over_notes)
+        self.data.layers.iter().any(|l| l.screen && l.over_notes && !l.over_hud)
     }
 
     /// As camadas da tela de um dos lados das notas.
     pub fn render_on_screen(&self, out: &mut RenderList, cam: &StageCamera, over_notes: bool) {
         for i in 0..self.data.layers.len() {
-            if self.data.layers[i].screen && self.data.layers[i].over_notes == over_notes {
+            let l = &self.data.layers[i];
+            if l.screen && !l.over_hud && l.over_notes == over_notes {
+                self.render_layer(out, cam, i);
+            }
+        }
+    }
+
+    /// As camadas que cobrem até o HUD.
+    pub fn render_over_hud(&self, out: &mut RenderList, cam: &StageCamera) {
+        for i in 0..self.data.layers.len() {
+            if self.data.layers[i].screen && self.data.layers[i].over_hud {
                 self.render_layer(out, cam, i);
             }
         }
@@ -2077,6 +2135,9 @@ impl Stage {
                 // Quadro lógico (sem o trim): o centro não treme de um quadro para o outro.
                 let size = sp.frame().logical_size();
                 sp.draw_blend(out, corner(size), scale, color, layer.flip_x, layer.blend);
+                if let Some(cut) = layer.cut {
+                    out.cut_since(start, pos.x + st.fill.unwrap_or(cut) * scale.x.abs());
+                }
                 center(size)
             }
             (Some(LayerGraphic::Animate(a, (min, max))), _) => {
@@ -2250,7 +2311,7 @@ impl Target for Stage {
             Change::PropAngle(p, _) => Some([self.states.get(*p)?.angle.unwrap_or(self.data.layers.get(*p)?.angle), 0.0]),
             Change::PropTint(p, _) => Some([crate::stage_setup::pack(self.states.get(*p)?.color.unwrap_or(self.data.layers.get(*p)?.color)), 0.0]),
             Change::PropScale(p, _) => Some(self.states.get(*p)?.scale.unwrap_or(self.data.layers.get(*p)?.scale)),
-            Change::PropBar(p, _) => Some([self.states.get(*p)?.fill.unwrap_or(self.data.layers.get(*p)?.bar?.value), 0.0]),
+            Change::PropBar(p, _) => Some([self.states.get(*p)?.fill.or_else(|| { let l = self.data.layers.get(*p)?; l.bar.map(|b| b.value).or(l.cut) })?, 0.0]),
             Change::PropFx(p, to) => Some([self.states.get(*p)?.fx.start(to), 0.0]),
             Change::PropPlay(p, anim, first) => {
                 self.play_layer_at(*p, anim, cue.at_ms, *first);

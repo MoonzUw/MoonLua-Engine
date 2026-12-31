@@ -85,8 +85,8 @@ impl Worker {
         let file = file.map(|f| SessionFile::new(f, &cfg.app_id));
         let session = match file.as_ref().and_then(SessionFile::load) {
             Some(s) => {
-                let who = if s.user.is_empty() { "ao Newgrounds".into() } else { format!("como @{}", s.user) };
-                board.lock().unwrap_or_else(PoisonError::into_inner).set_account(Account::Connecting, format!("Conectando {who}..."));
+                let status = if s.user.is_empty() { "Conectando ao Newgrounds...".to_owned() } else { format!("Conectando como @{}...", s.user) };
+                board.lock().unwrap_or_else(PoisonError::into_inner).set_account(Account::Connecting, status);
                 Session::Check(s.session_id)
             }
             None => Session::Off,

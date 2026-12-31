@@ -104,7 +104,7 @@ impl World<'_> {
     pub(super) fn init_of(&mut self, id: usize) {
         let Kind::Script(c) = &self.objs[id].kind else { return };
         for (name, e) in &c.clone().vars {
-            let v = self.eval(id, e, &mut Locals::new());
+            let v = self.eval(id, e, &mut Locals::default());
             self.objs[id].fields.insert(name.clone(), v);
         }
     }
@@ -204,7 +204,7 @@ impl World<'_> {
             }
             self.prepare(start, cast);
             if let Some(Stmt::Block(all)) = class.funcs.get("onUpdate").map(|f| &f.body) {
-                let mut l = Locals::new();
+                let mut l = Locals::default();
                 for s in all {
                     if leads(s, &known) {
                         self.budget = BUDGET;

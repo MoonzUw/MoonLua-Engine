@@ -28,6 +28,7 @@ pub mod input;
 pub mod painter;
 pub mod rig;
 pub mod scores;
+mod theme;
 pub mod vfs;
 #[cfg(feature = "wgpu-backend")]
 pub mod wgpu_painter;
@@ -124,9 +125,14 @@ pub struct SelectScreen<V: ScreenVfs = EngineVfs> {
     /// Quantos assets caíram em fallback (placeholder/retângulo/texto) na carga.
     pub fallbacks: u32,
     last_choice: Option<Resume>,
+    /// Vazia: só repassa a volta para os menus de um mod ([`crate::mod_hub::trip`]).
+    passing: bool,
     /// A música confirmada já começou a carregar.
     prepared: bool,
+    /// A música confirmada, à espera dos adesivos.
+    gate: crate::stickers::Gate<SelectStep>,
     sfx: CsSounds,
+    theme: theme::Theme,
 }
 
 /// Sons próprios do Character Select do V-Slice (`preload/sounds/CS_*.ogg`). Os que faltarem
@@ -200,10 +206,16 @@ fn save_favorites(cat: &Catalog, favs: &Favorites) {
 impl SelectScreen<EngineVfs> {
     /// Carrega assets e catálogo. Precisa da janela aberta (texturas).
     /// `resume`: `Some` pula direto para o Freeplay desse personagem.
+    ///
+    /// Se a música que acabou foi aberta pelos menus de um mod, a tela nasce vazia e pede para sair no primeiro quadro: a volta é para
+    /// eles.
     pub fn open(save: &SaveData, master_volume: f32, resume: Option<Resume>) -> Self {
+        if crate::mod_hub::trip::turn_back() {
+            return Self::open_core(EngineVfs::new(Roots::default()), Roots::default(), save, master_volume, None, true);
+        }
         let roots = select_roots();
         let vfs = EngineVfs::new(roots.clone());
-        let mut s = Self::open_core(vfs, roots, save, master_volume, resume);
+        let mut s = Self::open_core(vfs, roots, save, master_volume, resume, false);
         s.additive = make_additive_material();
         s.multiply = make_multiply_material();
         s
@@ -225,18 +237,26 @@ impl SelectScreen<EngineVfs> {
     /// `Some(p)` só entrega o `DrawList` a `p` — câmera, clear e `present` ficam com quem chamou.
     /// O input vem do macroquad (`InputPoller`).
     pub fn step_with(&mut self, dt: f32, ctx: &mut MenuContext, master_volume: f32, painter: Option<&mut dyn Painter>) -> SelectStep {
+        if self.passing {
+            clear_background(BLACK);
+            return SelectStep::Exit;
+        }
         let inp = self.input.poll(dt);
         match painter {
             Some(p) => self.step_frame(dt, ctx, master_volume, &inp, p),
             None => {
-                let outcome = self.advance(dt, ctx, master_volume, &inp);
+                let held = self.gate.poll();
+                let outcome = if held.is_none() { self.advance(dt, ctx, master_volume, &inp) } else { None };
                 // A tela desenha em 1280×720 lógicos; a câmera também converte o clip de texto em pixels.
                 let cam = crate::render::virtual_camera(1.0);
                 set_camera(&cam);
                 clear_background(Color::from_rgba(18, 12, 30, 255));
                 let mut p = MqPainter { gfx: &self.vfs.gfx, additive: self.additive.as_ref(), multiply: self.multiply.as_ref(), camera: Some(&cam) };
                 self.module.draw(&mut p);
-                self.resolve(outcome)
+                if crate::stickers::active() {
+                    crate::gfx::mq::draw_now(|_, _| {}, |_, _| {});
+                }
+                self.settle(held, outcome)
             }
         }
     }
@@ -249,7 +269,7 @@ impl SelectScreen<cpu_vfs::CpuVfs> {
     pub fn open_cpu(save: &SaveData, master_volume: f32, resume: Option<Resume>) -> Self {
         let roots = select_roots();
         let vfs = cpu_vfs::CpuVfs::new(roots.clone());
-        Self::open_core(vfs, roots, save, master_volume, resume)
+        Self::open_core(vfs, roots, save, master_volume, resume, false)
     }
 
     /// Texturas na CPU (só leitura).
@@ -269,63 +289,22 @@ impl SelectScreen<cpu_vfs::CpuVfs> {
 }
 
 impl<V: ScreenVfs> SelectScreen<V> {
-    fn open_core(mut vfs: V, roots: Roots, save: &SaveData, master_volume: f32, resume: Option<Resume>) -> Self {
-        crate::preload::begin("select", &[]);
-        let scope = crate::preload::scope("select");
+    fn open_core(mut vfs: V, roots: Roots, save: &SaveData, master_volume: f32, resume: Option<Resume>, passing: bool) -> Self {
+        let scope = (!passing).then(|| {
+            crate::preload::begin("select", &[]);
+            crate::preload::scope("select")
+        });
         let (sfx, sfx_missing) = CsSounds::load(&roots);
-        let songs_dir = crate::assets::songs_dir();
+        let songs_dir = if passing { PathBuf::new() } else { crate::assets::songs_dir() };
         let mut bank = AssetBank::new(&mut vfs);
         let ui = UiAssets::load(&mut bank, &mut vfs);
         let (mut cat, report) = catalog::build(&mut bank, &mut vfs, &roots, &songs_dir);
         catalog::dress(&mut cat, &roots, &mut bank, &mut vfs, &ui);
         let fallbacks = bank.fallbacks_used();
-        drop(scope);
-        crate::preload::end();
-
-        // ---- diagnóstico mínimo de primeira subida ----
-        eprintln!(
-            "[select] catálogo: {} personagem(ns), {} música(s), {} entrada(s); {} asset(s) em fallback",
-            report.characters, report.songs, report.entries, fallbacks
-        );
-        if ui.font_fallback {
-            eprintln!("[select] fonts/vcr.ttf ausente em todas as raízes: usando a fonte embutida");
-        }
-        let gf_count = cat.chars.iter().filter(|c| c.gf.is_some() || c.gf_rig.is_some()).count();
-        if gf_count < cat.chars.len() {
-            eprintln!("[select] {} de {} personagem(ns) sem GF no Character Select (charSelect.gf ausente ou atlas não encontrado)", cat.chars.len() - gf_count, cat.chars.len());
-        }
-        if cat.songs.is_empty() {
-            eprintln!(
-                "[select] AVISO: catálogo vazio: nenhuma música com chart em {} (só a cápsula Random aparece)",
-                songs_dir.display()
-            );
-        }
-        if cat.chars.is_empty() {
-            eprintln!("[select] AVISO: nenhum personagem jogável registrado; o grid ficará vazio");
-        }
-        if report.used_builtin_player {
-            eprintln!("[select] sem data/players/*.json: usando o personagem 'bf' embutido");
-        }
-        for s in &report.songs_without_metadata {
-            eprintln!("[select] '{s}' sem metadata: título, BPM e ícone vêm da semana ou do chart, se houver");
-        }
-        for s in &report.songs_skipped {
-            eprintln!("[select] '{s}' ignorada: sem chart");
-        }
-        for c in &report.chars_forced_show_all {
-            eprintln!("[select] '{c}' não via nenhuma música: passa a mostrar todas");
-        }
-        for k in &report.styles_missing {
-            eprintln!("[select] estilo '{k}' sem data/ui/freeplay/styles/{k}.json: usando os valores do estilo bf");
-        }
-        if !sfx_missing.is_empty() {
-            eprintln!("[select] sons ausentes ({}): usando confirmMenu/cancelMenu no lugar", sfx_missing.join(", "));
-        }
-        if fallbacks > 0 {
-            eprintln!(
-                "[select] {fallbacks} asset(s) visuais ausentes (charSelect/*, freeplay/*, fonts/vcr.ttf): a tela usa retângulos/texto no lugar. \
-                 Coloque o funkin.assets do V-Slice em dependencies/<nome>/ (ou copie preload/images/{{charSelect,freeplay}} para assets/preload/images/)."
-            );
+        if scope.is_some() {
+            drop(scope);
+            crate::preload::end();
+            Self::report_load(&cat, &report, &ui, &sfx_missing, &songs_dir, fallbacks);
         }
 
         let last = Session::load();
@@ -368,13 +347,65 @@ impl<V: ScreenVfs> SelectScreen<V> {
             report,
             fallbacks,
             last_choice: resume,
+            passing,
             prepared: false,
+            gate: Default::default(),
             sfx,
+            theme: if passing { theme::Theme::none() } else { theme::Theme::find(&roots) },
         };
         if let Some(r) = resume {
             s.module.resume_freeplay(r.ch, r.skin, &s.scores, &mut s.favs, &mut s.worker, &s.clock);
         }
         s
+    }
+
+    /// Diagnóstico mínimo de primeira subida.
+    fn report_load(cat: &Catalog, report: &BuildReport, ui: &UiAssets, sfx_missing: &[&str], songs_dir: &std::path::Path, fallbacks: u32) {
+        eprintln!(
+            "[select] catálogo: {} personagem(ns), {} música(s), {} entrada(s); {} asset(s) em fallback",
+            report.characters, report.songs, report.entries, fallbacks
+        );
+        if ui.font_fallback {
+            eprintln!("[select] fonts/vcr.ttf ausente em todas as raízes: usando a fonte embutida");
+        }
+        let gf_count = cat.chars.iter().filter(|c| c.gf.is_some() || c.gf_rig.is_some()).count();
+        if gf_count < cat.chars.len() {
+            eprintln!("[select] {} de {} personagem(ns) sem GF no Character Select (charSelect.gf ausente ou atlas não encontrado)", cat.chars.len() - gf_count, cat.chars.len());
+        }
+        if cat.songs.is_empty() {
+            eprintln!(
+                "[select] AVISO: catálogo vazio: nenhuma música com chart em {} (só a cápsula Random aparece)",
+                songs_dir.display()
+            );
+        }
+        if cat.chars.is_empty() {
+            eprintln!("[select] AVISO: nenhum personagem jogável registrado; o grid ficará vazio");
+        }
+        if report.used_builtin_player {
+            eprintln!("[select] sem data/players/*.json: usando o personagem 'bf' embutido");
+        }
+        for s in &report.songs_without_metadata {
+            eprintln!("[select] '{s}' sem metadata: título, BPM e ícone vêm da semana ou do chart, se houver");
+        }
+        for s in &report.songs_skipped {
+            let dir = crate::assets::find_song_dir(songs_dir, s);
+            eprintln!("[select] WARN música=\"{s}\" falta=\"chart\" procurado=\"{}\" ação=\"fora do Freeplay\"", crate::song::chart_places(&dir));
+        }
+        for c in &report.chars_forced_show_all {
+            eprintln!("[select] '{c}' não via nenhuma música: passa a mostrar todas");
+        }
+        for k in &report.styles_missing {
+            eprintln!("[select] estilo '{k}' sem data/ui/freeplay/styles/{k}.json: usando os valores do estilo bf");
+        }
+        if !sfx_missing.is_empty() {
+            eprintln!("[select] sons ausentes ({}): usando confirmMenu/cancelMenu no lugar", sfx_missing.join(", "));
+        }
+        if fallbacks > 0 {
+            eprintln!(
+                "[select] {fallbacks} asset(s) visuais ausentes (charSelect/*, freeplay/*, fonts/vcr.ttf): a tela usa retângulos/texto no lugar. \
+                 Coloque o funkin.assets do V-Slice em dependencies/<nome>/ (ou copie preload/images/{{charSelect,freeplay}} para assets/preload/images/)."
+            );
+        }
     }
 
     pub fn last_choice(&self) -> Option<Resume> {
@@ -418,9 +449,24 @@ impl<V: ScreenVfs> SelectScreen<V> {
     /// Atualiza com um `InputFrame` pronto (ex.: [`input::WinitInput`]) e entrega o `DrawList`
     /// a `painter`. Não lê input do macroquad nem desenha nele.
     pub fn step_frame(&mut self, dt: f32, ctx: &mut MenuContext, master_volume: f32, inp: &InputFrame, painter: &mut dyn Painter) -> SelectStep {
-        let outcome = self.advance(dt, ctx, master_volume, inp);
+        let held = self.gate.poll();
+        let outcome = if held.is_none() { self.advance(dt, ctx, master_volume, inp) } else { None };
         self.module.draw(painter);
-        self.resolve(outcome)
+        self.settle(held, outcome)
+    }
+
+    /// O pedido deste quadro. Uma música espera os adesivos cobrirem a tela, que fica parada; `held` é o que já esperava.
+    fn settle(&mut self, held: Option<Option<SelectStep>>, outcome: Option<FlowOutcome>) -> SelectStep {
+        if let Some(go) = held {
+            return go.unwrap_or(SelectStep::Stay);
+        }
+        match self.resolve(outcome) {
+            SelectStep::Play { dir, difficulty, pick } => {
+                crate::stickers::about_dir(&dir, &pick);
+                self.gate.hold(SelectStep::Play { dir, difficulty, pick }).unwrap_or(SelectStep::Stay)
+            }
+            step => step,
+        }
     }
 
     fn advance(&mut self, dt: f32, ctx: &mut MenuContext, master_volume: f32, inp: &InputFrame) -> Option<FlowOutcome> {
@@ -428,6 +474,11 @@ impl<V: ScreenVfs> SelectScreen<V> {
         let screen_before = self.module.flow.screen;
         let outcome = self.module.update(dt, inp, &self.scores, &mut self.favs, &mut self.worker, &self.clock);
         self.dispatch_events(ctx, screen_before);
+        let leaving = matches!(outcome, Some(FlowOutcome::Exit));
+        self.theme.update(self.module.flow.screen == Screen::CharSelect && !leaving, &mut ctx.audio);
+        if leaving {
+            ctx.audio.resume_music();
+        }
         self.prepare_choice();
         outcome
     }
@@ -461,6 +512,7 @@ impl<V: ScreenVfs> SelectScreen<V> {
             Some(FlowOutcome::Exit) => SelectStep::Exit,
             Some(FlowOutcome::Play { song, variation, diff, ch, skin }) => {
                 self.last_choice = Some(Resume { ch, skin });
+                crate::mod_hub::trip::forget();
                 match self.play_choice(song, variation, diff, ch) {
                     Some((dir, difficulty, pick)) => SelectStep::Play { dir, difficulty, pick },
                     None => {
@@ -493,6 +545,8 @@ impl<V: ScreenVfs> SelectScreen<V> {
                 Event::Sfx(Sfx::Locked) => play(ctx, &self.sfx.locked, MenuSfx::Cancel),
                 Event::Sfx(Sfx::Cancel) => ctx.audio.play(MenuSfx::Cancel),
                 Event::PauseMenuMusic => ctx.audio.pause_music(),
+                // A caminho do Character Select, quem toca é a música dele.
+                Event::ResumeMenuMusic if self.theme.is_known() && self.heads_to_char_select() => {}
                 Event::ResumeMenuMusic => ctx.audio.resume_music(),
                 Event::MusicDuck { pitch, volume, pitch_secs, volume_secs } => ctx.audio.duck_music(pitch, volume, pitch_secs, volume_secs),
                 Event::MusicRestore { secs } => ctx.audio.restore_music(secs),
@@ -506,13 +560,24 @@ impl<V: ScreenVfs> SelectScreen<V> {
         self.favs_dirty |= any;
     }
 
+    fn heads_to_char_select(&self) -> bool {
+        use moonz_select::state::freeplay::{FpExit, FpPhase};
+        let flow = &self.module.flow;
+        flow.screen == Screen::CharSelect || matches!(flow.fp.phase, FpPhase::Exiting { to: FpExit::CharSelect, .. })
+    }
+
     /// Fecha a tela: para o preview, devolve todas as texturas ao VFS e grava os favoritos.
     pub fn close(mut self, ctx: &mut MenuContext) {
+        if self.passing {
+            // Nada foi escolhido nem mudado nela.
+            return self.module.unload(&mut self.vfs, &self.scores, &mut self.favs, &mut self.worker, &self.clock);
+        }
         self.save_session();
         self.module.unload(&mut self.vfs, &self.scores, &mut self.favs, &mut self.worker, &self.clock);
         if self.favs_dirty {
             save_favorites(&self.module.cat, &self.favs);
         }
+        self.theme.stop(&mut ctx.audio);
         ctx.audio.restore_music(0.0);
         // `worker` derruba a thread (e o AudioManager do preview) no Drop.
         let live = self.vfs.live_textures();

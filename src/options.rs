@@ -16,7 +16,10 @@ use crate::modifiers::ModifierSet;
 use crate::mods_menu::fit;
 use crate::newgrounds::{self, Account, AccountView};
 use crate::render::{VIRTUAL_H, VIRTUAL_W};
-use crate::settings::{Language, Settings, OFFSET_RANGE, SPEED_RANGE};
+use crate::skins_menu::{self, SkinsMenu, SkinsSeen};
+use crate::branding::TitleLook;
+use crate::stickers;
+use crate::settings::{tr, Language, Settings, OFFSET_RANGE, SPEED_RANGE};
 use macroquad::prelude::*;
 use std::fmt::Write as _;
 
@@ -28,6 +31,11 @@ pub enum OptionItem {
     Offset,
     ScrollSpeed,
     FlashingLights,
+    NoteEffects,
+    /// Transição por adesivos ([`crate::stickers`]).
+    Stickers,
+    /// Tela de título ([`crate::branding::TitleLook`]).
+    TitleScreen,
     CameraZoom,
     Volume,
     ShowFps,
@@ -35,6 +43,8 @@ pub enum OptionItem {
     ShowBuild,
     Fullscreen,
     Language,
+    /// Idioma das falas dos mods ([`crate::dialogue_lang`]).
+    DialogueLanguage,
     /// Teclas da esquiva e do ataque que alguns mods têm.
     DodgeKey,
     AttackKey,
@@ -73,8 +83,8 @@ impl Category {
             Self::Game => {
                 &[O::Downscroll, O::Middlescroll, O::ScrollSpeed, O::Offset, O::Mechanics, O::SpecialNotes, O::HealthGain, O::HealthLoss, O::NoFail, O::SuddenDeath]
             }
-            Self::Look => &[O::FlashingLights, O::CameraZoom, O::Fullscreen],
-            Self::Language => &[O::Language],
+            Self::Look => &[O::FlashingLights, O::CameraZoom, O::NoteEffects, O::Stickers, O::TitleScreen, O::Fullscreen],
+            Self::Language => &[O::Language, O::DialogueLanguage],
             Self::Other => &[O::Volume, O::Login, O::Medals, O::Reset],
             Self::Debug => &[O::ShowFps, O::ShowMemory, O::ShowBuild],
         }
@@ -95,8 +105,8 @@ impl Category {
         lang.pick(match self {
             Self::Controls => ["Teclas de esquiva e ataque, e o que acontece ao apertar sem nota.", "Dodge and attack keys, and what happens on a stray press."],
             Self::Game => ["Setas, velocidade, atraso do áudio e regras da partida.", "Strumline, scroll speed, audio offset and match rules."],
-            Self::Look => ["Luzes piscantes, zoom da câmera e tela cheia.", "Flashing lights, camera zoom and fullscreen."],
-            Self::Language => ["O idioma das telas.", "The language of the screens."],
+            Self::Look => ["Luzes piscantes, efeitos de nota, adesivos, zoom da câmera e tela cheia.", "Flashing lights, note effects, stickers, camera zoom and fullscreen."],
+            Self::Language => ["O idioma das telas e o dos diálogos dos mods.", "The language of the screens and of the mod dialogue."],
             Self::Other => ["Volume, conta do Newgrounds, medalhas e restaurar o padrão.", "Volume, Newgrounds account, medals and reset."],
             Self::Debug => ["FPS, memória e versão, no canto da tela.", "FPS, memory and build, in the corner of the screen."],
         })
@@ -113,12 +123,16 @@ impl OptionItem {
             Self::ScrollSpeed => ["VELOCIDADE", "SCROLL SPEED"],
             Self::FlashingLights => ["LUZES PISCANTES", "FLASHING LIGHTS"],
             Self::CameraZoom => ["ZOOM DA CÂMERA", "CAMERA ZOOM"],
+            Self::Stickers => ["ADESIVOS", "STICKERS"],
+            Self::TitleScreen => ["TELA DE TÍTULO", "TITLE SCREEN"],
+            Self::NoteEffects => ["EFEITOS DE NOTA", "NOTE EFFECTS"],
             Self::Volume => ["VOLUME"; 2],
             Self::ShowFps => ["CONTADOR DE FPS", "FPS COUNTER"],
             Self::ShowMemory => ["MEMÓRIA", "MEMORY"],
             Self::ShowBuild => ["VERSÃO", "BUILD"],
             Self::Fullscreen => ["TELA CHEIA", "FULLSCREEN"],
             Self::Language => ["IDIOMA", "LANGUAGE"],
+            Self::DialogueLanguage => ["DIÁLOGOS", "DIALOGUE"],
             Self::DodgeKey => ["TECLA ESQUIVA", "DODGE KEY"],
             Self::AttackKey => ["TECLA ATAQUE", "ATTACK KEY"],
             Self::Mechanics => ["MECÂNICAS", "MECHANICS"],
@@ -142,12 +156,18 @@ impl OptionItem {
             Self::ScrollSpeed => ["Velocidade fixa das notas. CHART usa a da música.", "Fixed note speed. CHART uses the song's own."],
             Self::FlashingLights => ["Clarões, piscadas e efeitos de cor. Desligue se for sensível à luz.", "Flashes and color effects. Turn off if you are photosensitive."],
             Self::CameraZoom => ["Zoom da câmera e da HUD a cada compasso.", "Camera and HUD bump on every bar."],
+            Self::Stickers => ["A transição entre os menus e as músicas. AUTO: o pacote da música ou do personagem.", "The transition between menus and songs. AUTO: the pack of the song or character."],
+            Self::TitleScreen => ["MOONLUA ENGINE: a GF com o logotipo da engine. CLÁSSICA: com o do Friday Night Funkin', ou o título do mod.", "MOONLUA ENGINE: GF with the engine logo. CLASSIC: with the Friday Night Funkin' one, or the mod's title."],
+            Self::NoteEffects => ["Halo atrás das setas, brilho nos sustains e faíscas nos acertos.", "Glow behind the arrows, shine on holds and sparks on hits."],
             Self::Volume => ["Volume geral da música e dos efeitos.", "Overall volume of music and sounds."],
             Self::ShowFps => ["Quadros por segundo, no canto superior esquerdo.", "Frames per second, in the top left corner."],
             Self::ShowMemory => ["Memória que o jogo está usando. Só no Linux.", "Memory the game is using. Linux only."],
             Self::ShowBuild => ["Versão da engine.", "Engine version."],
             Self::Fullscreen => ["F11 alterna em qualquer tela do jogo.", "F11 toggles it on any screen."],
-            Self::Language => ["Português ou inglês, em todas as telas. O modo online continua em português.", "Portuguese or English, on every screen. Online mode is still in Portuguese."],
+            Self::Language => ["Português ou inglês, em todas as telas do jogo.", "Portuguese or English, on every screen of the game."],
+            Self::DialogueLanguage => {
+                ["ENGLISH: a fala original do mod. PORTUGUÊS (BR): a tradução do mod ou de translations/pt-BR.", "ENGLISH: the mod's own lines. PORTUGUÊS (BR): the translation in the mod or in translations/pt-BR."]
+            }
             Self::DodgeKey => ["Tecla para esquivar nas músicas de mods que têm esquiva.", "Key to dodge in mod songs that have dodging."],
             Self::AttackKey => ["Tecla para atacar nas músicas de mods que têm ataque.", "Key to attack in mod songs that have attacks."],
             Self::Mechanics => ["Esquivas, ataques e inimigos dos mods. Desligadas não vale recorde.", "Dodges, attacks and enemies from mods. Off does not save scores."],
@@ -158,7 +178,7 @@ impl OptionItem {
             Self::SuddenDeath => ["O primeiro erro mata.", "The first miss kills."],
             Self::Login => ["Newgrounds desligado no newgrounds.json | Enter: ligar até fechar o jogo e entrar", "Newgrounds is off in newgrounds.json | Enter: turn on until the game closes and sign in"],
             Self::Medals => ["Enter: medalhas do Newgrounds.", "Enter: Newgrounds medals."],
-            Self::Reset => ["Enter: volta todas as opções ao padrão, menos o idioma.", "Enter: every option back to default, except the language."],
+            Self::Reset => ["Enter: volta todas as opções ao padrão, menos os idiomas.", "Enter: every option back to default, except the languages."],
         })
     }
 
@@ -211,9 +231,13 @@ impl OptionItem {
             Self::HealthGain => s.modifiers.health_gain = ModifierSet::step(s.modifiers.health_gain, delta),
             Self::HealthLoss => s.modifiers.health_loss = ModifierSet::step(s.modifiers.health_loss, delta),
             Self::Language => s.language = s.language.next(delta),
+            Self::DialogueLanguage => s.dialogue_language = s.dialogue_language.next(delta),
+            Self::Stickers => s.stickers = stickers::shift(&s.stickers, delta, &stickers::catalog()),
+            Self::TitleScreen => s.title_screen = s.title_screen.other(),
+            Self::NoteEffects => s.note_effects = s.note_effects.shift(delta),
             Self::Volume => s.volume = (s.volume as i32 + delta * 10).clamp(0, 100) as u8,
-            // O servidor e a identidade do Online não são preferências desta tela.
-            Self::Reset => *s = Settings { online: std::mem::take(&mut s.online), language: s.language, ..Settings::default() },
+            // O servidor e a identidade do Online, e as skins, não são preferências desta tela.
+            Self::Reset => *s = Settings { online: std::mem::take(&mut s.online), skins: std::mem::take(&mut s.skins), language: s.language, dialogue_language: s.dialogue_language, ..Settings::default() },
             _ => {}
         }
         *s != before
@@ -232,6 +256,20 @@ impl OptionItem {
             Self::HealthGain => write!(out, "{}x", s.modifiers.health_gain),
             Self::HealthLoss => write!(out, "{}x", s.modifiers.health_loss),
             Self::Language => write!(out, "{}", s.language.name()),
+            Self::DialogueLanguage => write!(out, "{}", s.dialogue_language.name()),
+            Self::NoteEffects => write!(out, "{}", s.note_effects.label()),
+            Self::TitleScreen => write!(out, "{}", s.language.pick(match s.title_screen {
+                TitleLook::MoonLua => ["MOONLUA ENGINE"; 2],
+                TitleLook::Classic => ["CLÁSSICA", "CLASSIC"],
+            })),
+            Self::Stickers => match s.stickers.as_str() {
+                "" => write!(out, "AUTO"),
+                stickers::OFF => write!(out, "OFF"),
+                id => match stickers::label(id, &stickers::catalog()) {
+                    Some(name) => write!(out, "{name}"),
+                    None => write!(out, "AUTO ({})", s.language.pick(["FALTA O PACOTE", "PACK MISSING"])),
+                },
+            },
             Self::Volume => write!(out, "{}%", s.volume),
             Self::Reset | Self::Medals | Self::Login => Ok(()),
             item => {
@@ -253,10 +291,15 @@ struct NgLine {
     info: String,
     /// Enter apertado uma vez em LOGOUT: o próximo sai.
     confirm: bool,
+    /// Em que idioma os textos foram escritos.
+    language: Language,
 }
 
 impl NgLine {
     fn poll(&mut self) {
+        if self.language != Language::current() {
+            self.write();
+        }
         if let Some(v) = newgrounds::account(&mut self.seen) {
             self.set(v);
         }
@@ -270,18 +313,20 @@ impl NgLine {
     fn write(&mut self) {
         self.value = match &self.view.account {
             Account::Off => String::new(),
-            Account::Connecting => "CONECTANDO".into(),
-            Account::Waiting => "AGUARDANDO".into(),
+            Account::Connecting => tr("CONECTANDO", "CONNECTING").into(),
+            Account::Waiting => tr("AGUARDANDO", "WAITING").into(),
             Account::Online(name) => format!("@{name}"),
         };
         let keys = match &self.view.account {
-            Account::Off => "Enter: entrar pelo navegador",
+            Account::Off => tr("Enter: entrar pelo navegador", "Enter: sign in with the browser"),
             Account::Connecting => "",
-            Account::Waiting => "Enter: abrir o navegador de novo | Esq/Dir: cancelar",
-            Account::Online(_) if self.confirm => "Enter de novo: sair e apagar a sessao e as medalhas deste PC",
-            Account::Online(_) => "Enter: sair ou trocar de conta",
+            Account::Waiting => tr("Enter: abrir o navegador de novo | Esq/Dir: cancelar", "Enter: open the browser again | Left/Right: cancel"),
+            Account::Online(_) if self.confirm => tr("Enter de novo: sair e apagar a sessao e as medalhas deste PC", "Enter again: sign out and erase the session and medals on this PC"),
+            Account::Online(_) => tr("Enter: sair ou trocar de conta", "Enter: sign out or switch accounts"),
         };
-        self.info = if keys.is_empty() { self.view.status.clone() } else { format!("{} | {keys}", self.view.status) };
+        let status = crate::i18n::phrase(&self.view.status);
+        self.info = if keys.is_empty() { status.into_owned() } else { format!("{status} | {keys}") };
+        self.language = Language::current();
     }
 
     fn label(&self) -> &'static str {
@@ -336,10 +381,15 @@ pub struct OptionsState {
     fullscreen: bool,
     /// Algo mudou desde que a tela abriu (o laço principal salva).
     pub changed: bool,
+    /// Aberta de dentro da pausa de uma partida ([`crate::pause`]).
+    embedded: bool,
     medals: Option<MedalsScreen>,
     medal_art: MedalArt,
     ng: NgLine,
     overlay: DebugOverlay,
+    /// O menu Skins, quando é ele que se abriu ([`skins_menu::ask`]).
+    skins: Option<SkinsMenu>,
+    skins_seen: SkinsSeen,
 }
 
 impl Default for OptionsState {
@@ -361,10 +411,13 @@ impl OptionsState {
             language: Language::default(),
             fullscreen: false,
             changed: false,
+            embedded: false,
             medals: None,
             medal_art: MedalArt::default(),
             ng: NgLine::default(),
             overlay: DebugOverlay::default(),
+            skins: None,
+            skins_seen: SkinsSeen::default(),
         }
     }
 
@@ -376,9 +429,19 @@ impl OptionsState {
     /// Carrega o fundo no `store` do contrato (Options tem paridade total).
     pub fn load_with(store: &mut dyn TextureStore) -> Self {
         let mut s = Self::new();
-        s.bg = crate::assets::find_image("menuDesat")
-            .and_then(|p| crate::sparrow::load_tex(store, &p).map_err(|e| eprintln!("[options] {e}")).ok());
+        s.dress(store);
         s
+    }
+
+    /// A tela de dentro da pausa: quem a tem cuida de levar as mudanças a quem precisa delas.
+    pub fn for_pause() -> Self {
+        Self { embedded: true, ..Self::new() }
+    }
+
+    /// Só o fundo, no `store`.
+    pub fn dress(&mut self, store: &mut dyn TextureStore) {
+        self.bg = crate::assets::find_image("menuDesat")
+            .and_then(|p| crate::sparrow::load_tex(store, &p).map_err(|e| eprintln!("[options] {e}")).ok());
     }
 
     pub fn category(&self) -> Category {
@@ -394,6 +457,7 @@ impl OptionsState {
         self.changed = false;
         self.dirty = true;
         self.medals = None;
+        self.skins = None;
         self.open = None;
         self.scroll = 0.0;
         self.ng.set_confirm(false);
@@ -431,8 +495,23 @@ impl OptionsState {
     }
 
     pub fn update(&mut self, input: &MenuInput, dt: f32, ctx: &mut MenuContext, settings: &mut Settings) -> Transition {
+        if !self.embedded && crate::settings::catch_up(settings) {
+            self.dirty = true;
+        }
         self.overlay.update(dt, settings);
         self.ng.poll();
+        if self.skins.as_ref().is_some_and(SkinsMenu::is_closed) {
+            return Transition::MainMenu;
+        }
+        if !self.embedded && skins_menu::take_ask() {
+            self.skins = Some(SkinsMenu::open(settings));
+        }
+        if let Some(s) = &mut self.skins {
+            settings.language.apply();
+            let stay = s.update(input, dt, ctx, settings, &mut self.changed);
+            s.describe(settings, &mut self.skins_seen);
+            return if stay { Transition::Stay } else { Transition::MainMenu };
+        }
         if let Some(s) = &mut self.medals {
             if !s.update(input, dt, ctx) {
                 self.medals = None;
@@ -440,6 +519,9 @@ impl OptionsState {
             return Transition::Stay;
         }
         let t = self.navigate(input, ctx, settings);
+        stickers::configure(&settings.stickers);
+        settings.title_screen.apply();
+        settings.dialogue_language.apply();
         self.scroll += (self.scroll_goal() - self.scroll) * (dt * 12.0).min(1.0);
         if self.fullscreen != settings.fullscreen || self.language != settings.language {
             (self.fullscreen, self.language) = (settings.fullscreen, settings.language);
@@ -465,7 +547,9 @@ impl OptionsState {
         if input.back {
             ctx.audio.play(MenuSfx::Cancel);
             if self.open.take().is_none() {
-                return Transition::MainMenu;
+                // Abertas pela casa de opções de um mod: a volta é para o mapa dele.
+                let visit = !self.embedded && crate::mod_hub::trip::visit_over();
+                return if visit { Transition::Mods } else { Transition::MainMenu };
             }
             self.ng.set_confirm(false);
             self.dirty = true;
@@ -494,6 +578,9 @@ impl OptionsState {
         let Some(item) = self.current() else {
             if accept {
                 self.open = Some(0);
+                if self.category() == Category::Look {
+                    stickers::refresh();
+                }
                 self.scroll = 0.0;
                 self.dirty = true;
                 ctx.audio.play(MenuSfx::Confirm);
@@ -523,10 +610,19 @@ impl OptionsState {
         Transition::Stay
     }
 
-    /// Antes do [`render`](Self::render) de cada frame: carrega os ícones das medalhas com a lista aberta e devolve ao
-    /// `store` quando ela fecha.
+    /// Antes do [`render`](Self::render) de cada frame: carrega os ícones das medalhas com a lista aberta (e a skin em
+    /// exibição, no menu Skins) e devolve ao `store` quando ela fecha.
     pub fn sync_medals(&mut self, store: &mut dyn TextureStore) {
         self.medal_art.sync(store, self.medals.as_ref().map(MedalsScreen::rows));
+        if let Some(s) = &mut self.skins {
+            s.sync(store);
+        }
+    }
+
+    /// Fecha a lista de medalhas e devolve os ícones dela.
+    pub fn close_medals(&mut self, store: &mut dyn TextureStore) {
+        self.medals = None;
+        self.sync_medals(store);
     }
 
     /// Desenha agora no macroquad (build padrão).
@@ -539,6 +635,10 @@ impl OptionsState {
 
     /// Monta o frame no contrato.
     pub fn render(&self, ctx: &MenuContext, out: &mut RenderList, m: &dyn TextMetrics) {
+        if let Some(s) = &self.skins {
+            s.render(ctx, self.bg, &self.skins_seen, out, m);
+            return self.overlay.render(out);
+        }
         let tint = Color::from_rgba(118, 92, 214, 255);
         match self.bg {
             Some(bg) => {
@@ -737,7 +837,7 @@ mod tests {
         for (i, o) in all.iter().enumerate() {
             assert!(!all[..i].contains(o), "{o:?} repetida");
         }
-        assert_eq!(all.len(), 24);
+        assert_eq!(all.len(), 28);
         assert!(Category::ALL.iter().all(|c| !c.items().is_empty()));
         for lang in Language::ALL {
             assert!(all.iter().all(|o| !o.label(lang).is_empty() && !o.description(lang).is_empty()));
@@ -788,6 +888,77 @@ mod tests {
         assert!(s.0.medals.is_some());
         assert_eq!(s.send(|i| i.back = true), Transition::Stay);
         assert!(s.0.medals.is_none() && s.0.current() == Some(OptionItem::Medals));
+    }
+
+    #[test]
+    fn the_title_screen_starts_as_moonlua_and_a_choice_is_kept() {
+        let mut s = Screen::new();
+        assert_eq!(Settings::from_json(r#"{"downscroll": true}"#).title_screen, TitleLook::MoonLua, "quem já tinha opções salvas");
+        s.go(OptionItem::TitleScreen);
+        assert_eq!(s.value(), "MOONLUA ENGINE");
+        s.send(|i| i.right = true);
+        assert_eq!((s.value(), s.2.title_screen, TitleLook::current()), ("CLASSIC", TitleLook::Classic, TitleLook::Classic));
+        let text = serde_json::to_string(&s.2).unwrap();
+        assert!(text.contains(r#""title_screen":"classic""#), "{text}");
+        assert_eq!(Settings::from_json(&text), s.2);
+        s.send(|i| i.accept = true);
+        assert_eq!((s.value(), TitleLook::current()), ("MOONLUA ENGINE", TitleLook::MoonLua));
+        // Um valor estragado não leva as outras opções junto.
+        let s = Settings::from_json(r#"{"downscroll": true, "title_screen": 7}"#);
+        assert!(s.downscroll && s.title_screen == TitleLook::MoonLua);
+    }
+
+    #[test]
+    fn the_dialogue_language_starts_in_english_and_a_choice_is_kept() {
+        use crate::dialogue_lang::DialogueLanguage as D;
+        let mut s = Screen::new();
+        assert_eq!(Settings::from_json(r#"{"downscroll": true}"#).dialogue_language, D::English, "quem já tinha opções salvas");
+        s.go(OptionItem::DialogueLanguage);
+        assert_eq!((s.value(), D::current()), ("ENGLISH", D::English));
+        s.send(|i| i.right = true);
+        assert_eq!((s.value(), s.2.dialogue_language, D::current()), ("PORTUGUÊS (BR)", D::Portuguese, D::Portuguese));
+        assert_eq!(s.2.language, Language::English, "as telas não mudam junto");
+        let text = serde_json::to_string(&s.2).unwrap();
+        assert!(text.contains(r#""dialogue_language":"pt-BR""#), "{text}");
+        assert_eq!(Settings::from_json(&text), s.2);
+        // Restaurar o padrão deixa os idiomas como estão, e um valor estragado cai no original.
+        s.go(OptionItem::Reset);
+        s.send(|i| i.accept = true);
+        assert_eq!(s.2.dialogue_language, D::Portuguese);
+        assert_eq!(Settings::from_json(r#"{"dialogue_language": "klingon"}"#).dialogue_language, D::English);
+    }
+
+    #[test]
+    fn stickers_go_around_and_a_lost_pack_says_so() {
+        let mut s = Screen::new();
+        s.go(OptionItem::Stickers);
+        assert_eq!(s.value(), "AUTO");
+        s.send(|i| i.right = true);
+        assert_eq!((s.value(), s.2.stickers.as_str()), ("OFF", stickers::OFF));
+        s.2.stickers = "sumiu".into();
+        s.go(OptionItem::Stickers);
+        assert_eq!(s.value(), "AUTO (PACK MISSING)");
+        let back = Settings::from_json(&serde_json::to_string(&s.2).unwrap());
+        assert_eq!(back, s.2);
+        assert!(Settings::from_json(r#"{"downscroll": true, "stickers": 3, "skins": 3}"#).downscroll);
+        assert_eq!(Settings::from_json(r#"{"downscroll": true}"#).stickers, "");
+    }
+
+    /// O menu principal pede o menu Skins, e a tela Options o abre no lugar dela; a saída é para o menu principal.
+    #[test]
+    fn it_hosts_the_skins_menu_when_asked() {
+        let mut s = Screen::new();
+        skins_menu::ask();
+        assert_eq!(s.send(|_| {}), Transition::Stay);
+        assert!(s.0.skins.is_some() && s.texts().1.iter().any(|t| t.0 == "Equipped!"));
+        // Forçar é a linha de cima da primeira.
+        s.send(|i| i.up = true);
+        s.send(|i| i.accept = true);
+        assert!(s.2.skins.force && s.0.changed);
+        assert_eq!(s.send(|i| i.back = true), Transition::MainMenu);
+        s.0.on_enter(&mut s.1);
+        assert_eq!(s.send(|_| {}), Transition::Stay);
+        assert!(s.0.skins.is_none() && s.0.open.is_none());
     }
 
     #[test]
