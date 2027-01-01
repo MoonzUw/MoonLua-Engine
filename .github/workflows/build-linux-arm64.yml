@@ -1,0 +1,36 @@
+name: Build Linux ARM64
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build-linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libasound2-dev libudev-dev libvulkan-dev libxkbcommon-dev libwayland-dev libx11-dev
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release
+        run: cargo build --release
+
+      - name: Package
+        run: |
+          mkdir -p dist/MoonLua-Engine-linux-arm64
+          cp target/release/moonlua-engine dist/MoonLua-Engine-linux-arm64/
+          tar -czf MoonLua-Engine-linux-arm64.tar.gz -C dist MoonLua-Engine-linux-arm64
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MoonLua-Engine-linux-arm64
+          path: MoonLua-Engine-linux-arm64.tar.gz
