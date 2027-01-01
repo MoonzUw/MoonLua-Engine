@@ -4,6 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>MoonLua Engine</title>
+<link rel="icon" type="image/jpeg" href="logo.jpg">
+<meta property="og:image" content="https://moonzuw.github.io/MoonLua-Engine/logo.jpg">
 <meta name="claude:search" content="Showcase site for MoonLua Engine, a Friday Night Funkin' engine written in Rust. Shows a gameplay video of the engine running, the technology used, a screenshot gallery and the roadmap of future plans. Neon purple look with a crescent moon logo and the word Engine.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Dela+Gothic+One&family=Rubik:wght@400;500;700&display=swap" rel="stylesheet">
@@ -30,7 +32,7 @@ html{scroll-padding-top:72px;scroll-behavior:smooth}
 nav{position:sticky;top:0;z-index:5;background:rgba(13,4,32,.88);backdrop-filter:blur(8px);border-bottom:1px solid var(--line)}
 nav .w{display:flex;align-items:center;gap:20px;height:60px}
 nav b{font-family:"Dela Gothic One";font-size:20px;font-weight:400;margin-right:auto;display:flex;align-items:center;gap:8px}
-nav b svg{width:26px;height:26px}
+nav b img{width:30px;height:30px;object-fit:cover;border-radius:6px}
 nav b i{font-style:normal;color:var(--d)}
 nav a{text-decoration:none;color:var(--mut);font-weight:500;font-size:15px}
 nav a:hover{color:var(--ink)}
@@ -39,11 +41,11 @@ nav a:hover{color:var(--ink)}
 .cta{display:flex;flex-wrap:wrap;gap:10px;margin-top:22px}
 @media(max-width:620px){nav .lk{display:none}}
 </style>
-<nav><div class="w"><b><span class="glow" style="display:flex"><svg viewBox="0 0 100 100" aria-hidden="true"><defs><mask id="mn"><rect width="100" height="100" fill="#fff"/><circle cx="64" cy="38" r="36" fill="#000"/></mask></defs><circle cx="50" cy="50" r="40" fill="#c44dff" mask="url(#mn)"/></svg></span>MoonLua<i> Engine</i></b><a class="lk" href="#stack">Technology</a><a class="lk" href="#prints">Screenshots</a><a class="lk" href="#roadmap">Roadmap</a><a class="btn" href="https://ko-fi.com/moonzuw">Ko-fi</a></div></nav>
+<nav><div class="w"><b><img class="glow" src="logo.jpg" alt="MoonLua Engine">MoonLua<i> Engine</i></b><a class="lk" href="#stack">Technology</a><a class="lk" href="#prints">Screenshots</a><a class="lk" href="#roadmap">Roadmap</a><a class="btn" href="https://ko-fi.com/moonzuw">Ko-fi</a></div></nav>
 
 <style>
 .hero{padding:48px 0 64px;background:radial-gradient(ellipse at 20% 30%,rgba(196,77,255,.28),transparent 60%),var(--bg2);border-bottom:1px solid var(--neon);box-shadow:0 1px 24px rgba(196,77,255,.4)}
-.logo{display:block;width:min(100%,340px);height:auto}
+.logo{display:block;width:min(100%,340px);height:auto;border-radius:16px}
 .screen{border-color:var(--neon)!important;box-shadow:0 0 30px rgba(196,77,255,.45)!important}
 .hero .w{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.15fr);gap:44px;align-items:center}
 .hero h1{font-size:clamp(44px,8vw,84px)}
@@ -61,13 +63,7 @@ nav a:hover{color:var(--ink)}
 </style>
 <header class="hero"><div class="w">
   <div>
-    <h1><svg class="logo glow" viewBox="0 0 340 330" role="img" aria-label="MoonLua Engine">
- <defs><mask id="lm"><rect width="340" height="330" fill="#fff"/><circle cx="208" cy="92" r="84" fill="#000"/></mask>
- <linearGradient id="lg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f0c8ff"/><stop offset=".5" stop-color="#c44dff"/><stop offset="1" stop-color="#7a1fd6"/></linearGradient></defs>
- <circle cx="170" cy="120" r="96" fill="url(#lg)" mask="url(#lm)"/>
- <circle cx="246" cy="60" r="5" fill="#fff"/><circle cx="272" cy="118" r="3.5" fill="#f0c8ff"/><circle cx="230" cy="170" r="3" fill="#fff"/>
- <text x="170" y="272" text-anchor="middle" font-family="Dela Gothic One, Impact, sans-serif" font-size="54" fill="#fff" stroke="#c44dff" stroke-width="2.5">MOONLUA</text><text x="170" y="318" text-anchor="middle" font-family="Dela Gothic One, Impact, sans-serif" font-size="36" fill="#e9c6ff" letter-spacing="10">ENGINE</text>
-</svg><span>Friday Night Funkin', rewritten in Rust</span></h1>
+    <h1><img class="logo glow" src="logo.jpg" alt="MoonLua Engine"><span>Friday Night Funkin', rewritten in Rust</span></h1>
     <p>A brand-new engine for FNF, built from scratch: fast, native and made to load the game's official assets exactly as they ship.</p>
     <div class="pills"><span>Rust 2024</span><span>macroquad</span><span>kira</span><span>quick-xml</span></div>
     <div class="cta"><a class="btn" href="https://github.com/MoonzUw/MoonLua-Engine">View on GitHub</a><a class="btn o" href="https://ko-fi.com/moonzuw">Support on Ko-fi</a></div>
